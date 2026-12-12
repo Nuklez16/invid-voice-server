@@ -129,7 +129,7 @@ export function startClientServer(options: {
     const media = /^\/api\/(attachments|emojis)\/([\w-]+)$/.exec(pathname);
     if (media && (request.method === "GET" || request.method === "HEAD")) {
       const url = new URL(request.url ?? "/", "https://server");
-      hub.sessionConnection(requestToken(request, url));
+      const connection = hub.sessionConnection(requestToken(request, url));
       // Emoji are public server assets, shown as the image their bytes proved.
       // Attachments are ciphertext, only ever handed over to be decrypted.
       if (media[1] === "emojis") {
@@ -140,7 +140,7 @@ export function startClientServer(options: {
           "Cache-Control": "private, max-age=86400, immutable",
         });
       }
-      const { attachment, path } = hub.openAttachment(media[2]);
+      const { attachment, path } = hub.openAttachment(media[2], connection);
       return sendMedia(request, response, { path, size: attachment.size }, {
         "Content-Type": "application/octet-stream",
         "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(attachment.name)}`,
@@ -149,8 +149,8 @@ export function startClientServer(options: {
     }
     if (pathname.startsWith("/api/files/") && request.method === "GET") {
       const url = new URL(request.url ?? "/", "https://server");
-      hub.sessionConnection(requestToken(request, url));
-      const { file, stream } = hub.openFile(decodeURIComponent(pathname.slice("/api/files/".length)));
+      const connection = hub.sessionConnection(requestToken(request, url));
+      const { file, stream } = hub.openFile(decodeURIComponent(pathname.slice("/api/files/".length)), connection);
       response.writeHead(200, {
         ...CORS,
         // Never rendered by the app or a browser: always saved.
@@ -246,7 +246,7 @@ export function startClientServer(options: {
         (result) => socket.send(JSON.stringify({ re, ok: true, ...result })),
         (failure) => {
           if (failure instanceof Refusal) {
-            socket.send(JSON.stringify({ re, ok: false, error: failure.code, message: failure.message }));
+            socket.send(JSON.stringify({ re, ok: false, ...failure.extra, error: failure.code, message: failure.message }));
           } else {
             log.error("hub", (failure as Error)?.stack ?? String(failure));
             socket.send(JSON.stringify({ re, ok: false, error: "server_error", message: "The server ran into a problem." }));

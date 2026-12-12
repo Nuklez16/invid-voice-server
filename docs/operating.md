@@ -31,6 +31,14 @@ and open `http://127.0.0.1:9988`. To reach it over the network instead, set **Li
 
 **Start, Stop and Restart** on the Overview act on voice only. Stopping it drops everyone from their channel; they stay connected and text keeps working. **Restart server** under Settings restarts everything and is needed after changing ports, the certificate or the panel address.
 
+**Roles** lists the server's roles, highest first. Everybody has **@everyone**, whose permissions are what people get by default; **Admin** is always at the top and has every permission. Add a role, then **Edit** it to choose its colour, whether it shows apart in the member list, whether anyone can mention it, and its permissions, grouped into server permissions (managing channels, kicking, moving, muting and timing out, banning, managing roles, anti-spam settings) and channel permissions (seeing a channel, joining, speaking and sharing a screen in voice, sending, attaching, reacting, mentioning @everyone, managing messages, bypassing slow mode, starting threads). **Up** and **Down** set the order: someone can only manage roles, and kick, ban, mute, move or time out people, below their own highest role. Deleting a role takes it from everyone who had it, with its channel permissions. Give people roles under **People** with **Roles** (Admin is one of them).
+
+**Channels**, **Edit** also sets **Slow mode** (how long each person waits between messages, in the channel and its threads) and **Permissions in this channel**: pick @everyone or a role and set each permission to *From roles*, *Allow* or *Deny*, then **Save channel permissions**. A role's setting wins over @everyone's. Denying **View channel** to @everyone and allowing it to a role makes a private channel: nobody else sees it, its messages or its files, and its encryption keys are changed so people who lose access can't read what comes next. Admins always see everything.
+
+**Anti-spam** under Settings sets how many messages a person may send in 10 seconds (default 8), how many people and roles one message may mention (default 10), how many attachments a person may send in a minute (default 10), and how many minutes someone new waits before posting (default 0; people with a role don't wait). 0 switches a limit off. Three refusals for going too fast within a minute time someone out of text for 5 minutes; they can still read and talk. Automatic time-outs are listed under **Logs** as by `anti-spam`.
+
+People can be connected from up to five devices at once (the People tab says how many); voice follows whichever device joined last.
+
 **Emoji** holds the server's custom emoji: give each a shortcut such as `gg` and an image, and everyone can type `:gg:` in chat. **Chat uploads** under Settings sets the largest image, video and sound people can send in chat (0 refuses that kind); they share the file storage limit with channel files.
 
 Forgot the panel password: run `invid-voice reset-panel-password` on the server, restart the service and set up again with the code it prints. Channels and history are untouched.
@@ -49,9 +57,9 @@ If the server is behind NAT, forward 9987/tcp, 7882/udp and 7881/tcp. LiveKit fi
 
 ## Admins
 
-Enter a privilege key in the app (right-click the server name, **Use privilege key**) to become an admin. The first key is shown on the panel's Overview until it is used. Make more under **Privilege keys**, or on the command line with `invid-voice privilege-key "for Sam"`. Admins can also be granted and removed under **People**.
+Enter a privilege key in the app (right-click the server name, **Use privilege key**) to become an admin. The first key is shown on the panel's Overview until it is used. Make more under **Privilege keys**, or on the command line with `invid-voice privilege-key "for Sam"`. The Admin role can also be given and taken under **People**, **Roles**.
 
-Admins create, rename, reorder and delete channels, move, kick, server-mute and ban people, and delete any message, from the app or the panel. Every such action is listed under **Logs**.
+Admins create, rename, reorder and delete channels, move, kick, server-mute, time out and ban people, manage roles and channel permissions, and delete or pin any message, from the app or the panel. Other roles can be given some of these (see **Roles** above). Every such action is listed under **Logs**.
 
 ## Updating and removing
 

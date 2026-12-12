@@ -25,6 +25,9 @@ const STATUS: Record<string, number> = {
   full: 503,
   voice_offline: 503,
   slow_down: 429,
+  slow_mode: 429,
+  timed_out: 403,
+  too_many_devices: 409,
   signed_out: 401,
   too_large: 413,
   files_off: 403,
@@ -46,7 +49,7 @@ export function sendJson(response: ServerResponse, status: number, body: unknown
 /** Turns anything thrown by a handler into `{ ok: false, error, message }`. */
 export function sendFailure(response: ServerResponse, failure: unknown, headers: Record<string, string> = {}): void {
   if (failure instanceof HttpError) return sendJson(response, failure.status, { ok: false, error: failure.code, message: failure.message }, headers);
-  if (failure instanceof Refusal) return sendJson(response, STATUS[failure.code] ?? 400, { ok: false, error: failure.code, message: failure.message }, headers);
+  if (failure instanceof Refusal) return sendJson(response, STATUS[failure.code] ?? 400, { ok: false, ...failure.extra, error: failure.code, message: failure.message }, headers);
   if (failure instanceof PassError) return sendJson(response, 401, { ok: false, error: "bad_pass", message: failure.message }, headers);
   log.error("http", (failure as Error)?.stack ?? String(failure));
   return sendJson(response, 500, { ok: false, error: "server_error", message: "The server ran into a problem." }, headers);

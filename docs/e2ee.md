@@ -20,7 +20,7 @@ HKDF-SHA-384 is RFC 5869 built on HMAC-SHA-384 (an empty salt means 48 zero byte
 
 ## Devices
 
-Each app install has a **device**: a random 16-byte `deviceId` and three key pairs (X25519, ML-KEM-768, Ed25519), created once and kept on that computer (see Local storage). A person may have several devices (multi-device); each is a separate recipient of keys.
+Each app install has a **device**: a random 16-byte `deviceId` and three key pairs (X25519, ML-KEM-768, Ed25519), created once and kept on that computer (see Local storage). A person may have several devices (multi-device), up to five connected at once; each is a separate recipient of keys, and voice keys go to the one device a person is in voice on.
 
 A **device bundle**:
 
@@ -73,7 +73,8 @@ Apps accept a commit only if the signature verifies against a pinned device of s
 
 ### Rules
 
-- **Text.** A new epoch is made when someone is banned or kicked or a device is removed (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned. Older epochs stay readable: history persists.
+- **Text.** A new epoch is made when someone is banned or kicked or a device is removed, and for one channel when who can view it changes (a role, a channel override or a role being deleted) (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned who can view the channel (`channel.view`), plus the history device. Older epochs stay readable: history persists.
+- **Threads.** A thread has its own text epochs, with the thread's id as `channelId`, and the same recipients as its channel.
 - **Kicked people.** A kick's rekey leaves out the kicked person's devices, and until they reconnect the server keeps no new wraps for them (it drops any a commit carries). Once back, they ask with `e2ee.keys` and members share what they missed, as for newcomers.
 - **Removed devices.** A person may remove their own devices other than the one in use, and an admin (`member.ban`) any device that is not connected; the server also removes devices unseen for 90 days. A removed device's bundle and wraps are deleted and every channel with a text epoch is rekeyed, so it gets no later keys. It can register again later as a fresh device.
 - **Unresponsive devices.** A device asked with `e2ee.rekey` that is still connected but has not committed the epoch within 10 seconds (voice) or 30 seconds (text) is passed over: the server asks the next candidate, and after every one has been tried, starts over. A late commit from a device passed over is still taken for text (the first commit of an epoch wins) and refused as `stale` for voice.
@@ -98,6 +99,8 @@ A message's text is sent **sealed**:
 ```
 
 `sig` = Ed25519(device, `bytes("invid-e2ee-msg-sig-v1\0" + channelId + "\0" + epoch + "\0" + authorUserId + "\0" + uid + "\0") ‖ SHA-256(bytes(JSON.stringify([body, attachments, sentAt])))`), so the sending device is authenticated, not just membership.
+
+**Version 2: mentions.** A message that mentions people, roles, `@everyone` or `@here` is sent with `v: 2` and a `mentions` field in the plaintext, `{ "users": [12, 40], "roles": ["role_x"], "everyone": false, "here": false }`, and its signature covers it: `SHA-256(bytes(JSON.stringify([body, attachments, sentAt, mentions])))` in place of the three-element array above (the label and the rest are unchanged). The app sends the same `mentions` object beside the sealed message in `text.send` / `text.edit`, because the server needs it to count mentions and check who may mention whom, and cannot read the plaintext. Receivers open the message, check the signature, and notify only when the plaintext's `mentions` equals the metadata the server passed on (`message.mentions`) and names them; a mismatch is shown as a normal message without a notification. Version 1 messages (no `mentions`) keep the three-element signature input and never notify. Apps accept both versions.
 
 **Replay protection:** the AAD binds a message to its channel, epoch, author and device; apps also hide any message whose `uid` was already seen under a different message id. An edit keeps its `uid` and is accepted only for the same message id.
 
@@ -140,7 +143,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `e2ee.commit` reply | `created`, `stored` | `created` is false when another device made that epoch first; the sender then drops its secret and waits for the other commit, which it receives as an `e2ee.commit` event |
 | `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one, and leave out people kicked and not yet back) |
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
-| `text.send`, `text.edit` | `sealed` instead of `body` | `body` must be absent or empty |
+| `text.send`, `text.edit` | `sealed` instead of `body`, `mentions?` | `body` must be absent or empty. `mentions` is the plaintext's v2 `mentions`, as metadata |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
 
 ## Local storage

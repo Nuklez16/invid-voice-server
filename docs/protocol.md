@@ -17,82 +17,137 @@ Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP 
 1. `GET /api/info` returns `{ protocol, serverId, name, passwordRequired, online, maxUsers, version }`.
 2. The app asks Invid.au for a **voice pass** addressed to `serverId` (`POST https://invid.au/mobile/voice/pass`). The pass is an EdDSA JWT valid for 60 seconds with `iss`, `aud`, `sub` (account id), `name`, `avatar`, `iat`, `exp`, `jti`.
 3. `POST /api/session` with `{ pass, password? }` returns `{ ok, token, expiresAt }`. `expiresAt` is two minutes away: open the WebSocket before then. The server checks the signature against Invid's published keys (`https://invid.au/.well-known/invid-voice-keys.json`), that `aud` is its own id, the times, and that the pass was not used before. Failures: `401 bad_pass`, `403 banned`, `403 password_required`, `403 wrong_password`, `503 full`, `429 slow_down`.
-4. `WS /api/ws?token=<token>` opens the live connection. The server sends `hello` first. One connection per account: a new one replaces the old, which receives `replaced` and close code 4001. Then send `device.register` (see End-to-end encryption).
+4. `WS /api/ws?token=<token>` opens the live connection. The server sends `hello` first. Then send `device.register` (see End-to-end encryption), which says which device this connection is.
 
-**Session lifetime.** While its WebSocket is open a session does not expire. It ends when the app closes the socket cleanly (close codes 1000, 1001, or a close frame without a code), when a connection with a different session replaces it, and on a kick or ban. When the connection drops without a clean close, the same token can reconnect for two minutes; after that the app needs a new voice pass. A token that cannot attach gets close code 4003.
+**Several devices.** One person may be connected from up to **5** devices at once, one connection per device. A connection of the same session (reconnecting), or one that registers a device that already has a connection, replaces that older connection only: it receives `replaced` and close code 4001. A sixth device is refused: its `device.register` fails with `too_many_devices`, and the connection gets a `too_many_devices` event `{ max, message }` and close code 4004. The person is listed once in `presence`, with `devices`, and every connection gets the same text events, read markers and notifications. Voice is on one device at a time (see `voice.elsewhere`).
 
-**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of the person's currently open connection.
+**Session lifetime.** Sessions are per connection. While its WebSocket is open a session does not expire. It ends when the app closes the socket cleanly (close codes 1000, 1001, or a close frame without a code), when a connection with a different session replaces it (same device), and on a kick or ban (which end all of the person's sessions and close all their connections). When the connection drops without a clean close, the same token can reconnect for two minutes; after that the app needs a new voice pass. A token that cannot attach gets close code 4003.
+
+**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
 
 HTTP errors are `{ ok: false, error, message }`; `message` is written for people.
 
 ## Live connection
 
-Frames are JSON text. The app sends requests `{ id, op, … }` and gets `{ re: id, ok: true, … }` or `{ re: id, ok: false, error, message }`. The server sends events `{ event, … }` at any time.
+Frames are JSON text. The app sends requests `{ id, op, … }` and gets `{ re: id, ok: true, … }` or `{ re: id, ok: false, error, message }`; some refusals add fields beside `error` (`retryAfter` in milliseconds for `slow_down` and `slow_mode`; `timeoutUntil` and `retryAfter` for `timed_out`). The server sends events `{ event, … }` at any time.
+
+Everything about a channel someone can't view (`channel.view`) is left out for them: it is not in `channels`, its messages, typing, reactions, files, pins, threads and overrides are not sent to them, and requests naming it answer `not_found`, as for a channel that does not exist. `presence` still shows people in a voice channel by its id.
 
 ### Events
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `protocol`, `server`, `me`, `channels`, `members`, `voice`, `limits`, `emojis`, `devices`, `history` | Full state on connect. `limits` is `{ message, bitrate, file, attachments: { image, video, audio } }` (bytes; 0 refuses that kind); `message` is the most characters of plain text before sealing. `devices` and `history`: see End-to-end encryption |
-| `channels` | `channels` | The channel list changed (always the whole list) |
-| `presence` | `members` | Who is online and where (always the whole list). Each is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin, away, awayMessage }` |
+| `hello` | `protocol`, `server`, `me`, `channels`, `members`, `voice`, `limits`, `emojis`, `devices`, `history`, `roles`, `overrides`, `channelPermissions`, `reads` | Full state on connect. `limits` is `{ message, bitrate, file, attachments: { image, video, audio }, mentions: { users, roles, total }, pins, devices }` (`attachments` in bytes, 0 refuses that kind; `message` is the most characters of plain text before sealing; `mentions.users` 20 and `mentions.roles` 5 per message, `mentions.total` the server's anti-spam limit on people and roles together, 0 for none; `pins` 50 a channel; `devices` 5 at once). `channels` holds only channels you can view. `roles` is every role (as the `roles` event), `overrides` every override of the channels you can view, `channelPermissions` as the `permissions` event, `reads` your read markers `[{ channelId, lastReadId, mentions }]` (channels and threads without one are left out: treat them as `lastReadId: 0, mentions: 0`). `devices` and `history`: see End-to-end encryption |
+| `channels` | `channels` | The channels you can view changed (always the whole list, in order; threads are not in it). Sent only when your list differs from the last one you got |
+| `presence` | `members` | Who is online and where (always the whole list, each person once). Each is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin, away, awayMessage, roles, devices, timeoutUntil }`: `channelId`, `muted` and `deafened` come from the device in voice (else the most recently active one), `away` is true only when every device is away, `roles` are role ids (not `everyone`), `devices` how many devices are connected, `timeoutUntil` when a time-out ends (ms) or null |
+| `roles` | `roles` | The roles changed: every role, bottom (`everyone`, position 0) to top (`admin`) |
+| `overrides` | `channelId`, `overrides` | A channel's permission overrides changed (all of that channel's), to the people who can view it |
+| `permissions` | `permissions` | Your effective permissions per channel you can view, `{ [channelId]: string[] }` (channel keys; an Admin's list is every channel key). Re-sent whenever it changes: roles, overrides, channels. Threads use their channel's |
+| `bans` | `bans` | The ban list changed; only to people who hold `member.ban` |
+| `read` | `channelId`, `lastReadId`, `mentions` | Your read marker or mention count in a channel or thread changed (after `read.mark` from any of your devices, a new mention, or a mentioned message being deleted). To all your connections |
+| `pins` | `channelId` | A channel's pins changed; fetch them with `pins.list` |
+| `thread` | `thread` | A thread was made or changed (renamed, archived, unarchived, locked), to the people who can view its channel |
+| `thread.deleted` | `threadId`, `parentId` | A thread was deleted |
+| `voice.elsewhere` | `channelId` | You joined voice from another device; this one is out of voice (its LiveKit session is ended). Joining again here takes it back |
+| `too_many_devices` | `max`, `message` | This connection is a sixth device; it closes with 4004 |
 | `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
-| `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent back to the typist. Show it for about 6 seconds, or until their message arrives |
+| `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent to any of the typist's devices. Show it for about 6 seconds, or until their message arrives |
 | `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
-| `me` | `me` | Your role or server mute changed |
+| `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
 | `message.updated` | `message` | A message was edited or deleted (`deleted: true`, empty `body`, `sealed: null`) |
 | `devices` | `devices` | Every device bundle of everyone not banned (always the whole list) |
 | `history` | `history` | The server's history device bundle, or null |
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
-| `moved` | `channelId`, `token`, `reason` | An admin moved you; join `channelId` with `token`, or leave voice when both are null |
+| `moved` | `channelId`, `token`, `reason` | An admin moved you; join `channelId` with `token`, or leave voice when both are null (also sent when you lose `channel.view` or `voice.connect` in the channel you are in) |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
 | `server` | `server` | The server was renamed |
 | `kicked`, `banned` | `reason` | You were removed; the connection closes with code 4002 |
 | `replaced` | | You connected from somewhere else |
 | `closing` | `reason` | The server is shutting down or restarting |
 
-Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault }`; `codec` is `"opus"` and `parentId` is null in this version. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. The default channel is always a voice channel. A **member** in `presence` is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin }`. A **message** is `{ id, channelId, author: { id, username, avatar }, body, sealed, createdAt, editedAt, deleted, attachments, replyTo, reactions }`: `sealed` is `{ epoch, device, iv, ct }` (null for messages from before encryption, whose plain text is in `body`, and for deleted ones); `body` is empty for every sealed message. `me` is `{ id, username, avatar, admin, serverMuted, permissions }`.
+Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault, slowmode }`; `codec` is `"opus"`. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. `slowmode` is seconds between one person's messages (0 is off). The default channel is always a voice channel. `parentId` is null except on threads.
+
+A **thread** is a channel with `kind: "thread"`, `parentId` (its text or voice channel), and also `originId` (the message it started from, or null), `creatorId`, `archived`, `locked`, `count` (messages, not counting deleted ones), `lastAt` (the last message's time, or null) and `createdAt`; its `slowmode` is its channel's. Threads are not in `channels`; list them with `threads.list`. A thread id works wherever a channel id does for text (history, send, typing, pins, files, keys, read markers); it has no voice.
+
+A **message** is `{ id, channelId, author: { id, username, avatar }, body, sealed, createdAt, editedAt, deleted, attachments, replyTo, reactions, mentions, pinnedAt, pinnedBy, thread }`: `sealed` is `{ epoch, device, iv, ct }` (null for messages from before encryption, whose plain text is in `body`, and for deleted ones); `body` is empty for every sealed message. `mentions` is the mention metadata it was sent or last edited with, `{ users: number[], roles: string[], everyone: boolean, here: boolean }`, or null. `pinnedAt` (ms) and `pinnedBy` (user id) are null unless pinned. `thread` is `{ id, name, count, lastAt }` for the thread started from it, or null; it is kept current with `message.updated` (new messages in the thread, renames).
+
+`me` is `{ id, username, avatar, admin, serverMuted, permissions, roles, timeoutUntil }`: `permissions` are your server permissions (the union of everyone's and your roles'; `["*"]` for an Admin), `roles` your role ids.
+
+A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`: `colour` is `#rrggbb` or null, higher `position` is higher. An **override** is `{ channelId, target, allow, deny }`, `target` being `"everyone"` or a role id.
 
 ### Requests
 
 | `op` | Fields | Reply | Who |
 | --- | --- | --- | --- |
-| `channel.join` | `channelId` | `channelId`, `token` | Anyone; refused (`invalid`) for a text channel |
+| `channel.join` | `channelId` | `channelId`, `token` | `voice.connect` (`forbidden`); refused (`invalid`) for a text channel or thread. Joining from another of your devices takes voice over from it (`voice.elsewhere`) |
 | `channel.leave` | | | Anyone |
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
-| `typing` | `channelId` | | Anyone; passed on at most every 2 seconds per person, and again at once after they send |
-| `text.history` | `channelId`, `before?` | `messages` (oldest first, up to 50), `hasMore` | Anyone |
-| `text.send` | `channelId`, `sealed`, `attachmentIds?` (up to 4, kept in this order), `replyTo?` (a message id in the same channel) | `message` | Anyone. `body` must be absent or empty: a plain message is refused (`invalid`, "This server only takes encrypted messages") |
-| `reaction.add` / `reaction.remove` | `messageId`, `emoji` | | Anyone; `emoji` is one emoji character or `:name:` of a server emoji. Up to 20 different emoji a message. Broadcasts `message.updated` |
-| `text.edit` | `messageId`, `sealed` | `message` | The author; replaces the text (an old plain message's `body` goes) |
-| `text.delete` | `messageId` | | The author, or `message.moderate` |
-| `key.redeem` | `key` | | Anyone; grants admin once |
-| `channel.create` | `name`, `kind?` (`"voice"`, the default, or `"text"`), `topic?`, `bitrate?`, `screenshare?` | `channel` | `channel.manage` |
-| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true` | `channel` | `channel.manage`; a different `kind` is refused (`invalid`), as is `isDefault` on a text channel |
-| `channel.delete` | `channelId` | | `channel.manage` |
+| `typing` | `channelId` | | Anyone who can view it; passed on at most every 2 seconds per connection, and again at once after they send. Ignored without `text.send` or while timed out |
+| `text.history` | `channelId`, at most one of `before?`, `after?`, `around?` (message ids), `limit?` (1 to 100, default 50) | `messages` (oldest first), `hasBefore`, `hasAfter`, `hasMore` | Anyone who can view it. No cursor: the latest page. `before`/`after`: messages before or after that id. `around`: up to `floor(limit / 2)` before that id and the rest from it on. `hasBefore`/`hasAfter`: whether there are more messages either side of the page. `hasMore` equals `hasBefore`, for older apps. Two cursors, or a `limit` out of range, is `invalid` |
+| `text.send` | `channelId`, `sealed`, `attachmentIds?` (up to 4, kept in this order), `replyTo?` (a message id in the same channel), `mentions?` | `message` | `text.send` (and `text.attach` with attachments). `body` must be absent or empty: a plain message is refused (`invalid`, "This server only takes encrypted messages"). See Mentions, and Slow mode and anti-spam. Posting in an archived thread unarchives it; a locked thread takes messages only from `text.manage` |
+| `reaction.add` / `reaction.remove` | `messageId`, `emoji` | | `text.react` to add (not while timed out); anyone may take theirs back. `emoji` is one emoji character or `:name:` of a server emoji. Up to 20 different emoji a message. Broadcasts `message.updated` |
+| `text.edit` | `messageId`, `sealed`, `mentions?` | `message` | The author, not while timed out; replaces the text and the mention metadata (an old plain message's `body` goes) |
+| `text.delete` | `messageId` | | The author, or `text.manage` in its channel |
+| `read.mark` | `channelId`, `messageId` | | Anyone who can view it; `messageId` must be a message of that channel (`not_found`). Moves your read marker there (never backwards), counts your mentions after it again, and sends `read` to all your connections |
+| `message.pin` / `message.unpin` | `messageId` | | `text.manage` in its channel. At most 50 pins a channel (`full`). Sends `message.updated` and `pins`. Deleting a message unpins it |
+| `pins.list` | `channelId` | `messages` (newest pin first) | Anyone who can view it |
+| `thread.create` | `channelId`, `name` (up to 100), `messageId?` | `thread` | `thread.create` and `text.send` in the channel, not while timed out. `channelId` is a text or voice channel; `messageId` a message in it with no thread yet (`invalid` otherwise). Sends `thread`, and `message.updated` for the origin |
+| `thread.update` | `threadId`, any of `name`, `archived`, `locked` | `thread` | Whoever started it may rename and archive or unarchive it (not when locked); `text.manage` may do anything, and only it locks. Threads archive by themselves after 7 days without a message |
+| `threads.list` | `channelId`, `archived?` | `threads` | Anyone who can view it. Open threads, or with `archived: true` the archived ones; most recently active first |
+| `key.redeem` | `key` | | Anyone; gives the Admin role once |
+| `channel.create` | `name`, `kind?` (`"voice"`, the default, or `"text"`), `topic?`, `bitrate?`, `screenshare?`, `slowmode?` | `channel` | `channel.manage` |
+| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true`, `slowmode` (seconds, 0 to 21600) | `channel` | `channel.manage`; a different `kind` is refused (`invalid`), as is `isDefault` on a text channel and any thread (use `thread.update`) |
+| `channel.delete` | `channelId` | | `channel.manage`, which deletes its threads too; a thread also with `text.manage` in its channel (sends `thread.deleted`) |
 | `channel.reorder` | `ids` | | `channel.manage` |
-| `member.kick` | `userId`, `reason?` | | `member.kick` |
-| `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move`; refused (`invalid`) into a text channel |
-| `member.mute` | `userId`, `muted` | | `member.mute` |
-| `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` |
-| `member.admin` | `userId`, `admin` | | `role.grant` |
+| `channel.permissions` | `channelId`, `target` (`"everyone"` or a role id), `allow`, `deny` (channel keys; both empty removes the override) | | `channel.manage`. Not on threads. A key in both lists, or a server key, is `invalid`; an unknown target `not_found`. Sends `overrides` |
+| `role.create` | `name` (up to 32), `colour?`, `permissions?`, `mentionable?`, `hoist?` | `role` | `role.manage` and a role of your own; it goes in just above everyone |
+| `role.update` | `roleId`, any of `name`, `colour`, `permissions`, `mentionable`, `hoist` | `role` | `role.manage` + rank. everyone can't be renamed; Admin's permissions can't change |
+| `role.delete` | `roleId` | | `role.manage` + rank; not everyone or Admin. Its holders lose it and its overrides go |
+| `role.reorder` | `roleIds` (every role except everyone and Admin, bottom to top) | | `role.manage` + rank: roles at or above your highest must stay where they are |
+| `member.roles` | `userId`, `roleIds` (the full set; not `everyone`) | | `role.manage` + rank: the person must be below you, and every role given or taken below your highest |
+| `member.admin` | `userId`, `admin` | | A shortcut for adding or removing the Admin role through `member.roles` (so only Admins, and the panel) |
+| `member.kick` | `userId`, `reason?` | | `member.kick` + rank |
+| `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move` + rank; refused (`invalid`) into a text channel, and (`forbidden`) into one the person can't view or join |
+| `member.mute` | `userId`, `muted` | | `member.mute` + rank |
+| `member.timeout` | `userId`, `minutes` (0 to 10080; 0 lifts it) | | `member.mute` + rank. Sends `me` to them and `presence` |
+| `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` (+ rank for a ban). Sends `bans` |
 | `bans.list` | | `bans` | `member.ban` |
 | `member.info` | `userId` | `info` | Anyone |
 | `activity` | | | Anyone; sent while the person talks, so they do not read as idle |
 | `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
-| `files.list` | `channelId` | `files` (newest first), `limit` | Anyone |
-| `file.delete` | `fileId` | | The uploader, or `file.manage` |
+| `files.list` | `channelId` | `files` (newest first), `limit` | Anyone who can view it |
+| `file.delete` | `fileId` | | The uploader, or `text.manage` in its channel |
 | `device.register` | `bundle` | | Anyone, for their own account; see End-to-end encryption |
 | `device.remove` | `deviceId` | | Your own devices other than the one this connection uses; anyone's that is not connected with `member.ban`. See End-to-end encryption |
 | `e2ee.commit` | `commit` | `created`, `stored` | Anyone, from their own device |
 | `e2ee.keys` | `channelId` | `latest`, `epochs` | Anyone with a registered device |
 
-Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `server_error`.
+Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `slow_mode`, `timed_out`, `too_many_devices`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `server_error`.
 
-`info` is `{ id, username, admin, channelId, connectedMs, idleMs, ping, stats }`. `ping` is the server's measured round trip to that app in milliseconds (null until measured). `idleMs` is the time since the person last did anything or spoke. `stats` is what that person's app last sent in `stats.report` plus `at`, or null when they are not in a channel: rates are bytes a second, losses are percentages, and none of it is measured by the server.
+`info` is `{ id, username, admin, channelId, connectedMs, idleMs, ping, stats, devices }` (`connectedMs` since their first connection, `idleMs` since the last activity on any of them, the rest from the device in voice, else the most recently active). `ping` is the server's measured round trip to that app in milliseconds (null until measured). `idleMs` is the time since the person last did anything or spoke. `stats` is what that person's app last sent in `stats.report` plus `at`, or null when they are not in a channel: rates are bytes a second, losses are percentages, and none of it is measured by the server.
 
-The only role today is **admin**, which holds every permission (`"*"`). Permissions are named so later roles can hold some of them.
+### Roles and permissions
+
+Server keys: `channel.manage`, `member.kick`, `member.move`, `member.mute` (also time-outs), `member.ban`, `role.manage`, `server.manage`. Channel keys: `channel.view`, `voice.connect`, `voice.speak`, `voice.screenshare`, `text.send`, `text.attach`, `text.react`, `text.mentionEveryone`, `text.manage`, `text.bypassSlowmode`, `thread.create`. `*` is every permission.
+
+Two roles are built in: **everyone** (id `everyone`, position 0, held by everybody, can't be deleted or given; by default `channel.view voice.connect voice.speak voice.screenshare text.send text.attach text.react thread.create`) and **Admin** (id `admin`, `*`, always the top, can't be deleted). Server permissions are the union of everyone's and your roles'. In a channel: start from them (`*` means everything); apply the everyone override (remove `deny`, add `allow`); then all your roles' overrides together (remove the union of their `deny`, add the union of their `allow`). Threads use their channel's.
+
+**Rank.** You can only create, edit, give, take or reorder roles below your highest role, and only grant permissions you hold. Nobody can kick, ban, mute, move, time out or change the roles of someone whose highest role is at or above their own. Admins (and the panel) are exempt.
+
+**Voice.** The LiveKit grant publishes the microphone only with `voice.speak`, screen share only with `voice.screenshare` and the channel's `screenshare` switch, and nothing while server-muted; it is updated for people already in the channel when any of these change. Losing `channel.view` or `voice.connect` while in a channel takes you out of it (`moved`).
+
+Servers from before roles keep their admins in Admin; permission names they stored (`role.grant`, `message.moderate`, `file.manage`) read as `role.manage`, `text.manage` and `text.manage`.
+
+### Mentions
+
+`text.send` and `text.edit` take `mentions: { users: number[], roles: string[], everyone: boolean, here: boolean }` beside the sealed text (docs/e2ee.md, version 2 messages, carry the same object inside the signed plaintext). At most 20 users and 5 roles (`invalid`), and at most the server's mentions-per-message limit for users and roles together (`invalid`, and it counts towards the automatic time-out); roles must exist (`invalid`). `everyone`, `here` and roles that are not `mentionable` need `text.mentionEveryone` in the channel (`forbidden`).
+
+A message mentions someone who can view the channel (not its author) when their id is in `users`, they hold a listed role, `everyone` is set, or `here` is set and they are connected. Each such person's mention count for that channel goes up by one (`read` event) unless the message is at or before their read marker. An edit counts people it newly mentions; nobody is ever counted twice for one message. Deleting a message takes it off the counts it was on.
+
+### Slow mode and anti-spam
+
+A channel's `slowmode` (and its threads') refuses a message sooner than that many seconds after your last one there with `slow_mode` and `retryAfter`; `text.bypassSlowmode` ignores it. Server-wide, set in the panel: messages per 10 seconds per person (default 8), mentions per message (default 10), attachments per minute (default 10), and how many minutes someone new waits before posting (default 0; people with any role don't wait). Going over the message or attachment rate refuses with `slow_down` and `retryAfter`; three such refusals inside a minute time the person out of text for 5 minutes (not Admins). A timed-out person can read and be in voice, but posting, editing, reacting, uploading and starting threads are refused with `timed_out` (`timeoutUntil`, `retryAfter`), and their typing is not passed on.
 
 ## Channel files
 
@@ -140,20 +195,20 @@ Shapes (all binary values base64url without padding):
 
 | Op / event | Fields | What the server does |
 | --- | --- | --- |
-| `device.register` | `bundle` | Checks the shape and the self-signature (`invalid`), that `userId` is yours and the `deviceId` is not someone else's (`forbidden`), and at most 10 devices a person (`full`; re-registering a known device is fine). Stores it, ties this connection to it, and broadcasts `devices`. Replies `{}` |
+| `device.register` | `bundle` | Checks the shape and the self-signature (`invalid`), that `userId` is yours and the `deviceId` is not someone else's (`forbidden`), and at most 10 devices a person (`full`; re-registering a known device is fine). Another connection of the same device is replaced (`replaced`, 4001); a sixth device connected at once is refused (`too_many_devices`, see Several devices). Stores it, ties this connection to it, and broadcasts `devices`. Replies `{}` |
 | `device.remove` | `deviceId` | Removes a device: one of yours that is not the one this connection registered, or with `member.ban` anyone's (audited). A device in use by a connection is refused (`invalid`), an unknown one is `not_found`, someone else's without the permission `forbidden`. Deletes its bundle and every wrap addressed to it, broadcasts `devices`, and asks for a text rekey of every channel that has a text epoch (as after a ban). Devices whose `last_seen` (updated on every `device.register`, and daily for connected ones) is more than 90 days old are removed the same way at startup and once a day. Replies `{}` |
 | `devices` event, `hello.devices` | `devices: [bundle]` | Every registered device of everyone not banned. Sent again on every register, removal, ban and unban |
 | `history` event, `hello.history` | `history: bundle \| null` | The server's history device (`userId` 0), when the operator has turned it on |
-| `e2ee.commit` | `commit` | The sender must be one of your registered devices (`invalid`) and its signature must verify (`invalid`). **Text**: every recipient must be a registered device of someone not banned, or the history device (`invalid`); wraps for the devices of someone kicked and not yet reconnected are dropped (not stored or delivered, and left out of `stored`). `epoch` = latest + 1 makes a new epoch; an existing epoch with `share: true` on the commit (unsigned) is a share and only stores wraps for devices without one; anything else is `stale`. **Voice**: the channel must be a voice channel you are in; `epoch` must be the channel's current + 1 and, while the server has asked a device (`e2ee.rekey`), only that device may commit (`stale` otherwise); every recipient must be the device of someone in the channel. Voice commits are only kept in memory. Replies `{ created, stored }`: whether this commit made the epoch, and the device ids that got a wrap from it. **A commit for an existing epoch without `share: true` is a new epoch that lost a race: nothing of it is stored or delivered, and it replies `created: false`**: the app must then drop its own secret and use the epoch it receives |
+| `e2ee.commit` | `commit` | You must be able to view the channel (`not_found`). The sender must be one of your registered devices (`invalid`) and its signature must verify (`invalid`). **Text** (a channel or a thread): every recipient must be a registered device of someone not banned who can view the channel, or the history device (`invalid`); wraps for the devices of someone kicked and not yet reconnected are dropped (not stored or delivered, and left out of `stored`). `epoch` = latest + 1 makes a new epoch; an existing epoch with `share: true` on the commit (unsigned) is a share and only stores wraps for devices without one; anything else is `stale`. **Voice**: the channel must be a voice channel you are in; `epoch` must be the channel's current + 1 and, while the server has asked a device (`e2ee.rekey`), only that device may commit (`stale` otherwise); every recipient must be the device of someone in the channel. Voice commits are only kept in memory. Replies `{ created, stored }`: whether this commit made the epoch, and the device ids that got a wrap from it. **A commit for an existing epoch without `share: true` is a new epoch that lost a race: nothing of it is stored or delivered, and it replies `created: false`**: the app must then drop its own secret and use the epoch it receives |
 | `e2ee.commit` event | `commit` | A delivered commit, to each recipient device's connection |
-| `e2ee.keys` | `channelId` | Needs a registered device. Replies `{ latest, epochs: [delivered commit] }` with every text epoch of the channel this device holds a wrap for (latest is 0 before the first). For epochs it lacks: the history device, if there is one and holds them, shares them at once (each as an `e2ee.commit` event signed by the history device, and also in this reply); for the rest, online devices that hold them get `e2ee.need`, at most every 30 seconds per channel and device |
+| `e2ee.keys` | `channelId` | Needs a registered device and `channel.view`. Replies `{ latest, epochs: [delivered commit] }` with every text epoch of the channel this device holds a wrap for (latest is 0 before the first). For epochs it lacks: the history device, if there is one and holds them, shares them at once (each as an `e2ee.commit` event signed by the history device, and also in this reply); for the rest, online devices that hold them (of people who can still view the channel) get `e2ee.need`, at most every 30 seconds per channel and device |
 | `e2ee.need` event | `channelId`, `device`, `epochs` | Please share these epochs (the ones you hold) with `device`. `device` may be the history device |
-| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Please commit `epoch` for `devices`. **Text**: after a ban, kick or device removal, for every channel that has a text epoch, sent to the longest-connected online device of someone not banned; `devices` is every eligible device plus the history device, less the devices of anyone kicked who has not reconnected since. If that device disconnects first, or is still connected but has not committed within 30 seconds, the next not yet asked is; after every online device has been asked, it starts over from the longest connected. A device that registers later is asked if nobody was. **Voice**: about 300 ms after the people in a voice channel change (join, leave, move, disconnect, kick, channel deleted), sent to the device that has been in it longest, with the devices of everyone in it. If that device leaves first, the next is asked; if it stays but has not committed within 10 seconds, the next not yet asked is (and only it may commit), starting over after every one has been asked. An empty channel forgets its voice epoch, so the next starts at 1 |
+| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Please commit `epoch` for `devices`. **Text**: after a ban, kick or device removal, for every channel (and thread) that has a text epoch, and after who can view a channel changes (roles, overrides, a role deleted), for that channel and its threads; sent to the longest-connected online device of someone not banned who can view it; `devices` is every device of the people who can view it plus the history device, less the devices of anyone kicked who has not reconnected since. If that device disconnects first, or is still connected but has not committed within 30 seconds, the next not yet asked is; after every online device has been asked, it starts over from the longest connected. A device that registers later is asked if nobody was. **Voice**: about 300 ms after the people in a voice channel change (join, leave, move, disconnect, kick, channel deleted), sent to the device that has been in it longest, with the devices of everyone in it. If that device leaves first, the next is asked; if it stays but has not committed within 10 seconds, the next not yet asked is (and only it may commit), starting over after every one has been asked. An empty channel forgets its voice epoch, so the next starts at 1 |
 
 ## Voice
 
-Each voice channel is a LiveKit room named by the channel id; text channels have none. `channel.join` returns a LiveKit token for that room, good for two minutes to connect; LiveKit renews it while connected. The app connects `livekit-client` to the same host and port (signalling is proxied at `/rtc`).
+Each voice channel is a LiveKit room named by the channel id; text channels and threads have none. `channel.join` returns a LiveKit token for that room, good for two minutes to connect; LiveKit renews it while connected. The app connects `livekit-client` to the same host and port (signalling is proxied at `/rtc`). The LiveKit identity is the person's id, so a person is in voice on one device at a time.
 
-The token lets a person publish a microphone track, plus screen share video and audio when the channel allows it, and nothing if they are server-muted. The app publishes Opus at the channel's `bitrate`, and screen shares at no more than 1920x1080 and 30 frames a second. That cap is the app's; the server cannot see a stream's resolution.
+The token lets a person publish a microphone track with `voice.speak`, plus screen share video and audio with `voice.screenshare` when the channel allows it, and nothing if they are server-muted. The app publishes Opus at the channel's `bitrate`, and screen shares at no more than 1920x1080 and 30 frames a second. That cap is the app's; the server cannot see a stream's resolution.
 
 The server keeps its own record of who is in which channel and removes any media connection that does not match it, so a kicked or moved person cannot stay in a room on an old token.

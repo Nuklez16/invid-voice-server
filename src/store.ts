@@ -3,9 +3,13 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { ADMIN_ROLE, EVERYONE_DEFAULTS, EVERYONE_ROLE, LEGACY_KEYS, type Override, type Role } from "./permissions.ts";
 
-/** Voice channels are joined to talk and also keep a chat; text channels only chat. */
-export type ChannelKind = "voice" | "text";
+export type { Override, Role } from "./permissions.ts";
+
+/** Voice channels are joined to talk and also keep a chat; text channels only chat; a thread hangs off either. */
+export type ChannelKind = "voice" | "text" | "thread";
+/** The kinds a channel can be made as; threads come from thread.create. */
 export const CHANNEL_KINDS: readonly ChannelKind[] = ["voice", "text"];
 
 export interface Channel {
@@ -15,13 +19,54 @@ export interface Channel {
   kind: ChannelKind;
   topic: string;
   position: number;
-  /** Reserved for sub-channels; always null for now. */
+  /** A thread's channel; null otherwise. */
   parentId: string | null;
   codec: "opus";
   /** Target audio bitrate in bits a second. */
   bitrate: number;
   screenshare: boolean;
   isDefault: boolean;
+  /** Seconds between one person's messages; 0 is off. A thread shows its parent's. */
+  slowmode: number;
+}
+
+/** A thread: a channel of kind "thread" with a few more fields. */
+export interface Thread extends Channel {
+  kind: "thread";
+  parentId: string;
+  /** The message it started from, or null. */
+  originId: number | null;
+  creatorId: number | null;
+  archived: boolean;
+  locked: boolean;
+  /** Messages in it, not counting deleted ones. */
+  count: number;
+  /** When the last message was posted, or null. */
+  lastAt: number | null;
+  createdAt: number;
+}
+
+/** What an origin message carries about the thread started from it. */
+export interface ThreadSummary {
+  id: string;
+  name: string;
+  count: number;
+  lastAt: number | null;
+}
+
+/** Who a message mentions, as the app declared it beside the sealed text. */
+export interface Mentions {
+  users: number[];
+  roles: string[];
+  everyone: boolean;
+  here: boolean;
+}
+
+export interface ReadMarker {
+  channelId: string;
+  lastReadId: number;
+  /** Messages after lastReadId that mention the person. */
+  mentions: number;
 }
 
 export interface Member {
@@ -32,6 +77,8 @@ export interface Member {
   lastSeen: number;
   serverMuted: boolean;
   admin: boolean;
+  /** Until when they may not post (ms), or null. May be in the past. */
+  timeoutUntil: number | null;
 }
 
 /** Text sealed by the app (docs/e2ee.md): the server stores it and cannot read it. */
@@ -58,6 +105,12 @@ export interface Message {
   replyTo: Reply | null;
   /** Reactions in the order each was first given. `emoji` is the character, or `:name:` for a server emoji. */
   reactions: Reaction[];
+  /** The mention metadata it was sent (or last edited) with; null for none. */
+  mentions: Mentions | null;
+  pinnedAt: number | null;
+  pinnedBy: number | null;
+  /** The thread started from this message, if any. */
+  thread: ThreadSummary | null;
 }
 
 export interface Reply {
@@ -170,7 +223,7 @@ export interface CommitHeader {
 export type DeliveredCommit = CommitHeader & { wraps: Wrap[] };
 
 export const BITRATES = { min: 16_000, default: 64_000, max: 128_000 };
-export const ADMIN_ROLE = "admin";
+export { ADMIN_ROLE, EVERYONE_ROLE };
 
 /** Every setting, with its default. Stored as text. */
 export const DEFAULT_SETTINGS = {
@@ -206,6 +259,14 @@ export const DEFAULT_SETTINGS = {
   maxAudioMb: "20",
   /** "1" gives the server a history device so newcomers read text history at once (docs/e2ee.md). */
   historyEscrow: "0",
+  /** Anti-spam: messages one person may send in 10 seconds. */
+  spamMessages: "8",
+  /** Anti-spam: the most people and roles one message may mention. */
+  spamMentions: "10",
+  /** Anti-spam: attachments one person may send in a minute. */
+  spamAttachments: "10",
+  /** Anti-spam: minutes someone new waits before posting (people with a role don't). */
+  spamNewMemberMinutes: "0",
 };
 export type SettingKey = keyof typeof DEFAULT_SETTINGS;
 
@@ -353,6 +414,49 @@ const SCHEMA = [
    CREATE INDEX epoch_wraps_device ON epoch_wraps (device_id, channel_id);
    ALTER TABLE messages ADD COLUMN sealed TEXT;
    ALTER TABLE files ADD COLUMN meta TEXT;`,
+  // Community features (docs/design/community.md): roles with a place in the
+  // order, the everyone role, channel overrides, threads, slow mode, time-outs,
+  // pins, mention metadata, read markers and per-person mention counts.
+  // Permission names from before roles are renamed; admins keep Admin.
+  `ALTER TABLE roles ADD COLUMN colour TEXT;
+   ALTER TABLE roles ADD COLUMN position INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE roles ADD COLUMN mentionable INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE roles ADD COLUMN hoist INTEGER NOT NULL DEFAULT 0;
+   ${Object.entries(LEGACY_KEYS).map(([old, now]) => `UPDATE roles SET permissions = replace(permissions, '"${old}"', '"${now}"');`).join("\n   ")}
+   INSERT INTO roles (id, name, permissions, position) VALUES ('${EVERYONE_ROLE}', 'everyone', '${JSON.stringify(EVERYONE_DEFAULTS)}', 0);
+   CREATE TABLE channel_overrides (
+     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+     target TEXT NOT NULL,
+     allow TEXT NOT NULL,
+     deny TEXT NOT NULL,
+     PRIMARY KEY (channel_id, target)
+   ) STRICT;
+   ALTER TABLE channels ADD COLUMN slowmode INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE channels ADD COLUMN origin_id INTEGER;
+   ALTER TABLE channels ADD COLUMN creator_id INTEGER;
+   ALTER TABLE channels ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE channels ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE channels ADD COLUMN active_at INTEGER;
+   CREATE INDEX channels_parent ON channels (parent_id);
+   CREATE INDEX channels_origin ON channels (origin_id);
+   ALTER TABLE members ADD COLUMN timeout_until INTEGER;
+   ALTER TABLE messages ADD COLUMN mentions TEXT;
+   ALTER TABLE messages ADD COLUMN pinned_at INTEGER;
+   ALTER TABLE messages ADD COLUMN pinned_by INTEGER;
+   CREATE INDEX messages_pinned ON messages (channel_id, pinned_at) WHERE pinned_at IS NOT NULL;
+   CREATE TABLE message_mentions (
+     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+     member_id INTEGER NOT NULL,
+     PRIMARY KEY (message_id, member_id)
+   ) STRICT;
+   CREATE INDEX message_mentions_member ON message_mentions (member_id, message_id);
+   CREATE TABLE read_markers (
+     member_id INTEGER NOT NULL,
+     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+     last_read_id INTEGER NOT NULL DEFAULT 0,
+     mentions INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (member_id, channel_id)
+   ) STRICT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -385,11 +489,14 @@ function toFile(row: Row): ChannelFile {
   };
 }
 
-function toChannel(row: Row): Channel {
-  return {
+const nullableNumber = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
+
+function toChannel(row: Row): Channel | Thread {
+  const kind: ChannelKind = row.kind === "text" ? "text" : row.kind === "thread" ? "thread" : "voice";
+  const channel: Channel = {
     id: String(row.id),
     name: String(row.name),
-    kind: row.kind === "text" ? "text" : "voice",
+    kind,
     topic: String(row.topic),
     position: Number(row.position),
     parentId: row.parent_id === null ? null : String(row.parent_id),
@@ -397,7 +504,45 @@ function toChannel(row: Row): Channel {
     bitrate: Number(row.bitrate),
     screenshare: Boolean(row.screenshare),
     isDefault: Boolean(row.is_default),
+    // A thread follows its parent's slow mode.
+    slowmode: Number(kind === "thread" ? row.parent_slowmode ?? 0 : row.slowmode),
   };
+  if (kind !== "thread") return channel;
+  return {
+    ...channel,
+    kind: "thread",
+    parentId: String(row.parent_id),
+    originId: nullableNumber(row.origin_id),
+    creatorId: nullableNumber(row.creator_id),
+    archived: Boolean(row.archived),
+    locked: Boolean(row.locked),
+    count: Number(row.message_count ?? 0),
+    lastAt: nullableNumber(row.last_at),
+    createdAt: Number(row.created_at),
+  };
+}
+
+/** Channels with what a thread also shows: its parent's slow mode, how many messages, the last one's time. */
+const CHANNEL_SELECT = `SELECT c.*, p.slowmode AS parent_slowmode,
+  CASE WHEN c.kind = 'thread' THEN (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL) END AS message_count,
+  CASE WHEN c.kind = 'thread' THEN (SELECT MAX(m.created_at) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL) END AS last_at
+  FROM channels c LEFT JOIN channels p ON p.id = c.parent_id`;
+
+function toRole(row: Row): Role {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    colour: row.colour === null || row.colour === undefined ? null : String(row.colour),
+    position: Number(row.position),
+    // Names from before roles read as they are called now.
+    permissions: [...new Set((JSON.parse(String(row.permissions)) as string[]).map((key) => LEGACY_KEYS[key] ?? key))],
+    mentionable: Boolean(row.mentionable),
+    hoist: Boolean(row.hoist),
+  };
+}
+
+function toOverride(row: Row): Override {
+  return { channelId: String(row.channel_id), target: String(row.target), allow: JSON.parse(String(row.allow)) as string[], deny: JSON.parse(String(row.deny)) as string[] };
 }
 
 function toMember(row: Row): Member {
@@ -409,6 +554,7 @@ function toMember(row: Row): Member {
     lastSeen: Number(row.last_seen),
     serverMuted: Boolean(row.server_muted),
     admin: Boolean(row.admin),
+    timeoutUntil: nullableNumber(row.timeout_until),
   };
 }
 
@@ -426,6 +572,10 @@ function toMessage(row: Row): Message {
     attachments: [],
     replyTo: row.reply_to === null || row.reply_to === undefined ? null : { id: Number(row.reply_to), author: { id: 0, username: "" }, body: "", sealed: null, deleted: true, attachments: 0 },
     reactions: [],
+    mentions: deleted || typeof row.mentions !== "string" ? null : JSON.parse(row.mentions) as Mentions,
+    pinnedAt: nullableNumber(row.pinned_at),
+    pinnedBy: nullableNumber(row.pinned_by),
+    thread: null,
   };
 }
 
@@ -438,8 +588,16 @@ const MEMBER_SELECT = `SELECT m.*, EXISTS (
 ) AS admin FROM members m`;
 const MESSAGE_SELECT = `SELECT g.*, m.username, m.avatar FROM messages g JOIN members m ON m.id = g.author_id`;
 
+/** Which page of history: the latest, or before, after or around a message id. */
+export type HistoryCursor = { before?: number; after?: number; around?: number };
+
 export class Store {
   private readonly db: DatabaseSync;
+  /**
+   * Goes up whenever roles, who holds them, channel overrides or channels
+   * change, so the hub knows its permission snapshot is stale.
+   */
+  rev = 0;
 
   /** `path` is a file, or ":memory:" in tests. */
   constructor(path: string) {
@@ -449,6 +607,7 @@ export class Store {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
     this.migrate();
     this.seed();
+    this.normalizeRoles();
   }
 
   close(): void {
@@ -540,13 +699,72 @@ export class Store {
 
   // Channels
 
+  /** The channels in the sidebar, in order; threads are not among them. */
   channels(): Channel[] {
-    return this.all("SELECT * FROM channels ORDER BY position, created_at").map(toChannel);
+    return this.all(`${CHANNEL_SELECT} WHERE c.kind != 'thread' ORDER BY c.position, c.created_at`).map(toChannel);
   }
 
-  channel(id: string): Channel | undefined {
-    const row = this.one("SELECT * FROM channels WHERE id = ?", id);
+  /** A channel or a thread. */
+  channel(id: string): Channel | Thread | undefined {
+    const row = this.one(`${CHANNEL_SELECT} WHERE c.id = ?`, id);
     return row && toChannel(row);
+  }
+
+  /** Every channel id with its parent, for threads. */
+  threadParents(): Map<string, string> {
+    return new Map(this.all("SELECT id, parent_id FROM channels WHERE kind = 'thread'").map((row) => [String(row.id), String(row.parent_id)]));
+  }
+
+  // Threads
+
+  /** A channel's threads, most recently active first; `archived` picks archived or open ones. */
+  threads(parentId: string, archived?: boolean): Thread[] {
+    const rows = archived === undefined
+      ? this.all(`${CHANNEL_SELECT} WHERE c.kind = 'thread' AND c.parent_id = ? ORDER BY COALESCE(c.active_at, c.created_at) DESC`, parentId)
+      : this.all(`${CHANNEL_SELECT} WHERE c.kind = 'thread' AND c.parent_id = ? AND c.archived = ? ORDER BY COALESCE(c.active_at, c.created_at) DESC`, parentId, archived ? 1 : 0);
+    return rows.map(toChannel) as Thread[];
+  }
+
+  /** The thread started from a message, if any. */
+  threadFrom(messageId: number): Thread | undefined {
+    const row = this.one(`${CHANNEL_SELECT} WHERE c.kind = 'thread' AND c.origin_id = ?`, messageId);
+    return row ? toChannel(row) as Thread : undefined;
+  }
+
+  createThread(input: { parentId: string; name: string; originId: number | null; creatorId: number }): Thread {
+    const id = `th_${randomId(12)}`;
+    const now = Date.now();
+    this.run(
+      `INSERT INTO channels (id, name, kind, topic, position, parent_id, bitrate, screenshare, is_default, created_at, origin_id, creator_id, active_at)
+       VALUES (?, ?, 'thread', '', 0, ?, ?, 0, 0, ?, ?, ?, ?)`,
+      id, input.name, input.parentId, BITRATES.default, now, input.originId, input.creatorId, now,
+    );
+    this.rev += 1;
+    return this.channel(id) as Thread;
+  }
+
+  updateThread(id: string, change: { name?: string; archived?: boolean; locked?: boolean }): Thread | undefined {
+    const current = this.channel(id);
+    if (!current || current.kind !== "thread") return undefined;
+    const thread = current as Thread;
+    this.run(
+      "UPDATE channels SET name = ?, archived = ?, locked = ?, active_at = CASE WHEN ? THEN ? ELSE active_at END WHERE id = ?",
+      change.name ?? thread.name, (change.archived ?? thread.archived) ? 1 : 0, (change.locked ?? thread.locked) ? 1 : 0,
+      // Unarchiving restarts the idle clock.
+      change.archived === false && thread.archived ? 1 : 0, Date.now(), id,
+    );
+    return this.channel(id) as Thread;
+  }
+
+  /** A message was posted in a thread: it is active now. */
+  touchThread(id: string): void {
+    this.run("UPDATE channels SET active_at = ? WHERE id = ? AND kind = 'thread'", Date.now(), id);
+  }
+
+  /** Archives open threads with no activity since `before`; returns their ids. */
+  archiveIdleThreads(before: number): string[] {
+    return this.all("UPDATE channels SET archived = 1 WHERE kind = 'thread' AND archived = 0 AND COALESCE(active_at, created_at) < ? RETURNING id", before)
+      .map((row) => String(row.id));
   }
 
   createChannel(input: { name: string; kind?: ChannelKind; topic?: string; bitrate?: number; screenshare?: boolean }): Channel {
@@ -554,31 +772,35 @@ export class Store {
     const kind = input.kind ?? "voice";
     // People land in the default channel, so only a voice channel can be it.
     const hasDefault = Boolean(this.one("SELECT 1 FROM channels WHERE is_default = 1"));
-    const position = Number(this.one("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM channels")!.p);
+    const position = Number(this.one("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM channels WHERE kind != 'thread'")!.p);
     this.run(
       "INSERT INTO channels (id, name, kind, topic, position, bitrate, screenshare, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       id, input.name, kind, input.topic ?? "", position, input.bitrate ?? BITRATES.default, input.screenshare === false ? 0 : 1, !hasDefault && kind === "voice" ? 1 : 0, Date.now(),
     );
+    this.rev += 1;
     return this.channel(id)!;
   }
 
-  updateChannel(id: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "isDefault">>): Channel | undefined {
+  updateChannel(id: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "isDefault" | "slowmode">>): Channel | undefined {
     const current = this.channel(id);
     if (!current) return undefined;
     const next = { ...current, ...change };
     this.transaction(() => {
       if (change.isDefault) this.run("UPDATE channels SET is_default = 0");
       this.run(
-        "UPDATE channels SET name = ?, topic = ?, bitrate = ?, screenshare = ?, is_default = ? WHERE id = ?",
-        next.name, next.topic, next.bitrate, next.screenshare ? 1 : 0, change.isDefault ? 1 : current.isDefault ? 1 : 0, id,
+        "UPDATE channels SET name = ?, topic = ?, bitrate = ?, screenshare = ?, is_default = ?, slowmode = ? WHERE id = ?",
+        next.name, next.topic, next.bitrate, next.screenshare ? 1 : 0, change.isDefault ? 1 : current.isDefault ? 1 : 0, next.slowmode, id,
       );
     });
+    this.rev += 1;
     return this.channel(id);
   }
 
-  /** Deletes a channel and its text. The default channel stays. */
+  /** Deletes a channel (or thread) with its text and threads. The default channel stays. */
   deleteChannel(id: string): boolean {
-    return this.run("DELETE FROM channels WHERE id = ? AND is_default = 0", id).changes > 0;
+    const gone = this.run("DELETE FROM channels WHERE id = ? AND is_default = 0", id).changes > 0;
+    this.rev += 1;
+    return gone;
   }
 
   // Channel files
@@ -649,6 +871,14 @@ export class Store {
           reactions.set(emoji, [...(reactions.get(emoji) ?? []), Number(row.user_id)]);
         }
         message.reactions = [...reactions].map(([emoji, userIds]) => ({ emoji, userIds }));
+      }
+    }
+    if (messages.length > 0) {
+      const marks = messages.map(() => "?").join(",");
+      const threads = this.all(`${CHANNEL_SELECT} WHERE c.kind = 'thread' AND c.origin_id IN (${marks})`, ...messages.map((message) => message.id)).map(toChannel) as Thread[];
+      for (const thread of threads) {
+        const origin = messages.find((message) => message.id === thread.originId);
+        if (origin) origin.thread = { id: thread.id, name: thread.name, count: thread.count, lastAt: thread.lastAt };
       }
     }
     const replied = [...new Set(messages.flatMap((message) => (message.replyTo && !message.deleted ? [message.replyTo.id] : [])))];
@@ -728,6 +958,7 @@ export class Store {
     this.transaction(() => {
       order.forEach((id, position) => this.run("UPDATE channels SET position = ? WHERE id = ?", position, id));
     });
+    this.rev += 1;
   }
 
   // Members
@@ -756,15 +987,107 @@ export class Store {
     this.run("UPDATE members SET server_muted = ? WHERE id = ?", muted ? 1 : 0, id);
   }
 
+  /** Times someone out of text until `until` (ms), or lifts it with null. */
+  setTimeoutUntil(id: number, until: number | null): void {
+    this.run("UPDATE members SET timeout_until = ? WHERE id = ?", until, id);
+  }
+
   // Roles
 
-  /** The permissions a member holds across their roles. "*" is everything. */
+  /** Every role, bottom (everyone) to top (Admin). */
+  roles(): Role[] {
+    return this.all("SELECT * FROM roles ORDER BY position, id").map(toRole);
+  }
+
+  role(id: string): Role | undefined {
+    const row = this.one("SELECT * FROM roles WHERE id = ?", id);
+    return row && toRole(row);
+  }
+
+  /** The server permissions of a member: everyone's and their roles'. "*" is everything. */
   permissions(memberId: number): string[] {
     const rows = this.all(
-      "SELECT r.permissions FROM member_roles m JOIN roles r ON r.id = m.role_id WHERE m.member_id = ?",
-      memberId,
+      "SELECT r.* FROM roles r WHERE r.id = ? OR r.id IN (SELECT role_id FROM member_roles WHERE member_id = ?)",
+      EVERYONE_ROLE, memberId,
     );
-    return [...new Set(rows.flatMap((row) => JSON.parse(String(row.permissions)) as string[]))];
+    const all = new Set(rows.map(toRole).flatMap((role) => role.permissions));
+    return all.has("*") ? ["*"] : [...all];
+  }
+
+  /** Keeps everyone at 0, the other roles at 1, 2, … in their order, and Admin at the top. */
+  private normalizeRoles(): void {
+    const middle = this.all("SELECT id FROM roles WHERE id NOT IN (?, ?) ORDER BY position, id", EVERYONE_ROLE, ADMIN_ROLE).map((row) => String(row.id));
+    this.transaction(() => {
+      this.run("UPDATE roles SET position = 0 WHERE id = ?", EVERYONE_ROLE);
+      middle.forEach((id, index) => this.run("UPDATE roles SET position = ? WHERE id = ?", index + 1, id));
+      this.run("UPDATE roles SET position = ? WHERE id = ?", middle.length + 1, ADMIN_ROLE);
+    });
+    this.rev += 1;
+  }
+
+  /** A new role at the bottom, just above everyone. */
+  createRole(input: Omit<Role, "id" | "position">): Role {
+    const id = `role_${randomId(10)}`;
+    this.run(
+      "INSERT INTO roles (id, name, permissions, colour, position, mentionable, hoist) VALUES (?, ?, ?, ?, 0, ?, ?)",
+      id, input.name, JSON.stringify(input.permissions), input.colour, input.mentionable ? 1 : 0, input.hoist ? 1 : 0,
+    );
+    this.normalizeRoles();
+    return this.role(id)!;
+  }
+
+  updateRole(id: string, change: Partial<Omit<Role, "id" | "position">>): Role | undefined {
+    const current = this.role(id);
+    if (!current) return undefined;
+    const next = { ...current, ...change };
+    this.run(
+      "UPDATE roles SET name = ?, permissions = ?, colour = ?, mentionable = ?, hoist = ? WHERE id = ?",
+      next.name, JSON.stringify(next.permissions), next.colour, next.mentionable ? 1 : 0, next.hoist ? 1 : 0, id,
+    );
+    this.rev += 1;
+    return this.role(id);
+  }
+
+  /** Deletes a role, who held it, and its channel overrides. */
+  deleteRole(id: string): void {
+    this.transaction(() => {
+      this.run("DELETE FROM channel_overrides WHERE target = ?", id);
+      this.run("DELETE FROM roles WHERE id = ?", id);
+    });
+    this.normalizeRoles();
+  }
+
+  /** `ids` bottom to top; everyone stays at the bottom and Admin at the top. */
+  reorderRoles(ids: string[]): void {
+    this.transaction(() => {
+      ids.forEach((id, index) => this.run("UPDATE roles SET position = ? WHERE id = ? AND id NOT IN (?, ?)", index + 1, id, EVERYONE_ROLE, ADMIN_ROLE));
+    });
+    this.normalizeRoles();
+  }
+
+  /** Who holds which roles. */
+  memberRoleMap(): Map<number, string[]> {
+    const map = new Map<number, string[]>();
+    for (const row of this.all("SELECT member_id, role_id FROM member_roles")) {
+      const id = Number(row.member_id);
+      map.set(id, [...(map.get(id) ?? []), String(row.role_id)]);
+    }
+    return map;
+  }
+
+  memberRoles(memberId: number): string[] {
+    return this.all("SELECT role_id FROM member_roles WHERE member_id = ?", memberId).map((row) => String(row.role_id));
+  }
+
+  /** Gives someone exactly `roleIds`. */
+  setMemberRoles(memberId: number, roleIds: string[], grantedBy: string): void {
+    this.transaction(() => {
+      this.run(`DELETE FROM member_roles WHERE member_id = ? AND role_id NOT IN (${roleIds.map(() => "?").join(",") || "''"})`, memberId, ...roleIds);
+      for (const roleId of roleIds) {
+        this.run("INSERT OR IGNORE INTO member_roles (member_id, role_id, granted_at, granted_by) VALUES (?, ?, ?, ?)", memberId, roleId, Date.now(), grantedBy);
+      }
+    });
+    this.rev += 1;
   }
 
   grantRole(memberId: number, roleId: string, grantedBy: string): void {
@@ -772,10 +1095,34 @@ export class Store {
       "INSERT OR IGNORE INTO member_roles (member_id, role_id, granted_at, granted_by) VALUES (?, ?, ?, ?)",
       memberId, roleId, Date.now(), grantedBy,
     );
+    this.rev += 1;
   }
 
   revokeRole(memberId: number, roleId: string): void {
     this.run("DELETE FROM member_roles WHERE member_id = ? AND role_id = ?", memberId, roleId);
+    this.rev += 1;
+  }
+
+  // Channel permission overrides
+
+  overrides(channelId?: string): Override[] {
+    return (channelId === undefined
+      ? this.all("SELECT * FROM channel_overrides ORDER BY channel_id, target")
+      : this.all("SELECT * FROM channel_overrides WHERE channel_id = ? ORDER BY target", channelId)).map(toOverride);
+  }
+
+  /** Sets a channel's override for `target`; both lists empty removes it. */
+  setOverride(channelId: string, target: string, allow: string[], deny: string[]): void {
+    if (allow.length === 0 && deny.length === 0) {
+      this.run("DELETE FROM channel_overrides WHERE channel_id = ? AND target = ?", channelId, target);
+    } else {
+      this.run(
+        `INSERT INTO channel_overrides (channel_id, target, allow, deny) VALUES (?, ?, ?, ?)
+         ON CONFLICT (channel_id, target) DO UPDATE SET allow = excluded.allow, deny = excluded.deny`,
+        channelId, target, JSON.stringify(allow), JSON.stringify(deny),
+      );
+    }
+    this.rev += 1;
   }
 
   // Privilege keys
@@ -828,10 +1175,13 @@ export class Store {
        ON CONFLICT (member_id) DO UPDATE SET reason = excluded.reason, banned_by = excluded.banned_by`,
       memberId, username, reason, bannedBy, Date.now(),
     );
+    this.rev += 1;
   }
 
   unban(memberId: number): boolean {
-    return this.run("DELETE FROM bans WHERE member_id = ?", memberId).changes > 0;
+    const gone = this.run("DELETE FROM bans WHERE member_id = ?", memberId).changes > 0;
+    this.rev += 1;
+    return gone;
   }
 
   banFor(memberId: number): Ban | undefined {
@@ -855,13 +1205,13 @@ export class Store {
    * New messages are sealed with an empty `body`; a plain body is only for
    * tests and rows from before encryption.
    */
-  addMessage(channelId: string, authorId: number, body: string | Sealed, attachmentIds: string[] = [], replyTo: number | null = null): Message {
+  addMessage(channelId: string, authorId: number, body: string | Sealed, attachmentIds: string[] = [], replyTo: number | null = null, mentions: Mentions | null = null): Message {
     let id = 0;
     const sealed = typeof body === "string" ? null : JSON.stringify(body);
     this.transaction(() => {
       const { lastInsertRowid } = this.run(
-        "INSERT INTO messages (channel_id, author_id, body, sealed, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?)",
-        channelId, authorId, typeof body === "string" ? body : "", sealed, Date.now(), replyTo,
+        "INSERT INTO messages (channel_id, author_id, body, sealed, created_at, reply_to, mentions) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        channelId, authorId, typeof body === "string" ? body : "", sealed, Date.now(), replyTo, mentions ? JSON.stringify(mentions) : null,
       );
       id = Number(lastInsertRowid);
       attachmentIds.forEach((attachment, position) => {
@@ -876,26 +1226,136 @@ export class Store {
     return row && this.withAttachments([toMessage(row)])[0];
   }
 
-  /** A page of history, oldest first, ending before message `before`. */
-  history(channelId: string, before: number | null, limit: number): { messages: Message[]; hasMore: boolean } {
-    const rows = this.all(
-      `${MESSAGE_SELECT} WHERE g.channel_id = ? AND g.id < ? ORDER BY g.id DESC LIMIT ?`,
-      channelId, before ?? Number.MAX_SAFE_INTEGER, limit + 1,
-    );
-    return { messages: this.withAttachments(rows.slice(0, limit).reverse().map(toMessage)), hasMore: rows.length > limit };
+  /**
+   * A page of history, oldest first: the latest `limit` messages, or those
+   * before or after a message id, or around one (up to half before it, the
+   * rest from it on). `hasBefore` and `hasAfter` say whether there is more
+   * either side of the page. A number is `before`, as older callers pass it.
+   */
+  history(channelId: string, cursor: HistoryCursor | number | null, limit: number): { messages: Message[]; hasBefore: boolean; hasAfter: boolean; hasMore: boolean } {
+    const at: HistoryCursor = typeof cursor === "number" ? { before: cursor } : cursor ?? {};
+    const older = (below: number, count: number) => count <= 0 ? [] : this.all(`${MESSAGE_SELECT} WHERE g.channel_id = ? AND g.id < ? ORDER BY g.id DESC LIMIT ?`, channelId, below, count).reverse();
+    const newer = (from: number, count: number) => count <= 0 ? [] : this.all(`${MESSAGE_SELECT} WHERE g.channel_id = ? AND g.id >= ? ORDER BY g.id LIMIT ?`, channelId, from, count);
+    let rows: Row[];
+    if (at.after !== undefined) rows = newer(at.after + 1, limit);
+    else if (at.around !== undefined) rows = [...older(at.around, Math.floor(limit / 2)), ...newer(at.around, limit - Math.floor(limit / 2))];
+    else rows = older(at.before ?? Number.MAX_SAFE_INTEGER, limit);
+    const exists = (sql: string, value: number) => Boolean(this.one(`SELECT 1 AS found FROM messages WHERE channel_id = ? AND ${sql} LIMIT 1`, channelId, value));
+    let hasBefore: boolean;
+    let hasAfter: boolean;
+    if (rows.length > 0) {
+      hasBefore = exists("id < ?", Number(rows[0].id));
+      hasAfter = exists("id > ?", Number(rows.at(-1)!.id));
+    } else if (at.after !== undefined) {
+      hasBefore = exists("id <= ?", at.after);
+      hasAfter = false;
+    } else if (at.around !== undefined) {
+      hasBefore = exists("id < ?", at.around);
+      hasAfter = exists("id >= ?", at.around);
+    } else {
+      hasBefore = false;
+      hasAfter = at.before !== undefined && exists("id >= ?", at.before);
+    }
+    return { messages: this.withAttachments(rows.map(toMessage)), hasBefore, hasAfter, hasMore: hasBefore };
   }
 
-  /** Replaces a message's text with `sealed`; any old plain text goes. */
-  editMessage(id: number, sealed: Sealed): Message | undefined {
-    this.run("UPDATE messages SET body = '', sealed = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL", JSON.stringify(sealed), Date.now(), id);
+  /** Replaces a message's text with `sealed` and its mention metadata; any old plain text goes. */
+  editMessage(id: number, sealed: Sealed, mentions: Mentions | null = null): Message | undefined {
+    this.run("UPDATE messages SET body = '', sealed = ?, mentions = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL", JSON.stringify(sealed), mentions ? JSON.stringify(mentions) : null, Date.now(), id);
     return this.message(id);
   }
 
-  /** Keeps the row so the conversation still reads in order; the text goes. */
+  /** Keeps the row so the conversation still reads in order; the text, reactions, pin and mentions go. */
   deleteMessage(id: number): Message | undefined {
-    this.run("UPDATE messages SET body = '', sealed = NULL, deleted_at = ? WHERE id = ? AND deleted_at IS NULL", Date.now(), id);
+    this.run("UPDATE messages SET body = '', sealed = NULL, mentions = NULL, pinned_at = NULL, pinned_by = NULL, deleted_at = ? WHERE id = ? AND deleted_at IS NULL", Date.now(), id);
     this.run("DELETE FROM reactions WHERE message_id = ?", id);
     return this.message(id);
+  }
+
+  // Pins
+
+  pin(messageId: number, by: number | null): void {
+    this.run("UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE id = ? AND pinned_at IS NULL", Date.now(), by, messageId);
+  }
+
+  unpin(messageId: number): void {
+    this.run("UPDATE messages SET pinned_at = NULL, pinned_by = NULL WHERE id = ?", messageId);
+  }
+
+  pinCount(channelId: string): number {
+    return Number(this.one("SELECT COUNT(*) AS count FROM messages WHERE channel_id = ? AND pinned_at IS NOT NULL", channelId)?.count ?? 0);
+  }
+
+  /** A channel's pinned messages, newest pin first. */
+  pins(channelId: string): Message[] {
+    return this.withAttachments(this.all(`${MESSAGE_SELECT} WHERE g.channel_id = ? AND g.pinned_at IS NOT NULL ORDER BY g.pinned_at DESC, g.id DESC`, channelId).map(toMessage));
+  }
+
+  // Mentions and read markers
+
+  /**
+   * Records that a message mentions `memberIds`. Someone already recorded is
+   * not counted again (an edit never re-notifies). For the rest, their count
+   * goes up when the message is after their read marker. Returns who was counted.
+   */
+  addMentions(messageId: number, channelId: string, memberIds: number[]): number[] {
+    return this.transaction(() => {
+      const counted: number[] = [];
+      for (const memberId of memberIds) {
+        if (this.run("INSERT OR IGNORE INTO message_mentions (message_id, member_id) VALUES (?, ?)", messageId, memberId).changes === 0) continue;
+        const marker = this.one("SELECT last_read_id FROM read_markers WHERE member_id = ? AND channel_id = ?", memberId, channelId);
+        if (marker && Number(marker.last_read_id) >= messageId) continue;
+        this.run(
+          `INSERT INTO read_markers (member_id, channel_id, last_read_id, mentions) VALUES (?, ?, 0, 1)
+           ON CONFLICT (member_id, channel_id) DO UPDATE SET mentions = mentions + 1`,
+          memberId, channelId,
+        );
+        counted.push(memberId);
+      }
+      return counted;
+    });
+  }
+
+  /** A deleted message mentions nobody any more: unread counts it was in go down. Returns whose changed. */
+  dropMentions(messageId: number, channelId: string): number[] {
+    return this.transaction(() => {
+      const who = this.all("SELECT member_id FROM message_mentions WHERE message_id = ?", messageId).map((row) => Number(row.member_id));
+      const changed: number[] = [];
+      for (const memberId of who) {
+        const result = this.run("UPDATE read_markers SET mentions = MAX(mentions - 1, 0) WHERE member_id = ? AND channel_id = ? AND last_read_id < ? AND mentions > 0", memberId, channelId, messageId);
+        if (result.changes > 0) changed.push(memberId);
+      }
+      this.run("DELETE FROM message_mentions WHERE message_id = ?", messageId);
+      return changed;
+    });
+  }
+
+  readMarker(memberId: number, channelId: string): ReadMarker {
+    const row = this.one("SELECT * FROM read_markers WHERE member_id = ? AND channel_id = ?", memberId, channelId);
+    return { channelId, lastReadId: Number(row?.last_read_id ?? 0), mentions: Number(row?.mentions ?? 0) };
+  }
+
+  readMarkers(memberId: number): ReadMarker[] {
+    return this.all("SELECT * FROM read_markers WHERE member_id = ? ORDER BY channel_id", memberId)
+      .map((row) => ({ channelId: String(row.channel_id), lastReadId: Number(row.last_read_id), mentions: Number(row.mentions) }));
+  }
+
+  /** Moves a read marker forward to `messageId` (never back) and counts the mentions after it again. */
+  markRead(memberId: number, channelId: string, messageId: number): ReadMarker {
+    return this.transaction(() => {
+      const last = Math.max(this.readMarker(memberId, channelId).lastReadId, messageId);
+      const mentions = Number(this.one(
+        `SELECT COUNT(*) AS count FROM message_mentions x JOIN messages g ON g.id = x.message_id
+         WHERE x.member_id = ? AND g.channel_id = ? AND g.id > ? AND g.deleted_at IS NULL`,
+        memberId, channelId, last,
+      )?.count ?? 0);
+      this.run(
+        `INSERT INTO read_markers (member_id, channel_id, last_read_id, mentions) VALUES (?, ?, ?, ?)
+         ON CONFLICT (member_id, channel_id) DO UPDATE SET last_read_id = excluded.last_read_id, mentions = excluded.mentions`,
+        memberId, channelId, last, mentions,
+      );
+      return { channelId, lastReadId: last, mentions };
+    });
   }
 
   // End-to-end encryption: devices, text epochs and wrapped epoch secrets

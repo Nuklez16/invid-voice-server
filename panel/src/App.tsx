@@ -9,14 +9,17 @@ import {
   type Emoji,
   type LogLine,
   type Member,
+  type Override,
   type Overview,
+  type PermissionKeys,
   type PrivilegeKey,
+  type Role,
   type Settings,
 } from "./api";
 import logo from "./logo.svg";
 
 const POLL_MS = 4000;
-const TABS = ["Overview", "Channels", "People", "Emoji", "Privilege keys", "Settings", "Logs"] as const;
+const TABS = ["Overview", "Channels", "Roles", "People", "Emoji", "Privilege keys", "Settings", "Logs"] as const;
 type Tab = (typeof TABS)[number];
 
 const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -179,6 +182,7 @@ function Dashboard({ version, onSignedOut }: { version: string; onSignedOut: () 
       <main class="page">
         {tab === "Overview" && <OverviewTab onSignedOut={onSignedOut} />}
         {tab === "Channels" && <ChannelsTab onSignedOut={onSignedOut} />}
+        {tab === "Roles" && <RolesTab onSignedOut={onSignedOut} />}
         {tab === "People" && <PeopleTab onSignedOut={onSignedOut} />}
         {tab === "Emoji" && <EmojiTab onSignedOut={onSignedOut} />}
         {tab === "Privilege keys" && <KeysTab onSignedOut={onSignedOut} />}
@@ -353,15 +357,20 @@ function ChannelEditor({ channel, bitrates, onClose, onSave }: {
   onClose: () => void;
   onSave: (change: object) => void;
 }) {
-  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault });
+  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault, slowmode: channel.slowmode });
   // Bitrate, screen sharing and being the default only mean something where people talk.
   const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
         <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
+        <Field label="Slow mode" hint="How long each person waits between messages here, and in its threads. People with Bypass slow mode don't.">
+          <select class="input" value={form.slowmode} onChange={(event) => setForm({ ...form, slowmode: Number(event.currentTarget.value) })}>
+            {[...new Set([...SLOWMODES, form.slowmode])].sort((a, b) => a - b).map((seconds) => <option key={seconds} value={seconds}>{slowmodeLabel(seconds)}</option>)}
+          </select>
+        </Field>
         {voice && (
           <>
             <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
@@ -375,6 +384,250 @@ function ChannelEditor({ channel, bitrates, onClose, onSave }: {
           <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
           <button class="button button--primary">Save</button>
         </div>
+        <ChannelPermissions channel={channel} />
+      </form>
+    </div>
+  );
+}
+
+const SLOWMODES = [0, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600];
+
+function slowmodeLabel(seconds: number): string {
+  if (seconds === 0) return "Off";
+  if (seconds < 60) return `${seconds} seconds`;
+  if (seconds < 3600) return `${seconds / 60} minute${seconds === 60 ? "" : "s"}`;
+  return `${seconds / 3600} hour${seconds === 3600 ? "" : "s"}`;
+}
+
+/** What each permission is called in the panel. */
+const PERMISSION_LABELS: Record<string, [string, string]> = {
+  "channel.manage": ["Manage channels", "Create, edit, reorder and delete channels, their permissions and slow mode"],
+  "member.kick": ["Kick", "Disconnect people below them"],
+  "member.move": ["Move", "Move people below them between voice channels"],
+  "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],
+  "member.ban": ["Ban", "Ban and unban people below them"],
+  "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
+  "server.manage": ["Manage server", "Anti-spam settings"],
+  "channel.view": ["View channel", "See it, its history, typing and files"],
+  "voice.connect": ["Connect", "Join the voice channel"],
+  "voice.speak": ["Speak", "Use their microphone in voice"],
+  "voice.screenshare": ["Share screen", "Share a screen where the channel allows it"],
+  "text.send": ["Send messages", "Post in the chat"],
+  "text.attach": ["Attach files", "Send attachments and use channel files"],
+  "text.react": ["Add reactions", "React to messages"],
+  "text.mentionEveryone": ["Mention @everyone", "Use @everyone, @here and roles that aren't mentionable"],
+  "text.manage": ["Manage messages", "Delete others' messages and files, pin, and manage threads"],
+  "text.bypassSlowmode": ["Bypass slow mode", "Not limited by a channel's slow mode"],
+  "thread.create": ["Start threads", "Start threads off messages or the channel"],
+};
+
+const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;
+
+function RoleName({ role }: { role: Role }) {
+  return <><span class="swatch" style={role.colour ? { background: role.colour } : undefined} aria-hidden="true" />{role.id === "everyone" ? "@everyone" : role.name}</>;
+}
+
+/** A channel's permission overrides: for everyone or a role, each permission inherited, allowed or denied. */
+function ChannelPermissions({ channel }: { channel: Channel }) {
+  const [roles, setRoles] = useState<{ roles: Role[]; keys: PermissionKeys } | null>(null);
+  const [overrides, setOverrides] = useState<Override[]>([]);
+  const [target, setTarget] = useState("everyone");
+  const [draft, setDraft] = useState<Record<string, "allow" | "deny" | "">>({});
+  const [act, error, busy] = useAction(() => undefined);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    void api<{ roles: Role[]; keys: PermissionKeys }>("/roles").then(setRoles, () => undefined);
+    void api<{ overrides: Override[] }>(`/channels/${channel.id}/overrides`).then((data) => setOverrides(data.overrides), () => undefined);
+  }, [channel.id]);
+  useEffect(() => {
+    const current = overrides.find((item) => item.target === target);
+    setDraft(Object.fromEntries([...(current?.allow ?? []).map((key) => [key, "allow"]), ...(current?.deny ?? []).map((key) => [key, "deny"])]));
+    setSaved(false);
+  }, [target, overrides]);
+  if (!roles) return null;
+  // Voice keys mean nothing in a text channel.
+  const keys = roles.keys.channel.filter((key) => channel.kind === "voice" || !key.startsWith("voice."));
+  const targets = roles.roles.filter((role) => role.id !== "admin").reverse();
+
+  async function save() {
+    const allow = Object.keys(draft).filter((key) => draft[key] === "allow");
+    const deny = Object.keys(draft).filter((key) => draft[key] === "deny");
+    const result = await api<{ overrides: Override[] }>(`/channels/${channel.id}/overrides`, { method: "PUT", body: { target, allow, deny } });
+    setOverrides(result.overrides);
+    setSaved(true);
+  }
+
+  return (
+    <fieldset class="group">
+      <legend>Permissions in this channel</legend>
+      <p class="muted">By default people have their roles' permissions. Here you can allow or deny some for everyone or for one role; a role's setting wins over everyone's. Admins always have every permission.</p>
+      <Field label="For">
+        <select class="input" value={target} onChange={(event) => setTarget(event.currentTarget.value)}>
+          {targets.map((role) => (
+            <option key={role.id} value={role.id}>{role.id === "everyone" ? "@everyone" : role.name}{overrides.some((item) => item.target === role.id) ? " (set)" : ""}</option>
+          ))}
+        </select>
+      </Field>
+      <table class="table">
+        <thead><tr><th>Permission</th><th>Setting</th></tr></thead>
+        <tbody>
+          {keys.map((key) => (
+            <tr key={key}>
+              <td>{permissionLabel(key)}<br /><small>{PERMISSION_LABELS[key]?.[1]}</small></td>
+              <td>
+                <select class="input" aria-label={`${permissionLabel(key)} for this channel`} value={draft[key] ?? ""} onChange={(event) => setDraft({ ...draft, [key]: event.currentTarget.value as "allow" | "deny" | "" })}>
+                  <option value="">From roles</option>
+                  <option value="allow">Allow</option>
+                  <option value="deny">Deny</option>
+                </select>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <Notice>{error}</Notice>
+      {saved && <Notice tone="info">Channel permissions saved.</Notice>}
+      <div class="row row--end">
+        <button type="button" class="button" disabled={busy} onClick={() => void act(save)}>Save channel permissions</button>
+      </div>
+    </fieldset>
+  );
+}
+
+function RolesTab({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ roles: Role[]; keys: PermissionKeys }>("/roles"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  const [name, setName] = useState("");
+  const [editing, setEditing] = useState<Role | null>(null);
+  if (!data) return <Notice>{loadError}</Notice>;
+  // Shown top to bottom; everyone stays at the bottom and Admin at the top.
+  const ordered = [...data.roles].reverse();
+  const middle = data.roles.filter((role) => role.id !== "everyone" && role.id !== "admin");
+  const move = (role: Role, by: number) => {
+    const ids = middle.map((item) => item.id);
+    const index = ids.indexOf(role.id);
+    [ids[index], ids[index + by]] = [ids[index + by], ids[index]];
+    void act(() => api("/roles/order", { body: { roleIds: ids } }));
+  };
+
+  return (
+    <>
+      <Notice>{loadError || error}</Notice>
+      <Card title="Roles">
+        <p class="muted">Roles give people permissions. Everybody has @everyone; higher roles come first. Someone can only manage roles, and act on people, below their own highest role. Admin has every permission.</p>
+        <table class="table">
+          <thead><tr><th>Role</th><th>Permissions</th><th /></tr></thead>
+          <tbody>
+            {ordered.map((role) => {
+              const index = middle.indexOf(role);
+              const fixed = index === -1;
+              return (
+                <tr key={role.id}>
+                  <td><RoleName role={role} />{role.hoist && <span class="badge">Shown apart</span>}{role.mentionable && <span class="badge">Mentionable</span>}</td>
+                  <td class="muted">{role.permissions.includes("*") ? "Everything" : role.permissions.length ? role.permissions.map(permissionLabel).join(", ") : "None"}</td>
+                  <td class="table__actions">
+                    {!fixed && <button class="button button--ghost button--sm" aria-label={`Move ${role.name} up`} disabled={busy || index === middle.length - 1} onClick={() => move(role, 1)}>Up</button>}
+                    {!fixed && <button class="button button--ghost button--sm" aria-label={`Move ${role.name} down`} disabled={busy || index === 0} onClick={() => move(role, -1)}>Down</button>}
+                    <button class="button button--sm" onClick={() => setEditing(role)}>Edit</button>
+                    {!fixed && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the ${role.name} role? People lose it and its channel permissions go.`)) void act(() => api(`/roles/${role.id}`, { method: "DELETE" })); }}>Delete</button>}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <form class="row" onSubmit={(event) => { event.preventDefault(); void act(() => api("/roles", { body: { name } })).then((ok) => ok && setName("")); }}>
+          <input class="input" placeholder="New role name" aria-label="New role name" required maxLength={32} value={name} onInput={(event) => setName(event.currentTarget.value)} />
+          <button class="button button--primary" disabled={busy}>Add role</button>
+        </form>
+      </Card>
+      {editing && (
+        <RoleEditor
+          role={editing}
+          keys={data.keys}
+          onClose={() => setEditing(null)}
+          onSave={(change) => act(() => api(`/roles/${editing.id}`, { method: "PATCH", body: change })).then((ok) => { if (ok) setEditing(null); })}
+        />
+      )}
+    </>
+  );
+}
+
+function RoleEditor({ role, keys, onClose, onSave }: { role: Role; keys: PermissionKeys; onClose: () => void; onSave: (change: object) => void }) {
+  const [form, setForm] = useState({ name: role.name, colour: role.colour ?? "#99aab5", coloured: role.colour !== null, mentionable: role.mentionable, hoist: role.hoist, permissions: role.permissions });
+  const admin = role.id === "admin";
+  const everyone = role.id === "everyone";
+  const toggle = (key: string, on: boolean) => setForm({ ...form, permissions: on ? [...form.permissions, key] : form.permissions.filter((item) => item !== key) });
+  const group = (title: string, list: string[]) => (
+    <fieldset class="group">
+      <legend>{title}</legend>
+      <div class="perm-grid">
+        {list.map((key) => (
+          <label key={key} class="check check--top">
+            <input type="checkbox" checked={form.permissions.includes(key)} onChange={(event) => toggle(key, event.currentTarget.checked)} />
+            <span>{permissionLabel(key)}<br /><small>{PERMISSION_LABELS[key]?.[1]}</small></span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+  return (
+    <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${role.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
+      <form
+        class="dialog dialog--wide stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSave({
+            ...(!everyone && { name: form.name }),
+            colour: form.coloured ? form.colour : null,
+            mentionable: form.mentionable,
+            hoist: form.hoist,
+            ...(!admin && { permissions: form.permissions }),
+          });
+        }}
+      >
+        <h2>Edit {everyone ? "@everyone" : role.name}</h2>
+        {!everyone && <Field label="Name"><input class="input" required maxLength={32} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>}
+        <div class="row">
+          <label class="check"><input type="checkbox" checked={form.coloured} onChange={(event) => setForm({ ...form, coloured: event.currentTarget.checked })} /> Colour</label>
+          <input type="color" aria-label="Role colour" disabled={!form.coloured} value={form.colour} onInput={(event) => setForm({ ...form, colour: event.currentTarget.value })} />
+          <label class="check"><input type="checkbox" checked={form.hoist} onChange={(event) => setForm({ ...form, hoist: event.currentTarget.checked })} /> Show apart in the member list</label>
+          <label class="check"><input type="checkbox" checked={form.mentionable} onChange={(event) => setForm({ ...form, mentionable: event.currentTarget.checked })} /> Anyone can mention it</label>
+        </div>
+        {admin ? <p class="muted">Admin always has every permission.</p> : (
+          <>
+            {group("Server", keys.server)}
+            {group("Channels (can be changed per channel)", keys.channel)}
+          </>
+        )}
+        <div class="row row--end">
+          <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
+          <button class="button button--primary">Save</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/** Which roles one person has. */
+function MemberRoles({ member, roles, onClose, onSave }: { member: Member; roles: Role[]; onClose: () => void; onSave: (roleIds: string[]) => void }) {
+  const [chosen, setChosen] = useState<string[]>(member.roles);
+  const choices = roles.filter((role) => role.id !== "everyone").reverse();
+  return (
+    <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Roles of ${member.username}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
+      <form class="dialog stack" onSubmit={(event) => { event.preventDefault(); onSave(chosen); }}>
+        <h2>Roles of {member.username}</h2>
+        {choices.map((role) => (
+          <label key={role.id} class="check">
+            <input type="checkbox" checked={chosen.includes(role.id)} onChange={(event) => setChosen(event.currentTarget.checked ? [...chosen, role.id] : chosen.filter((id) => id !== role.id))} />
+            <RoleName role={role} />
+          </label>
+        ))}
+        <div class="row row--end">
+          <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
+          <button class="button button--primary">Save</button>
+        </div>
       </form>
     </div>
   );
@@ -383,8 +636,11 @@ function ChannelEditor({ channel, bitrates, onClose, onSave }: {
 function PeopleTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ members: Member[] }>("/members"), onSignedOut);
   const [bans, , refreshBans] = usePolled(() => api<{ bans: Ban[] }>("/bans"), onSignedOut);
+  const [roles] = usePolled(() => api<{ roles: Role[] }>("/roles"), onSignedOut);
   const [act, error, busy] = useAction(() => { refresh(); refreshBans(); });
+  const [editing, setEditing] = useState<Member | null>(null);
   if (!data) return <Notice>{loadError}</Notice>;
+  const roleOf = (id: string) => roles?.roles.find((role) => role.id === id);
   const post = (member: Member, action: string, body: object = {}) => act(() => api(`/members/${member.id}/${action}`, { body }));
 
   return (
@@ -394,18 +650,19 @@ function PeopleTab({ onSignedOut }: TabProps) {
         <p class="muted">Everyone who has connected. Names come from their Invid account.</p>
         {data.members.length === 0 ? <p class="muted">Nobody has connected yet.</p> : (
           <table class="table">
-            <thead><tr><th>Name</th><th>Last seen</th><th /></tr></thead>
+            <thead><tr><th>Name</th><th>Roles</th><th>Last seen</th><th /></tr></thead>
             <tbody>
               {data.members.map((member) => (
                 <tr key={member.id}>
                   <td>
                     {member.username}
-                    {member.admin && <span class="badge">Admin</span>}
                     {member.serverMuted && <span class="badge badge--warn">Server muted</span>}
+                    {member.timeoutUntil !== null && member.timeoutUntil > Date.now() && <span class="badge badge--warn">Timed out until {when(member.timeoutUntil)}</span>}
                   </td>
-                  <td class="muted">{member.online ? <span class="status status--running">Online</span> : when(member.lastSeen)}</td>
+                  <td>{member.roles.map(roleOf).filter((role): role is Role => Boolean(role)).sort((a, b) => b.position - a.position).map((role) => <span key={role.id} class="role-chip"><RoleName role={role} /></span>)}</td>
+                  <td class="muted">{member.online ? <span class="status status--running">Online{member.devices > 1 ? ` on ${member.devices} devices` : ""}</span> : when(member.lastSeen)}</td>
                   <td class="table__actions">
-                    <button class="button button--sm" disabled={busy} onClick={() => void post(member, "admin", { admin: !member.admin })}>{member.admin ? "Remove admin" : "Make admin"}</button>
+                    <button class="button button--sm" disabled={busy || !roles} onClick={() => setEditing(member)}>Roles</button>
                     <button class="button button--sm" disabled={busy} onClick={() => void post(member, "mute", { muted: !member.serverMuted })}>{member.serverMuted ? "Unmute" : "Server mute"}</button>
                     <button class="button button--sm" disabled={busy || !member.online} onClick={() => { const reason = prompt(`Kick ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "kick", { reason }); }}>Kick</button>
                     <button class="button button--sm is-danger" disabled={busy} onClick={() => { const reason = prompt(`Ban ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "ban", { reason }); }}>Ban</button>
@@ -416,6 +673,14 @@ function PeopleTab({ onSignedOut }: TabProps) {
           </table>
         )}
       </Card>
+      {editing && roles && (
+        <MemberRoles
+          member={editing}
+          roles={roles.roles}
+          onClose={() => setEditing(null)}
+          onSave={(roleIds) => void act(() => api(`/members/${editing.id}/roles`, { body: { roleIds } })).then((ok) => { if (ok) setEditing(null); })}
+        />
+      )}
       <Card title="Bans">
         {!bans?.bans.length ? <p class="muted">Nobody is banned.</p> : (
           <table class="table">
@@ -642,6 +907,24 @@ function SettingsTab({ onSignedOut }: TabProps) {
           </Field>
           <Field label="Storage for all files (MB)" hint="Uploads are refused once the server holds this much.">
             <input class="input" type="number" min={1} required {...text("filesQuotaMb")} />
+          </Field>
+        </div>
+      </Card>
+
+      <Card title="Anti-spam">
+        <p class="muted">Going over a limit refuses the message and says when to try again. Three refusals within a minute time the person out of text for 5 minutes (they can still read and talk in voice). 0 switches a limit off.</p>
+        <div class="grid">
+          <Field label="Messages per 10 seconds" hint="Per person, across their devices.">
+            <input class="input" type="number" min={0} max={1000} required {...text("spamMessages")} />
+          </Field>
+          <Field label="Mentions per message" hint="People and roles together.">
+            <input class="input" type="number" min={0} max={1000} required {...text("spamMentions")} />
+          </Field>
+          <Field label="Attachments per minute">
+            <input class="input" type="number" min={0} max={1000} required {...text("spamAttachments")} />
+          </Field>
+          <Field label="New members wait (minutes)" hint="Before someone new can post. People with a role don't wait.">
+            <input class="input" type="number" min={0} max={10080} required {...text("spamNewMemberMinutes")} />
           </Field>
         </div>
       </Card>

@@ -5,6 +5,7 @@
 import { createPublicKey, randomBytes, scrypt, scryptSync, timingSafeEqual, verify, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { log } from "./log.ts";
+import type { ServerKey } from "./permissions.ts";
 
 export const PASS_ISSUER = "https://invid.au";
 export const DEFAULT_KEYS_URL = "https://invid.au/.well-known/invid-voice-keys.json";
@@ -214,18 +215,10 @@ export function sameText(a: string, b: string): boolean {
 
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
 
-// Permissions. One role exists today (admin, with "*"); the actions are named
-// so later roles can hold some of them.
+// Server-wide permissions (src/permissions.ts has the keys, roles and
+// channel overrides). "*" is every permission.
 
-export type Action =
-  | "channel.manage"
-  | "member.kick"
-  | "member.move"
-  | "member.mute"
-  | "member.ban"
-  | "role.grant"
-  | "message.moderate"
-  | "file.manage";
+export type Action = ServerKey;
 
 export function can(permissions: string[], action: Action): boolean {
   return permissions.includes("*") || permissions.includes(action);

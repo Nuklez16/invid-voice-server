@@ -9,7 +9,7 @@ import { commitPairs, commitSignedBytes, parseBundle } from "../src/e2ee.ts";
 import { unwrapSecret, wrapSecret } from "../src/history.ts";
 import { hashPassword } from "../src/auth.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
-import type { Voice, VoiceState } from "../src/livekit.ts";
+import type { Grant, Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
 import { makeCommit, makeDevice, makeSealed, type TestDevice } from "./helpers.ts";
@@ -23,12 +23,14 @@ function fakeVoice() {
   const calls: string[] = [];
   const voice = {
     state: "running" as VoiceState,
-    joinToken: async (channel: { id: string }, member: { id: number }) => {
-      calls.push(`token ${channel.id} ${member.id}`);
+    joinToken: async (channel: { id: string }, member: { id: number }, grant: Grant) => {
+      calls.push(`token ${channel.id} ${member.id}`, `grant ${channel.id} ${member.id} mic=${grant.microphone} screen=${grant.screenshare}`);
       return `token-${channel.id}-${member.id}`;
     },
     remove: async (room: string, identity: number | string) => void calls.push(`remove ${room} ${identity}`),
-    setCanPublish: async (channel: { id: string }, identity: number, allowed: boolean) => void calls.push(`publish ${channel.id} ${identity} ${allowed}`),
+    setCanPublish: async (channel: { id: string }, identity: number, grant: Grant) => {
+      calls.push(`publish ${channel.id} ${identity} ${grant.microphone}`, `grant ${channel.id} ${identity} mic=${grant.microphone} screen=${grant.screenshare}`);
+    },
     closeRoom: async (room: string) => void calls.push(`close ${room}`),
   };
   return { voice: voice as unknown as Voice, calls, set: (state: VoiceState) => { voice.state = state; } };
@@ -254,10 +256,10 @@ test("a server password and the user limit gate new sessions; the panel acts as 
   store.setSetting("maxUsers", "1");
   const ana = join(1, "ana");
   assert.equal(code(() => hub.createSession({ id: 2, username: "ben", avatar: null }, undefined)), "full");
-  // Reconnecting does not count against the limit, and replaces the old connection.
+  // Reconnecting does not count against the limit, and from the same device replaces the old connection.
   const again = join(1, "ana");
   assert.deepEqual(ana.closed, [4001]);
-  assert.equal(hub.online.get(1), again.connection);
+  assert.deepEqual(hub.online.get(1), [again.connection]);
   hub.detach(ana.connection);
   assert.equal(hub.online.size, 1, "the replaced connection closing later changes nothing");
 
@@ -1050,15 +1052,17 @@ test("a session ends on a normal close or takeover, and lives two minutes after 
     hub.detach(again, 1000);
     assert.equal(hub.attach(ana.token, quiet), null);
 
-    // Taken over by a new session: the old one ends at once.
+    // Taken over by a new session from the same device: the old one ends at once.
     const ben = join(2, "ben");
     const { token } = hub.createSession({ id: 2, username: "ben", avatar: null }, undefined);
     const replacement = hub.attach(token, quiet)!;
+    assert.deepEqual(ben.closed, [], "another device until it says which it is");
+    void hub.handle(replacement, { op: "device.register", bundle: ben.device.bundle });
     assert.deepEqual(ben.closed, [4001]);
     assert.throws(() => hub.sessionConnection(ben.token), (error) => error instanceof Refusal && error.code === "signed_out");
     assert.equal(hub.attach(ben.token, quiet), null);
     hub.detach(ben.connection, 4001);
-    assert.equal(hub.online.get(2), replacement);
+    assert.deepEqual(hub.online.get(2), [replacement]);
 
     // An open connection's session does not expire; a dropped one does after two minutes.
     mock.timers.tick(3 * 3600_000);

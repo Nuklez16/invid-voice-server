@@ -13,6 +13,7 @@ import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./htt
 import { PANEL, type Hub } from "./hub.ts";
 import { log, recentLogs } from "./log.ts";
 import type { Voice } from "./livekit.ts";
+import { CHANNEL_KEYS, SERVER_KEYS } from "./permissions.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
 import type { Certificate } from "./tls.ts";
 import { tlsPolicy } from "./tlsPolicy.ts";
@@ -90,8 +91,20 @@ export function settingsView(store: Store) {
     maxAudioMb: Number(store.setting("maxAudioMb")),
     filesQuotaMb: Number(store.setting("filesQuotaMb")),
     historyEscrow: store.setting("historyEscrow") === "1",
+    spamMessages: Number(store.setting("spamMessages")),
+    spamMentions: Number(store.setting("spamMentions")),
+    spamAttachments: Number(store.setting("spamAttachments")),
+    spamNewMemberMinutes: Number(store.setting("spamNewMemberMinutes")),
   };
 }
+
+/** The anti-spam settings: what each is called in errors, and its range (0 switches it off). */
+const SPAM_LIMITS = {
+  spamMessages: ["Messages per 10 seconds", 1000],
+  spamMentions: ["Mentions per message", 1000],
+  spamAttachments: ["Attachments per minute", 1000],
+  spamNewMemberMinutes: ["The new member wait", 10_080],
+} as const;
 
 /** Validates and saves settings. Returns which kind of restart they need. */
 export function saveSettings(store: Store, input: Record<string, unknown>): { restart: boolean; renamed: boolean } {
@@ -139,6 +152,12 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     if (![true, false, "1", "0", "true", "false"].includes(on as never)) throw new HttpError(400, "invalid", "historyEscrow is on or off.");
     next.historyEscrow = on === true || on === "1" || on === "true" ? "1" : "0";
   }
+  for (const [key, [label, max]] of Object.entries(SPAM_LIMITS) as [keyof typeof SPAM_LIMITS, (typeof SPAM_LIMITS)[keyof typeof SPAM_LIMITS]][]) {
+    if (input[key] === undefined) continue;
+    const value = Number(input[key]);
+    if (!Number.isInteger(value) || value < 0 || value > max) throw new HttpError(400, "invalid", `${label} must be between 0 (off) and ${max}.`);
+    next[key] = String(value);
+  }
   if (input.filesQuotaMb !== undefined) {
     const mb = Number(input.filesQuotaMb);
     if (!Number.isInteger(mb) || mb < 1 || mb > 1_000_000) throw new HttpError(400, "invalid", "The file storage limit must be at least 1 MB.");
@@ -173,7 +192,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow"];
+  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
   let restart = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
     if (store.setting(key) === value) continue;
@@ -324,6 +343,12 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       hub.reorderChannels(PANEL, body.ids);
       return sendJson(response, 200, { ok: true });
     }
+    const overrides = /^\/channels\/([\w-]+)\/overrides$/.exec(path);
+    if (overrides && reads) return sendJson(response, 200, { overrides: store.overrides(overrides[1]) });
+    if (overrides && method === "PUT") {
+      hub.setOverride(PANEL, overrides[1], body.target, body.allow, body.deny);
+      return sendJson(response, 200, { ok: true, overrides: store.overrides(overrides[1]) });
+    }
     const channel = /^\/channels\/([\w-]+)$/.exec(path);
     if (channel && method === "PATCH") return sendJson(response, 200, { ok: true, channel: await hub.updateChannel(PANEL, channel[1], body) });
     if (channel && method === "DELETE") {
@@ -335,19 +360,41 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     if (reads && path === "/members") {
       const online = new Map(hub.presence().map((entry) => [entry.id, entry]));
       return sendJson(response, 200, {
-        members: store.members().map((member) => ({ ...member, online: online.has(member.id), channelId: online.get(member.id)?.channelId ?? null })),
+        members: store.members().map((member) => ({
+          ...member,
+          online: online.has(member.id),
+          channelId: online.get(member.id)?.channelId ?? null,
+          roles: store.memberRoles(member.id),
+          devices: online.get(member.id)?.devices ?? 0,
+        })),
       });
     }
-    const member = /^\/members\/(\d+)\/(admin|kick|ban|mute|move)$/.exec(path);
+    const member = /^\/members\/(\d+)\/(admin|roles|kick|ban|mute|move|timeout)$/.exec(path);
     if (member && method === "POST") {
       const [, id, action] = member;
       if (action === "admin") hub.setAdmin(PANEL, id, Boolean(body.admin));
+      if (action === "roles") hub.setMemberRoles(PANEL, id, body.roleIds);
+      if (action === "timeout") hub.timeout(PANEL, id, body.minutes);
       if (action === "kick") hub.kick(PANEL, id, body.reason);
       if (action === "ban") hub.ban(PANEL, id, body.reason);
       if (action === "mute") await hub.serverMute(PANEL, id, Boolean(body.muted));
       if (action === "move") await hub.move(PANEL, id, body.channelId);
       return sendJson(response, 200, { ok: true });
     }
+    // Roles
+    if (reads && path === "/roles") return sendJson(response, 200, { roles: store.roles(), keys: { server: SERVER_KEYS, channel: CHANNEL_KEYS } });
+    if (method === "POST" && path === "/roles") return sendJson(response, 200, { ok: true, role: hub.createRole(PANEL, body) });
+    if (method === "POST" && path === "/roles/order") {
+      hub.reorderRoles(PANEL, body.roleIds);
+      return sendJson(response, 200, { ok: true });
+    }
+    const role = /^\/roles\/([\w-]+)$/.exec(path);
+    if (role && method === "PATCH") return sendJson(response, 200, { ok: true, role: hub.updateRole(PANEL, role[1], body) });
+    if (role && method === "DELETE") {
+      hub.deleteRole(PANEL, role[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
     if (reads && path === "/bans") return sendJson(response, 200, { bans: store.bans() });
     const ban = /^\/bans\/(\d+)$/.exec(path);
     if (ban && method === "DELETE") {

@@ -459,6 +459,62 @@ input[type="checkbox"] {
   box-shadow: var(--ui-shadow-dialog);
 }
 
+.dialog--wide {
+  width: min(720px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+/* Roles and permissions */
+.group {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 16px 0 0;
+  border: 0;
+  border-top: 1px solid var(--ui-border);
+}
+
+.group legend {
+  padding: 0 8px 0 0;
+  font-weight: 600;
+}
+
+.perm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px 16px;
+}
+
+.check--top {
+  align-items: flex-start;
+}
+
+.check--top input {
+  margin-top: 4px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--ui-text-3);
+  vertical-align: 0;
+}
+
+.role-chip {
+  display: inline-flex;
+  align-items: center;
+  margin: 2px 6px 2px 0;
+  padding: 1px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-pill);
+  font-size: 12px;
+}
+
 /* Logs */
 .log {
   max-height: 420px;

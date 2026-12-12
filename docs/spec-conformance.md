@@ -37,7 +37,7 @@ This release meets the specification on the current stack: Invid Desktop's WebVi
 | QUIC streams | Next release | Text goes over WebSocket, inside TLS 1.3. |
 | AES-256-GCM attachments | Met | Encrypted in the app before upload. |
 | Encrypted database and local storage | Partly | Content is end-to-end encrypted in the server's database, and deleted rows are overwritten (secure_delete). Metadata (who, when, which channel) is not encrypted. The app's keys and pins are encrypted in IndexedDB under a non-extractable key; DPAPI protection is planned. |
-| Multi-device | Partly | Up to 10 devices a person, each with its own keys. A newer connection still replaces an older one, so only one device is connected at a time. |
+| Multi-device | Yes | Up to 10 devices a person, each with its own keys, and up to 5 connected at once. Voice is on one device at a time. |
 | Rekey on membership change | Met | Voice: on every join and leave. Text: on ban, kick and device removal. |
 | Persistent encrypted history | Met | Stored sealed. Members read what they missed with their own wraps, and newcomers get older keys from members (or from the history device if the operator turned it on). |
 
