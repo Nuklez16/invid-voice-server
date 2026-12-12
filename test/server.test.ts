@@ -14,7 +14,7 @@ import { App } from "../src/app.ts";
 import { findBinary } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
-import { makeIssuer, tempDir } from "./helpers.ts";
+import { makeCommit, makeDevice, makeSealed, makeIssuer, tempDir } from "./helpers.ts";
 
 silenceLogs(true);
 type Frame = Record<string, any>;
@@ -79,7 +79,21 @@ async function connect(user: { id: number; name: string }) {
     return next((frame) => frame.re === id);
   };
   const hello = await next((frame) => frame.event === "hello");
-  return { socket, frames, next, ask, hello, token: session.body.token as string };
+  // The app registers its encryption device on every connect.
+  const device = makeDevice(user.id);
+  assert.equal((await ask({ op: "device.register", bundle: device.bundle })).ok, true);
+  /** Sends a sealed message, making the channel's first text epoch if it has none. */
+  const say = async (channelId: string, extra: Frame = {}) => {
+    let { latest } = await ask({ op: "e2ee.keys", channelId });
+    if (latest === 0) {
+      const devices = (await next((frame) => frame.event === "devices" && frame.devices.some((bundle: Frame) => bundle.deviceId === device.deviceId))).devices;
+      const made = await ask({ op: "e2ee.commit", commit: makeCommit(device, "text", channelId, 1, devices.map((bundle: Frame) => bundle.deviceId)) });
+      assert.equal(made.ok, true, JSON.stringify(made));
+      latest = 1;
+    }
+    return ask({ op: "text.send", channelId, sealed: makeSealed(device, latest), ...extra });
+  };
+  return { socket, frames, next, ask, hello, device, say, token: session.body.token as string };
 }
 
 before(async () => {
@@ -150,17 +164,27 @@ test("two people connect, join a channel, reach LiveKit through /rtc and chat", 
   });
   assert.equal(refused, 401);
 
-  const sent = await ben.ask({ op: "text.send", channelId: lobby.id, body: "anyone on?" });
-  assert.equal(sent.ok, true);
+  const plain = await ben.ask({ op: "text.send", channelId: lobby.id, body: "anyone on?" });
+  assert.deepEqual([plain.ok, plain.error], [false, "invalid"]);
+  const sent = await ben.say(lobby.id);
+  assert.equal(sent.ok, true, JSON.stringify(sent));
   const heard = await ana.next((frame) => frame.event === "message");
-  assert.equal(heard.message.body, "anyone on?");
+  assert.deepEqual(heard.message.sealed, sent.message.sealed);
   assert.equal(heard.message.author.username, "ben");
+  // Ana's device was a recipient of ben's first epoch.
+  assert.equal((await ana.next((frame) => frame.event === "e2ee.commit")).commit.wraps[0].device, ana.device.deviceId);
   const history = await ana.ask({ op: "text.history", channelId: lobby.id });
   assert.equal(history.messages.length, 1);
 
   const denied = await ben.ask({ op: "channel.create", name: "Mine" });
   assert.deepEqual([denied.ok, denied.error], [false, "forbidden"]);
+  // A normal close ends the session: the token opens nothing any more.
+  const closed = new Promise((done) => ana.socket.once("close", done));
   ana.socket.close();
+  await closed;
+  await new Promise((done) => setTimeout(done, 50));
+  const reuse = new WebSocket(`${client.replace("https", "wss")}/api/ws?token=${ana.token}`, { rejectUnauthorized: false });
+  assert.equal(await new Promise((done) => reuse.once("close", done)), 4003);
   ben.socket.close();
 });
 
@@ -168,6 +192,7 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
   const ana = await connect({ id: 1, name: "ana" });
   const ben = await connect({ id: 2, name: "ben" });
   const lobby = ana.hello.channels[0].id;
+  assert.equal((await ana.say(lobby)).ok, true);
   const bytes = Buffer.from("round 14 onwards is the bit to watch\n".repeat(2000));
   const send = (token: string, body: Buffer, length = body.length) => request(
     `${client}/api/files?token=${token}&channel=${lobby}&name=${encodeURIComponent("tuesday demo.txt")}`,
@@ -207,26 +232,55 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
 
   assert.equal((await ana.ask({ op: "file.delete", fileId: answer.file.id })).ok, true);
 
-  // A chat image uploads, then is served as the type its bytes proved, in ranges.
-  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.alloc(2000, 7)]);
-  const sent = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}&name=shot.png`, {
-    method: "POST", body: png, headers: { "Content-Type": "image/png", "Content-Length": String(png.length) }, dispatcher: insecure,
+  // A sealed file: the session in an Authorization header, the record in X-Invid-Meta.
+  const meta = makeSealed(ana.device, 1, 200);
+  const sealedFile = await request(`${client}/api/files?channel=${lobby}`, {
+    method: "POST", body: bytes,
+    headers: { Authorization: `Bearer ${ana.token}`, "Content-Type": "application/octet-stream", "X-Invid-Meta": Buffer.from(JSON.stringify(meta)).toString("base64url") },
+    dispatcher: insecure,
+  });
+  const sealedStored = (await sealedFile.json() as Frame).file;
+  assert.equal(sealedFile.status, 200, JSON.stringify(sealedStored));
+  assert.deepEqual([sealedStored.name, sealedStored.meta], ["file", meta]);
+  const bearer = await request(`${client}/api/files/${sealedStored.id}`, { dispatcher: insecure, headers: { Authorization: `Bearer ${ben.token}` } });
+  assert.equal(bearer.status, 200);
+  assert.ok(Buffer.from(await bearer.arrayBuffer()).equals(bytes));
+  const huge = await request(`${client}/api/files?channel=${lobby}`, {
+    method: "POST", body: bytes, headers: { Authorization: `Bearer ${ana.token}`, "X-Invid-Meta": "A".repeat(5000) }, dispatcher: insecure,
+  });
+  assert.equal(huge.status, 400);
+  await huge.arrayBuffer();
+
+  // A chat attachment is ciphertext: uploaded as octet-stream with its kind, served only as a download.
+  const blob = Buffer.alloc(2000, 7);
+  const sent = await request(`${client}/api/attachments?channel=${lobby}&kind=image`, {
+    method: "POST", body: blob, headers: { Authorization: `Bearer ${ana.token}`, "Content-Type": "application/octet-stream", "Content-Length": String(blob.length) }, dispatcher: insecure,
   });
   const attachment = (await sent.json() as Frame).attachment;
-  assert.equal(sent.status, 200);
-  const posted = await ana.ask({ op: "text.send", channelId: lobby, body: "look", attachmentIds: [attachment.id] });
+  assert.equal(sent.status, 200, JSON.stringify(attachment));
+  assert.equal(attachment.kind, "image");
+  const posted = await ana.say(lobby, { attachmentIds: [attachment.id] });
   assert.equal(posted.message.attachments[0].id, attachment.id);
-  const shown = await request(`${client}/api/attachments/${attachment.id}?token=${ben.token}`, { dispatcher: insecure, headers: { Range: "bytes=0-7" } });
+  const shown = await request(`${client}/api/attachments/${attachment.id}`, { dispatcher: insecure, headers: { Authorization: `Bearer ${ben.token}`, Range: "bytes=0-7" } });
   assert.equal(shown.status, 206);
-  assert.equal(shown.headers.get("content-type"), "image/png");
-  assert.equal(shown.headers.get("content-range"), `bytes 0-7/${png.length}`);
+  assert.equal(shown.headers.get("content-type"), "application/octet-stream");
+  assert.match(String(shown.headers.get("content-disposition")), /^attachment;/);
+  assert.equal(shown.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(shown.headers.get("cache-control"), "no-store");
+  assert.equal(shown.headers.get("content-range"), `bytes 0-7/${blob.length}`);
   assert.match(String(shown.headers.get("content-security-policy")), /sandbox/);
-  assert.ok(Buffer.from(await shown.arrayBuffer()).equals(png.subarray(0, 8)));
-  const lie = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}&name=x.png`, {
-    method: "POST", body: Buffer.from("<svg onload=alert(1)>"), headers: { "Content-Type": "image/png" }, dispatcher: insecure,
+  assert.ok(Buffer.from(await shown.arrayBuffer()).equals(blob.subarray(0, 8)));
+  // A readable upload (an old app) is refused, as is a missing kind.
+  const plain = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}&kind=image`, {
+    method: "POST", body: Buffer.from("89504e47", "hex"), headers: { "Content-Type": "image/png" }, dispatcher: insecure,
   });
-  assert.equal(lie.status, 400);
-  await lie.arrayBuffer();
+  assert.equal(plain.status, 415);
+  await plain.arrayBuffer();
+  const noKind = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}`, {
+    method: "POST", body: blob, headers: { "Content-Type": "application/octet-stream" }, dispatcher: insecure,
+  });
+  assert.equal(noKind.status, 400);
+  await noKind.arrayBuffer();
   ana.socket.close();
   ben.socket.close();
 });
@@ -242,6 +296,10 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   const done = await call(`${panel}/api/setup`, { body: { code: app.store.secret("setupCode", () => ""), password: "a long password", serverName: "Test Server" } });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   const cookie = String(done.headers.get("set-cookie")).split(";")[0];
+  // Neither the setup code nor the first privilege key stays in the database; the panel password is a costly hash.
+  assert.equal(app.store.peekSecret("setupCode"), undefined);
+  assert.equal(app.store.peekSecret("initialPrivilegeKey"), undefined);
+  assert.match(app.store.setting("panelPassword"), /^scrypt\$N=131072,r=8,p=1\$/);
   assert.equal((await call(`${panel}/api/setup`, { body: { code: "x", password: "another long one" } })).status, 409);
   assert.equal((await call(`${panel}/api/login`, { body: { password: "wrong" } })).status, 403);
   assert.equal((await call(`${panel}/api/login`, { body: { password: "a long password" } })).status, 200);
@@ -251,6 +309,7 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   assert.equal(overview.body.voice.state, "running");
   assert.match(overview.body.tls.fingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
   assert.match(overview.body.initialKey, /^\w{5}-\w{5}-\w{5}-\w{5}$/);
+  assert.deepEqual(overview.body.warnings, []);
 
   // Stopping voice reaches a connected app; text keeps working.
   const ana = await connect({ id: 1, name: "ana" });
@@ -259,7 +318,7 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   await ana.next((frame) => frame.event === "voice" && frame.voice === "stopped");
   const offline = await ana.ask({ op: "channel.join", channelId: ana.hello.channels[0].id });
   assert.equal(offline.error, "voice_offline");
-  assert.equal((await ana.ask({ op: "text.send", channelId: ana.hello.channels[0].id, body: "still here" })).ok, true);
+  assert.equal((await ana.say(ana.hello.channels[0].id)).ok, true);
   const started = await call(`${panel}/api/voice`, { body: { action: "restart" }, cookie });
   assert.equal(started.body.voice.state, "running");
   await ana.next((frame) => frame.event === "voice" && frame.voice === "running");

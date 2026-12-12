@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { createPublicKey, randomBytes, sign, verify } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { Readable } from "node:stream";
-import { after as cleanUp, test } from "node:test";
+import { after as cleanUp, mock, test } from "node:test";
+import { commitPairs, commitSignedBytes, parseBundle } from "../src/e2ee.ts";
+import { unwrapSecret, wrapSecret } from "../src/history.ts";
 import { hashPassword } from "../src/auth.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
 import type { Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
+import { makeCommit, makeDevice, makeSealed, type TestDevice } from "./helpers.ts";
 
 silenceLogs(true);
 
@@ -34,20 +38,35 @@ function setup(filesDir?: string) {
   const store = new Store(":memory:");
   const { voice, calls, set } = fakeVoice();
   const hub = new Hub(store, voice, "test", filesDir);
-  const join = (id: number, username: string) => {
+  /** Each person's app keeps its device across reconnects. */
+  const devices = new Map<number, TestDevice>();
+  /** Connects someone; their app registers its device first, as a real one does, unless `device` is false. */
+  const join = (id: number, username: string, options: { device?: boolean } = {}) => {
     const frames: Frame[] = [];
     const closed: number[] = [];
     const socket: Socket = { send: (data) => frames.push(JSON.parse(data)), close: (code) => closed.push(code ?? 1000) };
     const { token } = hub.createSession({ id, username, avatar: null }, undefined);
     const connection = hub.attach(token, socket) as Connection;
     assert.ok(connection, `${username} attached`);
+    const device = devices.get(id) ?? makeDevice(id);
+    devices.set(id, device);
+    const ask = (request: Frame) => hub.handle(connection, request);
+    // Registering runs synchronously inside handle.
+    if (options.device !== false) void ask({ op: "device.register", bundle: device.bundle });
     const events = (name: string) => frames.filter((frame) => frame.event === name);
-    return { connection, frames, closed, events, token, ask: (request: Frame) => hub.handle(connection, request) };
-  }
+    /** Sends a sealed message, making the channel's first text epoch if it has none. */
+    const say = async (channelId: string, extra: Frame = {}) => {
+      if (store.latestEpoch(channelId) === 0) await ask({ op: "e2ee.commit", commit: makeCommit(device, "text", channelId, 1, store.eligibleDevices()) });
+      return await ask({ op: "text.send", channelId, sealed: makeSealed(device, store.latestEpoch(channelId)), ...extra }) as Frame;
+    };
+    return { connection, frames, closed, events, token, ask, device, say };
+  };
   const refused = (work: Promise<unknown>, code: string) =>
     assert.rejects(work, (error) => error instanceof Refusal && error.code === code, `expected ${code}`);
   return { store, hub, calls, setVoice: set, join, refused };
 }
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 test("connecting gives the server's state and tells everyone who is online", () => {
   const { store, hub, join } = setup();
@@ -101,17 +120,19 @@ test("text is stored per channel, paged, and only the author edits it", async ()
   const ana = join(1, "ana");
   const ben = join(2, "ben");
 
-  const { message } = await ana.ask({ op: "text.send", channelId: lobby.id, body: "  hello there  " }) as Frame;
-  assert.equal(message.body, "hello there");
+  const { message } = await ana.say(lobby.id);
+  assert.equal(message.body, "");
+  assert.equal(message.sealed.device, ana.device.deviceId);
   assert.equal(ben.events("message")[0].message.author.username, "ana");
 
-  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "   " }), "invalid");
-  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "x".repeat(2001) }), "invalid");
-  await refused(ben.ask({ op: "text.edit", messageId: message.id, body: "mine now" }), "forbidden");
+  const sealed = makeSealed(ana.device, 1);
+  await refused(ana.ask({ op: "text.send", channelId: lobby.id, sealed: { ...sealed, ct: "x".repeat(16 * 1024 + 4) } }), "invalid");
+  await refused(ben.ask({ op: "text.edit", messageId: message.id, sealed: makeSealed(ben.device, 1) }), "forbidden");
   await refused(ben.ask({ op: "text.delete", messageId: message.id }), "forbidden");
 
-  await ana.ask({ op: "text.edit", messageId: message.id, body: "hello again" });
-  assert.equal(ben.events("message.updated")[0].message.body, "hello again");
+  const edited = makeSealed(ana.device, 1);
+  await ana.ask({ op: "text.edit", messageId: message.id, sealed: edited });
+  assert.deepEqual(ben.events("message.updated")[0].message.sealed, edited);
   assert.ok(ben.events("message.updated")[0].message.editedAt);
 
   for (let index = 0; index < 60; index += 1) store.addMessage(gaming.id, 1, `line ${index}`);
@@ -128,10 +149,11 @@ test("text is stored per channel, paged, and only the author edits it", async ()
   const gone = ben.events("message.updated").at(-1)!.message;
   assert.equal(gone.deleted, true);
   assert.equal(gone.body, "");
+  assert.equal(gone.sealed, null);
 
   // Flooding is refused.
-  for (let index = 0; index < 7; index += 1) await ana.ask({ op: "text.send", channelId: lobby.id, body: `spam ${index}` });
-  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "one more" }), "slow_down");
+  for (let index = 0; index < 7; index += 1) await ana.say(lobby.id);
+  await refused(ana.say(lobby.id), "slow_down");
 });
 
 test("only an admin manages channels; a privilege key makes one, once", async () => {
@@ -171,7 +193,7 @@ test("only an admin manages channels; a privilege key makes one, once", async ()
   assert.equal(store.history(channel.id, null, 10).messages.length, 0);
 
   // An admin removes another person's message; the author is told nothing else.
-  const { message } = await ben.ask({ op: "text.send", channelId: lobby.id, body: "rude" }) as Frame;
+  const { message } = await ben.say(lobby.id);
   await ana.ask({ op: "text.delete", messageId: message.id });
   assert.equal(store.message(message.id)!.deleted, true);
 });
@@ -363,7 +385,7 @@ test("away, typing and connection quality reach the others", async () => {
   assert.deepEqual(ana.events("typing").map((frame) => [frame.channelId, frame.userId]), [[lobby, 2]]);
   assert.equal(ben.events("typing").length, 0);
   // Sending a message ends it, so the next keystroke is passed on at once.
-  await ben.ask({ op: "text.send", channelId: lobby, body: "back" });
+  await ben.say(lobby);
   await ben.ask({ op: "typing", channelId: lobby });
   assert.equal(ana.events("typing").length, 2);
   await refused(ben.ask({ op: "typing", channelId: "nope" }), "not_found");
@@ -377,7 +399,7 @@ test("away, typing and connection quality reach the others", async () => {
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 
-test("chat attachments are checked by their bytes, sent with a message, and cleared with it", async () => {
+test("chat attachments are opaque ciphertext limited by declared kind, sent with a message, and cleared with it", async () => {
   const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-attach-"));
   try {
     const { store, hub, join, refused } = setup(dir);
@@ -385,43 +407,44 @@ test("chat attachments are checked by their bytes, sent with a message, and clea
     const ben = join(2, "ben");
     const lobby = ana.events("hello")[0].channels[0].id;
     assert.deepEqual(ana.events("hello")[0].limits.attachments, { image: 10 * 1048576, video: 50 * 1048576, audio: 20 * 1048576 });
-    const upload = (who: typeof ana, name: string, type: string, bytes: Buffer, channelId: string = lobby) =>
-      hub.addAttachment(who.connection, channelId, name, type, bytes.length, Readable.from([bytes]));
+    const upload = (who: typeof ana, kind: unknown, bytes: Buffer, channelId: string = lobby) =>
+      hub.addAttachment(who.connection, channelId, kind, bytes.length, Readable.from([bytes]));
 
-    const image = await upload(ana, "clutch.png", "image/png", Buffer.concat([PNG, Buffer.alloc(100)]));
-    assert.equal(image.kind, "image");
-    assert.equal(image.type, "image/png");
-    // A file that claims to be an image but is not is refused and not kept.
-    await refused(upload(ana, "evil.png", "image/png", Buffer.from("<script>alert(1)</script>")), "invalid");
-    await refused(upload(ana, "page.html", "text/html", Buffer.from("<html>")), "invalid");
-    const sound = await upload(ana, "call.ogg", "audio/ogg", Buffer.from("OggS\0\x02rest of the file"));
-    assert.equal(sound.type, "audio/ogg");
-    const video = await upload(ana, "round.webm", "video/webm", Buffer.from("1a45dfa3000000000000000000000000", "hex"));
-    assert.equal(video.type, "video/webm");
+    // Ciphertext: nothing to sniff, so any bytes are taken; the declared kind sets the limit.
+    const image = await upload(ana, "image", Buffer.from("not an image, just ciphertext"));
+    assert.deepEqual([image.kind, image.type, image.name], ["image", "application/octet-stream", "attachment"]);
+    const sound = await upload(ana, "audio", Buffer.alloc(100, 1));
+    const video = await upload(ana, "video", Buffer.alloc(100, 2));
+    await refused(upload(ana, "text/html", Buffer.from("<html>")), "invalid");
+    await refused(upload(ana, undefined, Buffer.from("x")), "invalid");
     assert.equal(readdirSync(dir).length, 3);
 
     // Someone else's attachment cannot be sent, nor one meant for another channel.
-    await refused(ben.ask({ op: "text.send", channelId: lobby, body: "mine now", attachmentIds: [image.id] }), "invalid");
+    await refused(ben.say(lobby, { attachmentIds: [image.id] }), "invalid");
     // In the order sent, not the order uploaded.
-    const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "", attachmentIds: [sound.id, image.id] }) as Frame;
+    const { message } = await ana.say(lobby, { attachmentIds: [sound.id, image.id] });
     assert.equal(message.body, "");
-    assert.deepEqual(message.attachments.map((item: Frame) => item.name), ["call.ogg", "clutch.png"]);
+    assert.deepEqual(message.attachments.map((item: Frame) => item.id), [sound.id, image.id]);
     assert.deepEqual(ben.events("message").at(-1)!.message.attachments.map((item: Frame) => item.kind), ["audio", "image"]);
     assert.deepEqual((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).attachments.length, 2);
-    // Sent once only.
-    await refused(ana.ask({ op: "text.send", channelId: lobby, body: "again", attachmentIds: [image.id] }), "invalid");
-    await refused(ana.ask({ op: "text.send", channelId: lobby, body: "" }), "invalid");
-    assert.equal(hub.openAttachment(image.id).attachment.type, "image/png");
+    // Sent once only, and never without sealed text carrying its key.
+    await refused(ana.say(lobby, { attachmentIds: [image.id] }), "invalid");
+    await refused(ana.ask({ op: "text.send", channelId: lobby, attachmentIds: [video.id] }), "invalid");
+    assert.equal(hub.openAttachment(image.id).attachment.type, "application/octet-stream");
 
-    // Limits come from the panel's settings; 0 refuses that kind.
+    // Limits come from the panel's settings, by the kind declared; 0 refuses that kind.
     store.setSetting("maxVideoMb", "0");
-    await refused(upload(ana, "b.webm", "video/webm", Buffer.from("1a45dfa3", "hex")), "files_off");
+    await refused(upload(ana, "video", Buffer.alloc(10)), "files_off");
     store.setSetting("maxImageMb", "1");
-    await refused(hub.addAttachment(ana.connection, lobby, "big.png", "image/png", 2 * 1048576, Readable.from([PNG])), "too_large");
+    await refused(hub.addAttachment(ana.connection, lobby, "image", 2 * 1048576, Readable.from([PNG])), "too_large");
+    // The same bytes declared as audio fall under the sound limit instead.
+    store.setSetting("maxAudioMb", "3");
+    const big = await upload(ana, "audio", Buffer.alloc(2 * 1048576));
+    assert.equal(big.kind, "audio");
 
     // Deleting the message deletes what it carried.
     await ana.ask({ op: "text.delete", messageId: message.id });
-    assert.deepEqual(readdirSync(dir), [video.id], "only the unsent video is left");
+    assert.deepEqual(readdirSync(dir).sort(), [video.id, big.id].sort(), "only the unsent ones are left");
     assert.throws(() => hub.openAttachment(image.id), (error) => error instanceof Refusal && error.code === "not_found");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -468,12 +491,13 @@ test("replies carry what they answer, and reactions gather by emoji", async () =
   const lobby = ana.events("hello")[0].channels[0].id;
   hub.addEmoji(PANEL, "pog", PNG);
 
-  const { message: question } = await ana.ask({ op: "text.send", channelId: lobby, body: "scrim at 8?" }) as Frame;
+  const { message: question } = await ana.say(lobby);
   assert.equal(question.replyTo, null);
   assert.deepEqual(question.reactions, []);
-  const { message: answer } = await ben.ask({ op: "text.send", channelId: lobby, body: "in", replyTo: question.id }) as Frame;
-  assert.deepEqual(answer.replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "scrim at 8?", deleted: false, attachments: 0 });
-  await refused(ben.ask({ op: "text.send", channelId: lobby, body: "x", replyTo: 9999 }), "not_found");
+  const { message: answer } = await ben.say(lobby, { replyTo: question.id });
+  // The quote is the original's sealed text, for the app to decrypt.
+  assert.deepEqual(answer.replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "", sealed: question.sealed, deleted: false, attachments: 0 });
+  await refused(ben.say(lobby, { replyTo: 9999 }), "not_found");
 
   // Reactions: one each per emoji, grouped, in the order first given.
   await ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" });
@@ -501,11 +525,12 @@ test("replies carry what they answer, and reactions gather by emoji", async () =
   assert.equal(history.at(-2).reactions.length, 4);
 
   // An edit shows in the reply; a deleted original reads as deleted, and its reactions go.
-  await ana.ask({ op: "text.edit", messageId: question.id, body: "scrim at 9?" });
-  assert.equal((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).replyTo.body, "scrim at 9?");
+  const edited = makeSealed(ana.device, 1);
+  await ana.ask({ op: "text.edit", messageId: question.id, sealed: edited });
+  assert.deepEqual((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).replyTo.sealed, edited);
   await ana.ask({ op: "text.delete", messageId: question.id });
   const after = (await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages;
-  assert.deepEqual(after.at(-1).replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "", deleted: true, attachments: 0 });
+  assert.deepEqual(after.at(-1).replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "", sealed: null, deleted: true, attachments: 0 });
   assert.deepEqual(after.at(-2).reactions, []);
   await refused(ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" }), "not_found");
 });
@@ -514,7 +539,7 @@ test("a message gathers at most 20 different reactions", async () => {
   const { join, refused } = setup();
   const ana = join(1, "ana");
   const lobby = ana.events("hello")[0].channels[0].id;
-  const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "react" }) as Frame;
+  const { message } = await ana.say(lobby);
   const emoji = [..."😀😁😂🤣😃😄😅😆😉😊😋😎😍😘🥰😗😙😚🙂🤗🤩"];
   for (const one of emoji.slice(0, 20)) {
     ana.connection.reacted = [];
@@ -559,8 +584,8 @@ test("text channels chat like any channel but nobody joins or is moved into them
     // Chat, typing, reactions, attachments and files are the same as in a voice channel.
     await ben.ask({ op: "typing", channelId: channel.id });
     assert.equal(ana.events("typing").at(-1)!.channelId, channel.id);
-    const image = await hub.addAttachment(ana.connection, channel.id, "map.png", "image/png", PNG.length + 10, Readable.from([Buffer.concat([PNG, Buffer.alloc(10)])]));
-    const { message } = await ana.ask({ op: "text.send", channelId: channel.id, body: "hello", attachmentIds: [image.id] }) as Frame;
+    const image = await hub.addAttachment(ana.connection, channel.id, "image", PNG.length + 10, Readable.from([Buffer.concat([PNG, Buffer.alloc(10)])]));
+    const { message } = await ana.say(channel.id, { attachmentIds: [image.id] });
     assert.equal(ben.events("message").at(-1)!.message.channelId, channel.id);
     await ben.ask({ op: "reaction.add", messageId: message.id, emoji: "👍" });
     assert.deepEqual(store.message(message.id)!.reactions, [{ emoji: "👍", userIds: [2] }]);
@@ -570,4 +595,384 @@ test("text channels chat like any channel but nobody joins or is moved into them
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// End-to-end encryption: the server as a delivery service (docs/e2ee.md)
+
+const randomB64 = (bytes: number) => randomBytes(bytes).toString("base64url");
+
+/** Checks a delivered (possibly trimmed) commit's signature as an app does, from its pairs. */
+function signedBy(commit: Frame, ed25519: string): boolean {
+  const data = commitSignedBytes({ scope: commit.scope, channelId: commit.channelId, epoch: commit.epoch, sender: commit.sender, createdAt: commit.createdAt, pairs: commit.pairs });
+  return verify(null, data, createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: ed25519 }, format: "jwk" }), Buffer.from(commit.sig, "base64url"));
+}
+
+/** A commit whose wraps really carry `secret`, so the history device can open its own. */
+function realCommit(sender: TestDevice, channelId: string, epoch: number, secret: Buffer, recipients: Frame[]) {
+  const wraps = recipients.map((bundle) => wrapSecret(secret, bundle as never, { scope: "text", channelId, epoch, sender: sender.deviceId }));
+  const header = { scope: "text" as const, channelId, epoch, sender: sender.deviceId, createdAt: Date.now(), pairs: commitPairs(wraps) };
+  return { ...header, wraps, sig: sign(null, commitSignedBytes(header), sender.privateKey).toString("base64url") };
+}
+
+test("device bundles are checked and signed, limited to ten a person, and shared with everyone", async () => {
+  const { store, hub, join, refused } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben", { device: false });
+  assert.deepEqual(ben.events("hello")[0].devices.map((bundle: Frame) => bundle.deviceId), [ana.device.deviceId]);
+  assert.equal(ben.events("hello")[0].history, null);
+  const register = (bundle: Frame) => ben.ask({ op: "device.register", bundle });
+
+  await refused(register(makeDevice(1).bundle), "forbidden");
+  await refused(register({ ...makeDevice(2).bundle, sig: makeDevice(2).bundle.sig }), "invalid");
+  await refused(register({ ...makeDevice(2).bundle, createdAt: 5 }), "invalid");
+  await refused(register(makeDevice(2, { x25519: randomB64(31) }).bundle), "invalid");
+  await refused(register(makeDevice(2, { mlkem: randomB64(1183) }).bundle), "invalid");
+  await refused(register(makeDevice(2, { deviceId: randomB64(15) }).bundle), "invalid");
+  await refused(register(makeDevice(2, { deviceId: `${randomB64(15)}A=` }).bundle), "invalid");
+  await refused(register(makeDevice(2, { v: 2 }).bundle), "invalid");
+  await refused(register(makeDevice(2, { deviceId: ana.device.deviceId }).bundle), "forbidden");
+  await refused(register(undefined as never), "invalid");
+
+  const first = makeDevice(2);
+  await register({ ...first.bundle, extra: "dropped" });
+  assert.equal(ben.connection.deviceId, first.deviceId);
+  const shared = ana.events("devices").at(-1)!.devices;
+  assert.deepEqual(shared.map((bundle: Frame) => bundle.deviceId), [ana.device.deviceId, first.deviceId]);
+  assert.equal(shared[1].extra, undefined, "only the contract's fields are kept");
+  await register(first.bundle);
+
+  for (let index = 0; index < 9; index += 1) await register(makeDevice(2).bundle);
+  assert.equal(store.devicesOf(2).length, 10);
+  await refused(register(makeDevice(2).bundle), "full");
+  await register(first.bundle);
+
+  // A banned person's devices are nobody's recipients any more.
+  hub.ban(PANEL, 2, "");
+  assert.deepEqual(ana.events("devices").at(-1)!.devices.map((bundle: Frame) => bundle.deviceId), [ana.device.deviceId]);
+});
+
+test("text commits: a new epoch is latest + 1, shares fill gaps, each device gets only its own wrap, signatures are checked", async () => {
+  const { store, join, refused } = setup();
+  const lobby = store.channels()[0].id;
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const commit = (who: typeof ana, epoch: number, recipients: string[]) =>
+    who.ask({ op: "e2ee.commit", commit: makeCommit(who.device, "text", lobby, epoch, recipients) }) as Promise<Frame>;
+  const ids = (...people: (typeof ana)[]) => people.map((person) => person.device.deviceId);
+
+  await refused(commit(ana, 2, ids(ben)), "stale");
+  assert.deepEqual(await commit(ana, 1, ids(ana, ben)), { created: true, stored: ids(ana, ben) });
+  const delivered = ben.events("e2ee.commit").at(-1)!.commit;
+  assert.deepEqual(delivered.wraps.map((wrap: Frame) => wrap.device), ids(ben));
+  assert.equal(delivered.pairs.length, 2, "every pair, so the trimmed commit still verifies");
+  assert.ok(signedBy(delivered, ana.device.bundle.ed25519 as string));
+  assert.equal(ana.events("e2ee.commit").length, 1);
+  assert.equal(cy.events("e2ee.commit").length, 0, "not a recipient");
+
+  // A share of an existing epoch: only devices without a wrap get one.
+  assert.deepEqual(await commit(ben, 1, ids(cy, ana)), { created: false, stored: ids(cy) });
+  assert.equal(cy.events("e2ee.commit").length, 1);
+  assert.equal(ana.events("e2ee.commit").length, 1, "ana already held epoch 1");
+  assert.deepEqual(await commit(ben, 1, ids(cy)), { created: false, stored: [] });
+  assert.equal(cy.events("e2ee.commit").length, 1);
+
+  assert.equal((await commit(cy, 2, ids(ana, ben, cy))).created, true);
+  await refused(commit(ana, 4, ids(ana)), "stale");
+  assert.equal(store.latestEpoch(lobby), 2);
+
+  // Tampering is refused: the signature, a wrap against its signed hash, the pairs' order.
+  const good = makeCommit(ana.device, "text", lobby, 3, ids(ana, ben));
+  await refused(ana.ask({ op: "e2ee.commit", commit: { ...good, createdAt: good.createdAt + 1 } }), "invalid");
+  await refused(ana.ask({ op: "e2ee.commit", commit: { ...good, wraps: [{ ...good.wraps[0], ct: randomB64(48) }, good.wraps[1]] } }), "invalid");
+  await refused(ana.ask({ op: "e2ee.commit", commit: { ...good, pairs: [...good.pairs].reverse() } }), "invalid");
+  await refused(ana.ask({ op: "e2ee.commit", commit: { ...good, pairs: undefined } }), "invalid");
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby, 3, [...ids(ana), randomB64(16)]) }), "invalid");
+  // Only one's own device sends, and only to channels that exist.
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby, 3, ids(ana)) }), "invalid");
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", "ch_nope", 1, ids(ana)) }), "not_found");
+  await ana.ask({ op: "e2ee.commit", commit: good });
+  assert.equal(store.latestEpoch(lobby), 3);
+});
+
+test("e2ee.keys returns the epochs a device holds and asks online holders to share the rest, at most every 30 seconds", async () => {
+  const { store, join, refused } = setup();
+  const lobby = store.channels()[0].id;
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby, 1, [ana.device.deviceId, ben.device.deviceId]) });
+  await ben.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby, 2, [ana.device.deviceId, ben.device.deviceId]) });
+
+  const mine = await ana.ask({ op: "e2ee.keys", channelId: lobby }) as Frame;
+  assert.equal(mine.latest, 2);
+  assert.deepEqual(mine.epochs.map((commit: Frame) => [commit.epoch, commit.wraps.length, commit.wraps[0].device]), [[1, 1, ana.device.deviceId], [2, 1, ana.device.deviceId]]);
+  assert.ok(signedBy(mine.epochs[1], ben.device.bundle.ed25519 as string));
+  assert.equal(ben.events("e2ee.need").length, 0, "nothing missing, nobody asked");
+
+  const dan = join(4, "dan");
+  const empty = await dan.ask({ op: "e2ee.keys", channelId: lobby }) as Frame;
+  assert.deepEqual([empty.latest, empty.epochs], [2, []]);
+  assert.deepEqual(ana.events("e2ee.need").at(-1), { event: "e2ee.need", channelId: lobby, device: dan.device.deviceId, epochs: [1, 2] });
+  assert.equal(ben.events("e2ee.need").length, 1);
+  assert.equal(dan.events("e2ee.need").length, 0);
+  await dan.ask({ op: "e2ee.keys", channelId: lobby });
+  assert.equal(ana.events("e2ee.need").length, 1, "rate limited");
+
+  // Ben answers for epoch 1; dan now holds it, signed by ben.
+  await ben.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby, 1, [dan.device.deviceId]) });
+  const after = await dan.ask({ op: "e2ee.keys", channelId: lobby }) as Frame;
+  assert.deepEqual(after.epochs.map((commit: Frame) => [commit.epoch, commit.sender]), [[1, ben.device.deviceId]]);
+
+  const nobody = join(5, "eve", { device: false });
+  await refused(nobody.ask({ op: "e2ee.keys", channelId: lobby }), "invalid");
+});
+
+test("voice keys: the longest-present device is asked after changes settle, only it may commit, and only to people inside", async () => {
+  const { store, hub, join, refused } = setup();
+  hub.voiceRekeyMs = 20;
+  const [lobby, gaming] = store.channels();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const dan = join(4, "dan");
+  const rekeys = (who: typeof ana) => who.events("e2ee.rekey");
+  const voice = (who: typeof ana, epoch: number, people: (typeof ana)[]) =>
+    who.ask({ op: "e2ee.commit", commit: makeCommit(who.device, "voice", lobby.id, epoch, people.map((person) => person.device.deviceId)) });
+
+  await ana.ask({ op: "channel.join", channelId: lobby.id });
+  await sleep(60);
+  assert.deepEqual(rekeys(ana), [{ event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 1, devices: [ana.device.deviceId] }]);
+
+  // A burst of joins is one rekey, still to ana, the longest present.
+  await ben.ask({ op: "channel.join", channelId: lobby.id });
+  await cy.ask({ op: "channel.join", channelId: lobby.id });
+  await sleep(60);
+  assert.equal(rekeys(ana).length, 2);
+  assert.deepEqual(rekeys(ana).at(-1)!.devices, [ana, ben, cy].map((person) => person.device.deviceId));
+  assert.equal(rekeys(ben).length + rekeys(cy).length, 0);
+
+  await refused(voice(ben, 1, [ana, ben, cy]), "stale");
+  await refused(voice(ana, 1, [ana, dan]), "invalid");
+  await refused(voice(ana, 2, [ana, ben, cy]), "stale");
+  await voice(ana, 1, [ana, ben, cy]);
+  assert.deepEqual(ben.events("e2ee.commit").at(-1)!.commit.wraps.map((wrap: Frame) => wrap.device), [ben.device.deviceId]);
+  assert.equal(ben.events("e2ee.commit").at(-1)!.commit.scope, "voice");
+  assert.equal(dan.events("e2ee.commit").length, 0);
+  await refused(dan.ask({ op: "e2ee.commit", commit: makeCommit(dan.device, "voice", lobby.id, 2, [dan.device.deviceId]) }), "invalid");
+  await refused(dan.ask({ op: "e2ee.commit", commit: makeCommit(dan.device, "voice", "ch_nope", 1, [dan.device.deviceId]) }), "not_found");
+
+  // Ana leaves: ben, next longest present, is asked for epoch 2 for those left.
+  await ana.ask({ op: "channel.leave" });
+  await sleep(60);
+  assert.deepEqual(rekeys(ben).at(-1), { event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 2, devices: [ben, cy].map((person) => person.device.deviceId) });
+  // Ben moves away before answering: cy is asked instead; gaming asks ben for its own epoch 1.
+  await ben.ask({ op: "channel.join", channelId: gaming.id });
+  await sleep(60);
+  assert.deepEqual([rekeys(cy).at(-1)!.epoch, rekeys(cy).at(-1)!.devices], [2, [cy.device.deviceId]]);
+  assert.deepEqual([rekeys(ben).at(-1)!.channelId, rekeys(ben).at(-1)!.epoch], [gaming.id, 1]);
+
+  // A disconnect counts, and an empty channel forgets its voice key.
+  hub.detach(cy.connection, 1006);
+  await sleep(60);
+  await dan.ask({ op: "channel.join", channelId: lobby.id });
+  await sleep(60);
+  assert.deepEqual([rekeys(dan).at(-1)!.epoch, rekeys(dan).at(-1)!.devices], [1, [dan.device.deviceId]]);
+});
+
+test("a ban asks the longest-connected device for a new text epoch without the banned person, and asks the next if it leaves", async () => {
+  const { store, hub, join, refused } = setup();
+  const [lobby, gaming] = store.channels();
+  const ana = join(1, "ana");
+  store.grantRole(1, "admin", "test");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const all = [ana, ben, cy].map((person) => person.device.deviceId);
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 1, all) });
+
+  await ana.ask({ op: "member.ban", userId: 3, reason: "" });
+  // Only channels that have text keys; gaming has none.
+  assert.deepEqual(ana.events("e2ee.rekey"), [{ event: "e2ee.rekey", scope: "text", channelId: lobby.id, epoch: 2, devices: all.slice(0, 2) }]);
+  assert.equal(ben.events("e2ee.rekey").length, 0);
+  assert.ok(!ana.events("e2ee.rekey").some((frame) => frame.channelId === gaming.id));
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 2, all) }), "invalid");
+
+  // Ana drops before committing: ben is asked.
+  hub.detach(ana.connection, 1006);
+  assert.deepEqual(ben.events("e2ee.rekey").at(-1)!.epoch, 2);
+  await ben.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby.id, 2, all.slice(0, 2)) });
+  // Done: nobody else is asked when ben leaves.
+  const dan = join(4, "dan");
+  hub.detach(ben.connection, 1000);
+  assert.equal(dan.events("e2ee.rekey").length, 0);
+
+  // A kick asks too.
+  store.grantRole(4, "admin", "test");
+  const eve = join(5, "eve");
+  await dan.ask({ op: "member.kick", userId: 5 });
+  assert.equal(dan.events("e2ee.rekey").at(-1)!.epoch, 3);
+  assert.equal(eve.closed.length, 1);
+});
+
+test("only sealed messages are taken; sealed text is stored and comes back in history and replies; old plain rows still read", async () => {
+  const { store, join, refused } = setup();
+  const lobby = store.channels()[0].id;
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const old = store.addMessage(lobby, 1, "from before encryption");
+
+  await refused(ana.ask({ op: "text.send", channelId: lobby, body: "hello" }), "invalid");
+  await assert.rejects(ana.ask({ op: "text.send", channelId: lobby, body: "hello" }), /only takes encrypted messages/);
+  // No text epoch yet, so nothing can be sealed for this channel.
+  await refused(ana.ask({ op: "text.send", channelId: lobby, sealed: makeSealed(ana.device, 1) }), "invalid");
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby, 1, [ana.device.deviceId, ben.device.deviceId]) });
+  await refused(ana.ask({ op: "text.send", channelId: lobby, body: "hi", sealed: makeSealed(ana.device, 1) }), "invalid");
+  await refused(ana.ask({ op: "text.send", channelId: lobby, sealed: makeSealed(ben.device, 1) }), "invalid");
+  await refused(ana.ask({ op: "text.send", channelId: lobby, sealed: makeSealed(ana.device, 2) }), "invalid");
+  await refused(ana.ask({ op: "text.send", channelId: lobby, sealed: { ...makeSealed(ana.device, 1), iv: randomB64(16) } }), "invalid");
+  await refused(ana.ask({ op: "text.send", channelId: lobby, sealed: { ...makeSealed(ana.device, 1), ct: "" } }), "invalid");
+
+  const sealed = makeSealed(ana.device, 1, 9000);
+  const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "", sealed: { ...sealed, extra: 1 } }) as Frame;
+  assert.deepEqual([message.body, message.sealed], ["", sealed]);
+  assert.deepEqual(ben.events("message").at(-1)!.message.sealed, sealed);
+  const history = (await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages;
+  assert.deepEqual(history.map((row: Frame) => [row.body, row.sealed]), [["from before encryption", null], ["", sealed]]);
+
+  // Replies quote the sealed original, or the plain body of an old one.
+  const { message: reply } = await ben.say(lobby, { replyTo: message.id });
+  assert.deepEqual(reply.replyTo.sealed, sealed);
+  const { message: toOld } = await ben.say(lobby, { replyTo: old.id });
+  assert.deepEqual([toOld.replyTo.body, toOld.replyTo.sealed], ["from before encryption", null]);
+
+  // Editing seals too, even an old plain message, and the plain text goes.
+  await refused(ana.ask({ op: "text.edit", messageId: old.id, body: "plain again" }), "invalid");
+  const resealed = makeSealed(ana.device, 1);
+  const { message: edited } = await ana.ask({ op: "text.edit", messageId: old.id, sealed: resealed }) as Frame;
+  assert.deepEqual([edited.body, edited.sealed], ["", resealed]);
+});
+
+test("channel files carry a sealed record instead of a readable name", async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-meta-"));
+  try {
+    const { store, hub, join, refused } = setup(dir);
+    const lobby = store.channels()[0].id;
+    const ana = join(1, "ana");
+    const upload = (name: unknown, meta: unknown) => hub.addFile(ana.connection, lobby, name, 5, Readable.from([Buffer.from("bytes")]), meta);
+    await ana.say(lobby);
+    const meta = makeSealed(ana.device, 1, 300);
+    const file = await upload("ignored secret name.txt", meta);
+    assert.deepEqual([file.name, file.meta], ["file", meta]);
+    const listed = (await ana.ask({ op: "files.list", channelId: lobby }) as Frame).files;
+    assert.deepEqual(listed[0].meta, meta);
+    assert.ok(!JSON.stringify(store.files(lobby)).includes("secret"));
+    await refused(upload(undefined, makeSealed(ana.device, 7)), "invalid");
+    await refused(upload(undefined, { ...meta, ct: randomB64(4000) }), "invalid");
+    await refused(upload(undefined, undefined), "invalid");
+    // Old-style uploads with a name still work.
+    assert.equal((await upload("notes.txt", undefined)).meta, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session ends on a normal close or takeover, and lives two minutes after a dropped connection", () => {
+  const { hub, join } = setup();
+  const now = Date.now();
+  mock.timers.enable({ apis: ["Date"], now });
+  try {
+    const ana = join(1, "ana");
+    const quiet = { send() {}, close() {} };
+    // Dropped: the same token reconnects within two minutes.
+    hub.detach(ana.connection, 1006);
+    const again = hub.attach(ana.token, quiet)!;
+    assert.ok(again);
+    assert.equal(hub.sessionConnection(ana.token), again);
+    // Closed on purpose: the token is spent.
+    hub.detach(again, 1000);
+    assert.equal(hub.attach(ana.token, quiet), null);
+
+    // Taken over by a new session: the old one ends at once.
+    const ben = join(2, "ben");
+    const { token } = hub.createSession({ id: 2, username: "ben", avatar: null }, undefined);
+    const replacement = hub.attach(token, quiet)!;
+    assert.deepEqual(ben.closed, [4001]);
+    assert.throws(() => hub.sessionConnection(ben.token), (error) => error instanceof Refusal && error.code === "signed_out");
+    assert.equal(hub.attach(ben.token, quiet), null);
+    hub.detach(ben.connection, 4001);
+    assert.equal(hub.online.get(2), replacement);
+
+    // An open connection's session does not expire; a dropped one does after two minutes.
+    mock.timers.tick(3 * 3600_000);
+    assert.equal(hub.sessionConnection(token), replacement);
+    hub.detach(replacement, 1006);
+    mock.timers.tick(121_000);
+    assert.equal(hub.attach(token, quiet), null);
+    // An unused session lasts as long.
+    const fresh = hub.createSession({ id: 3, username: "cy", avatar: null }, undefined);
+    assert.equal(fresh.expiresAt, Date.now() + 120_000);
+    mock.timers.tick(121_000);
+    assert.equal(hub.attach(fresh.token, quiet), null);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("the history device: made and dropped with the setting, a recipient of rekeys, and shares what it holds with newcomers", async () => {
+  const { store, hub, join, refused } = setup();
+  const [lobby] = store.channels();
+  const ana = join(1, "ana");
+  store.grantRole(1, "admin", "test");
+  const ben = join(2, "ben");
+  await ana.say(lobby.id);
+
+  store.setSetting("historyEscrow", "1");
+  hub.syncHistory();
+  const history = ana.events("history").at(-1)!.history;
+  assert.equal(history.userId, 0);
+  assert.deepEqual(parseBundle(history, 0), history, "a properly signed bundle");
+  assert.deepEqual(join(3, "cy").events("hello")[0].history, history);
+  assert.ok(!store.deviceBundles().some((bundle) => bundle.deviceId === history.deviceId), "not anyone's device");
+  // It lacks epoch 1, so the online holders are asked to share it.
+  assert.deepEqual(ana.events("e2ee.need").at(-1), { event: "e2ee.need", channelId: lobby.id, device: history.deviceId, epochs: [1] });
+
+  // A new epoch wrapped for it too; it is a valid recipient.
+  const secret = randomBytes(32);
+  await ana.ask({ op: "e2ee.commit", commit: realCommit(ana.device, lobby.id, 2, secret, [ana.device.bundle, ben.device.bundle, history]) });
+
+  // A newcomer asks for keys: the server opens its wrap and shares epoch 2, signed by the history device.
+  const dan = join(4, "dan");
+  const keys = await dan.ask({ op: "e2ee.keys", channelId: lobby.id }) as Frame;
+  const share = dan.events("e2ee.commit").at(-1)!.commit;
+  assert.deepEqual([share.epoch, share.sender, share.wraps[0].device], [2, history.deviceId, dan.device.deviceId]);
+  assert.ok(signedBy(share, history.ed25519));
+  assert.ok(unwrapSecret(dan.device.keys, share.wraps[0], { scope: "text", channelId: lobby.id, epoch: 2, sender: history.deviceId }).equals(secret));
+  assert.deepEqual(keys.epochs.map((commit: Frame) => commit.epoch), [2]);
+  // Epoch 1 it does not hold: members are asked for dan.
+  assert.deepEqual(ben.events("e2ee.need").at(-1)!.device, dan.device.deviceId);
+  assert.deepEqual(ben.events("e2ee.need").at(-1)!.epochs, [1]);
+
+  // Rekeys after a ban include it.
+  await ana.ask({ op: "member.ban", userId: 2 });
+  assert.ok(ana.events("e2ee.rekey").at(-1)!.devices.includes(history.deviceId));
+
+  // Off: its keys and wraps go; the share dan received stays.
+  store.setSetting("historyEscrow", "0");
+  hub.syncHistory();
+  assert.equal(ana.events("history").at(-1)!.history, null);
+  assert.equal(store.peekSecret("historyDevice"), undefined);
+  assert.deepEqual(store.epochsFor(lobby.id, history.deviceId), []);
+  assert.deepEqual(store.epochsFor(lobby.id, dan.device.deviceId).map((commit) => commit.sender), [history.deviceId]);
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 3, [history.deviceId]) }), "invalid");
+});
+
+test("the database overwrites deleted data, and the first-start key is forgotten once any key is redeemed", () => {
+  const store = new Store(":memory:");
+  assert.equal(store.pragma("secure_delete"), 1);
+  const first = store.createPrivilegeKey("First start");
+  store.secret("initialPrivilegeKey", () => first.key);
+  const other = store.createPrivilegeKey("for Sam");
+  store.touchMember(1, "sam", null);
+  assert.equal(store.redeemPrivilegeKey(other.key, store.member(1)!), true);
+  assert.equal(store.peekSecret("initialPrivilegeKey"), undefined);
+  store.close();
 });

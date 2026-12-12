@@ -8,7 +8,7 @@ import { createServer as createHttps } from "node:https";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { extname, join, normalize, sep } from "node:path";
-import { Attempts, checkPassword, hashPassword, randomToken, sameText } from "./auth.ts";
+import { Attempts, checkPasswordAsync, hashPassword, PANEL_PASSWORD_COST, randomToken, sameText } from "./auth.ts";
 import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./http.ts";
 import { PANEL, type Hub } from "./hub.ts";
 import { log, recentLogs } from "./log.ts";
@@ -89,6 +89,7 @@ export function settingsView(store: Store) {
     maxVideoMb: Number(store.setting("maxVideoMb")),
     maxAudioMb: Number(store.setting("maxAudioMb")),
     filesQuotaMb: Number(store.setting("filesQuotaMb")),
+    historyEscrow: store.setting("historyEscrow") === "1",
   };
 }
 
@@ -120,7 +121,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
   if (input.panelPassword !== undefined) {
     const password = String(input.panelPassword);
     if (password.length < 10 || password.length > 128) throw new HttpError(400, "invalid", "The panel password must be at least 10 characters.");
-    next.panelPassword = hashPassword(password);
+    next.panelPassword = hashPassword(password, PANEL_PASSWORD_COST);
   }
   if (input.maxFileMb !== undefined) {
     const mb = Number(input.maxFileMb);
@@ -132,6 +133,11 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     const mb = Number(input[key]);
     if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", `The ${label} size limit must be between 0 (off) and 4096 MB.`);
     next[key] = String(mb);
+  }
+  if (input.historyEscrow !== undefined) {
+    const on = input.historyEscrow;
+    if (![true, false, "1", "0", "true", "false"].includes(on as never)) throw new HttpError(400, "invalid", "historyEscrow is on or off.");
+    next.historyEscrow = on === true || on === "1" || on === "true" ? "1" : "0";
   }
   if (input.filesQuotaMb !== undefined) {
     const mb = Number(input.filesQuotaMb);
@@ -167,7 +173,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb"];
+  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow"];
   let restart = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
     if (store.setting(key) === value) continue;
@@ -180,6 +186,8 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
 export interface PanelServer {
   server: Server;
   url: string;
+  /** Serves a renewed certificate from now on; nothing for the plain-HTTP loopback panel. */
+  setCertificate(certificate: Certificate): void;
   close(): Promise<void>;
 }
 
@@ -189,6 +197,11 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
   const attempts = new Attempts();
   const host = store.setting("panelHost");
   const secure = !isLoopback(host);
+  /**
+   * The first-start privilege key, moved out of the database at setup so it
+   * is not kept at rest. Shown on the Overview until used or the server restarts.
+   */
+  let initialKey = "";
 
   function signedIn(request: IncomingMessage): boolean {
     const token = (request.headers.cookie ?? "").split(";").map((part) => part.trim().split("="))
@@ -229,7 +242,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       online: hub.presence(),
       counts: { members: members.length, admins: members.filter((member) => member.admin).length, channels: store.channels().length, bans: store.bans().length },
       // Shown until someone redeems it.
-      initialKey: store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL && !key.usedAt) ? store.secret("initialPrivilegeKey", () => "") : "",
+      initialKey: store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL && !key.usedAt) ? initialKey || store.peekSecret("initialPrivilegeKey") || "" : "",
+      // Things the operator should act on, such as a certificate that fell back to self-signed.
+      warnings: certificate.problem ? [`Certificate problem: ${certificate.problem}`] : [],
     };
   }
 
@@ -254,7 +269,10 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       }
       if (typeof body.password !== "string") throw new HttpError(400, "invalid", "Choose a panel password.");
       saveSettings(store, { panelPassword: body.password, ...(body.serverName ? { serverName: body.serverName } : {}) });
+      // Neither the setup code nor the first privilege key stays in the database.
       store.clearSecret("setupCode");
+      initialKey = store.peekSecret("initialPrivilegeKey") ?? "";
+      store.clearSecret("initialPrivilegeKey");
       store.audit(PANEL.name, "panel.setup");
       hub.renamed();
       signIn(response);
@@ -263,7 +281,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
 
     if (method === "POST" && path === "/login") {
       if (attempts.blocked(who)) throw new HttpError(429, "slow_down", "Too many failed attempts. Try again in a few minutes.");
-      if (needsSetup || !checkPassword(body.password, store.setting("panelPassword"))) {
+      if (needsSetup || !(await checkPasswordAsync(body.password, store.setting("panelPassword")))) {
         attempts.fail(who);
         throw new HttpError(403, "forbidden", "That password is wrong.");
       }
@@ -379,6 +397,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       const result = saveSettings(store, body);
       store.audit(PANEL.name, "settings.update", Object.keys(body).filter((name) => !/password/i.test(name)).join(", "));
       if (result.renamed) hub.renamed();
+      hub.syncHistory();
       return sendJson(response, 200, { ok: true, restartNeeded: result.restart, settings: settingsView(store) });
     }
     if (reads && path === "/logs") return sendJson(response, 200, { lines: recentLogs(300) });
@@ -438,6 +457,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
         server,
         // The address it is bound to; for "every address", one of this machine's.
         url: `${secure ? "https" : "http"}://${isLoopback(host) ? "127.0.0.1" : isWildcard(host) ? addresses()[0] ?? host : host}:${panelPort}`,
+        setCertificate: (next) => {
+          if (secure) (server as ReturnType<typeof createHttps>).setSecureContext({ ...tlsPolicy, cert: next.cert, key: next.key });
+        },
         close: () => new Promise((done) => {
           server.close(() => done());
           server.closeAllConnections();

@@ -34,11 +34,22 @@ export interface Member {
   admin: boolean;
 }
 
+/** Text sealed by the app (docs/e2ee.md): the server stores it and cannot read it. */
+export interface Sealed {
+  epoch: number;
+  device: string;
+  iv: string;
+  ct: string;
+}
+
 export interface Message {
   id: number;
   channelId: string;
   author: { id: number; username: string; avatar: string | null };
+  /** Plain text of a message sent before encryption; empty for sealed messages. */
   body: string;
+  /** The encrypted message; null for old plain messages and deleted ones. */
+  sealed: Sealed | null;
   createdAt: number;
   editedAt: number | null;
   deleted: boolean;
@@ -52,8 +63,10 @@ export interface Message {
 export interface Reply {
   id: number;
   author: { id: number; username: string };
-  /** The start of its text, empty when deleted or only attachments. */
+  /** The start of its text for an old plain message; empty otherwise. */
   body: string;
+  /** The original's sealed text, for the app to quote; null when plain or deleted. */
+  sealed: Sealed | null;
   deleted: boolean;
   attachments: number;
 }
@@ -109,11 +122,52 @@ export interface AuditEntry {
 export interface ChannelFile {
   id: string;
   channelId: string;
+  /** A readable name for old files; a placeholder when `meta` holds the real one. */
   name: string;
+  /** The sealed record with the file's name, type and key (docs/e2ee.md); null for old files. */
+  meta: Sealed | null;
   size: number;
   uploader: { id: number; username: string };
   createdAt: number;
 }
+
+/** A device's public keys, signed by its Ed25519 key (docs/e2ee.md). */
+export interface DeviceBundle {
+  v: 1;
+  userId: number;
+  deviceId: string;
+  x25519: string;
+  mlkem: string;
+  ed25519: string;
+  createdAt: number;
+  sig: string;
+}
+
+/** An epoch secret wrapped for one device. */
+export interface Wrap {
+  device: string;
+  eph: string;
+  kem: string;
+  iv: string;
+  ct: string;
+}
+
+/**
+ * What a commit's signature covers, without its wraps. `pairs` is
+ * `[[device, b64(SHA-256(eph ‖ kem ‖ iv ‖ ct))], ...]` sorted by device.
+ */
+export interface CommitHeader {
+  scope: "text" | "voice";
+  channelId: string;
+  epoch: number;
+  sender: string;
+  createdAt: number;
+  pairs: [string, string][];
+  sig: string;
+}
+
+/** A commit as one recipient receives it: the signed header and only its own wrap. */
+export type DeliveredCommit = CommitHeader & { wraps: Wrap[] };
 
 export const BITRATES = { min: 16_000, default: 64_000, max: 128_000 };
 export const ADMIN_ROLE = "admin";
@@ -150,6 +204,8 @@ export const DEFAULT_SETTINGS = {
   maxImageMb: "10",
   maxVideoMb: "50",
   maxAudioMb: "20",
+  /** "1" gives the server a history device so newcomers read text history at once (docs/e2ee.md). */
+  historyEscrow: "0",
 };
 export type SettingKey = keyof typeof DEFAULT_SETTINGS;
 
@@ -261,6 +317,42 @@ const SCHEMA = [
    ) STRICT;`,
   // Text channels: chat only, nobody joins them to talk.
   `ALTER TABLE channels ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';`,
+  // End-to-end encryption (docs/e2ee.md). The server keeps public device
+  // bundles, the signed headers of text epochs and each device's wrapped
+  // epoch secret, and sealed text; never a key that decrypts anything.
+  // `pairs` and `created_at` on a wrap are those of the commit or share that
+  // carried it, so the app can check that commit's signature.
+  `CREATE TABLE devices (
+     device_id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL,
+     bundle TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     last_seen INTEGER NOT NULL
+   ) STRICT;
+   CREATE INDEX devices_user ON devices (user_id);
+   CREATE TABLE text_epochs (
+     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+     epoch INTEGER NOT NULL,
+     sender TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     header TEXT NOT NULL,
+     PRIMARY KEY (channel_id, epoch)
+   ) STRICT;
+   CREATE TABLE epoch_wraps (
+     channel_id TEXT NOT NULL,
+     epoch INTEGER NOT NULL,
+     device_id TEXT NOT NULL,
+     wrap TEXT NOT NULL,
+     sender TEXT NOT NULL,
+     sig TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     pairs TEXT NOT NULL,
+     PRIMARY KEY (channel_id, epoch, device_id),
+     FOREIGN KEY (channel_id, epoch) REFERENCES text_epochs (channel_id, epoch) ON DELETE CASCADE
+   ) STRICT;
+   CREATE INDEX epoch_wraps_device ON epoch_wraps (device_id, channel_id);
+   ALTER TABLE messages ADD COLUMN sealed TEXT;
+   ALTER TABLE files ADD COLUMN meta TEXT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -279,11 +371,14 @@ const hashKey = (key: string) => createHash("sha256").update(key.trim()).digest(
 
 type Row = Record<string, unknown>;
 
+const parseSealed = (value: unknown): Sealed | null => (typeof value === "string" && value ? JSON.parse(value) as Sealed : null);
+
 function toFile(row: Row): ChannelFile {
   return {
     id: String(row.id),
     channelId: String(row.channel_id),
     name: String(row.name),
+    meta: parseSealed(row.meta),
     size: Number(row.size),
     uploader: { id: Number(row.uploader_id), username: String(row.uploader_name) },
     createdAt: Number(row.created_at),
@@ -324,11 +419,12 @@ function toMessage(row: Row): Message {
     channelId: String(row.channel_id),
     author: { id: Number(row.author_id), username: String(row.username), avatar: row.avatar === null ? null : String(row.avatar) },
     body: deleted ? "" : String(row.body),
+    sealed: deleted ? null : parseSealed(row.sealed),
     createdAt: Number(row.created_at),
     editedAt: row.edited_at === null ? null : Number(row.edited_at),
     deleted,
     attachments: [],
-    replyTo: row.reply_to === null || row.reply_to === undefined ? null : { id: Number(row.reply_to), author: { id: 0, username: "" }, body: "", deleted: true, attachments: 0 },
+    replyTo: row.reply_to === null || row.reply_to === undefined ? null : { id: Number(row.reply_to), author: { id: 0, username: "" }, body: "", sealed: null, deleted: true, attachments: 0 },
     reactions: [],
   };
 }
@@ -348,7 +444,9 @@ export class Store {
   /** `path` is a file, or ":memory:" in tests. */
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    // secure_delete overwrites deleted rows (messages, keys, secrets) with zeros
+    // instead of leaving them in free pages of the file.
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
     this.migrate();
     this.seed();
   }
@@ -419,6 +517,17 @@ export class Store {
     const value = make();
     this.run("INSERT INTO settings (key, value) VALUES (?, ?)", name, value);
     return value;
+  }
+
+  /** A secret if it is stored, without making one. */
+  peekSecret(key: string): string | undefined {
+    const row = this.one("SELECT value FROM settings WHERE key = ?", `secret.${key}`);
+    return row ? String(row.value) : undefined;
+  }
+
+  /** A PRAGMA's current value, for checks. */
+  pragma(name: "secure_delete" | "foreign_keys"): number {
+    return Number(Object.values(this.one(`PRAGMA ${name}`) ?? {})[0]);
   }
 
   clearSecret(key: string): void {
@@ -561,6 +670,7 @@ export class Store {
           id: message.replyTo.id,
           author: { id: Number(row.author_id), username: String(row.username) },
           body: deleted ? "" : String(row.body).slice(0, REPLY_PREVIEW),
+          sealed: deleted ? null : parseSealed(row.sealed),
           deleted,
           attachments: deleted ? 0 : counts.get(message.replyTo.id) ?? 0,
         };
@@ -602,8 +712,8 @@ export class Store {
 
   addFile(file: ChannelFile): void {
     this.run(
-      "INSERT INTO files (id, channel_id, name, size, uploader_id, uploader_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      file.id, file.channelId, file.name, file.size, file.uploader.id, file.uploader.username, file.createdAt,
+      "INSERT INTO files (id, channel_id, name, meta, size, uploader_id, uploader_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      file.id, file.channelId, file.name, file.meta ? JSON.stringify(file.meta) : null, file.size, file.uploader.id, file.uploader.username, file.createdAt,
     );
   }
 
@@ -704,6 +814,8 @@ export class Store {
       );
       if (used.changes === 0) return false;
       this.grantRole(member.id, ADMIN_ROLE, "privilege key");
+      // The first-start key was kept readable for the panel; once any key is spent it goes.
+      this.clearSecret("initialPrivilegeKey");
       return true;
     });
   }
@@ -738,13 +850,18 @@ export class Store {
 
   // Text
 
-  /** Stores a message with the unsent attachments `attachmentIds`, together. */
-  addMessage(channelId: string, authorId: number, body: string, attachmentIds: string[] = [], replyTo: number | null = null): Message {
+  /**
+   * Stores a message with the unsent attachments `attachmentIds`, together.
+   * New messages are sealed with an empty `body`; a plain body is only for
+   * tests and rows from before encryption.
+   */
+  addMessage(channelId: string, authorId: number, body: string | Sealed, attachmentIds: string[] = [], replyTo: number | null = null): Message {
     let id = 0;
+    const sealed = typeof body === "string" ? null : JSON.stringify(body);
     this.transaction(() => {
       const { lastInsertRowid } = this.run(
-        "INSERT INTO messages (channel_id, author_id, body, created_at, reply_to) VALUES (?, ?, ?, ?, ?)",
-        channelId, authorId, body, Date.now(), replyTo,
+        "INSERT INTO messages (channel_id, author_id, body, sealed, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?)",
+        channelId, authorId, typeof body === "string" ? body : "", sealed, Date.now(), replyTo,
       );
       id = Number(lastInsertRowid);
       attachmentIds.forEach((attachment, position) => {
@@ -768,16 +885,117 @@ export class Store {
     return { messages: this.withAttachments(rows.slice(0, limit).reverse().map(toMessage)), hasMore: rows.length > limit };
   }
 
-  editMessage(id: number, body: string): Message | undefined {
-    this.run("UPDATE messages SET body = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL", body, Date.now(), id);
+  /** Replaces a message's text with `sealed`; any old plain text goes. */
+  editMessage(id: number, sealed: Sealed): Message | undefined {
+    this.run("UPDATE messages SET body = '', sealed = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL", JSON.stringify(sealed), Date.now(), id);
     return this.message(id);
   }
 
   /** Keeps the row so the conversation still reads in order; the text goes. */
   deleteMessage(id: number): Message | undefined {
-    this.run("UPDATE messages SET body = '', deleted_at = ? WHERE id = ? AND deleted_at IS NULL", Date.now(), id);
+    this.run("UPDATE messages SET body = '', sealed = NULL, deleted_at = ? WHERE id = ? AND deleted_at IS NULL", Date.now(), id);
     this.run("DELETE FROM reactions WHERE message_id = ?", id);
     return this.message(id);
+  }
+
+  // End-to-end encryption: devices, text epochs and wrapped epoch secrets
+
+  /** Every device bundle of people who are not banned, oldest first per person. */
+  deviceBundles(): DeviceBundle[] {
+    return this.all(`SELECT bundle FROM devices d WHERE NOT EXISTS (SELECT 1 FROM bans b WHERE b.member_id = d.user_id)
+      ORDER BY d.user_id, d.created_at, d.device_id`).map((row) => JSON.parse(String(row.bundle)) as DeviceBundle);
+  }
+
+  device(deviceId: string): { userId: number; bundle: DeviceBundle } | undefined {
+    const row = this.one("SELECT user_id, bundle FROM devices WHERE device_id = ?", deviceId);
+    return row && { userId: Number(row.user_id), bundle: JSON.parse(String(row.bundle)) as DeviceBundle };
+  }
+
+  /** Device ids a person has registered. */
+  devicesOf(userId: number): string[] {
+    return this.all("SELECT device_id FROM devices WHERE user_id = ? ORDER BY created_at", userId).map((row) => String(row.device_id));
+  }
+
+  /** Device ids of everyone who is not banned: who a new text epoch is for. */
+  eligibleDevices(): string[] {
+    return this.deviceBundles().map((bundle) => bundle.deviceId);
+  }
+
+  saveDevice(bundle: DeviceBundle): void {
+    const now = Date.now();
+    this.run(
+      `INSERT INTO devices (device_id, user_id, bundle, created_at, last_seen) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (device_id) DO UPDATE SET bundle = excluded.bundle, last_seen = excluded.last_seen`,
+      bundle.deviceId, bundle.userId, JSON.stringify(bundle), now, now,
+    );
+  }
+
+  /** The newest text epoch of a channel; 0 before the first. */
+  latestEpoch(channelId: string): number {
+    return Number(this.one("SELECT COALESCE(MAX(epoch), 0) AS latest FROM text_epochs WHERE channel_id = ?", channelId)?.latest ?? 0);
+  }
+
+  hasEpoch(channelId: string, epoch: number): boolean {
+    return Boolean(this.one("SELECT 1 AS found FROM text_epochs WHERE channel_id = ? AND epoch = ?", channelId, epoch));
+  }
+
+  /** Channels that have at least one text epoch. */
+  epochChannels(): string[] {
+    return this.all("SELECT DISTINCT channel_id FROM text_epochs").map((row) => String(row.channel_id));
+  }
+
+  /**
+   * Stores a text commit: a new epoch (`create`) or a share into an existing
+   * one. Wraps for devices that already hold one are skipped. Returns the
+   * wraps that were stored.
+   */
+  saveTextCommit(commit: CommitHeader, wraps: Wrap[], create: boolean): Wrap[] {
+    return this.transaction(() => {
+      if (create) {
+        this.run(
+          "INSERT INTO text_epochs (channel_id, epoch, sender, created_at, header) VALUES (?, ?, ?, ?, ?)",
+          commit.channelId, commit.epoch, commit.sender, Date.now(), JSON.stringify(commit),
+        );
+      }
+      const stored: Wrap[] = [];
+      for (const wrap of wraps) {
+        const result = this.run(
+          `INSERT OR IGNORE INTO epoch_wraps (channel_id, epoch, device_id, wrap, sender, sig, created_at, pairs)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          commit.channelId, commit.epoch, wrap.device, JSON.stringify(wrap), commit.sender, commit.sig, commit.createdAt, JSON.stringify(commit.pairs),
+        );
+        if (result.changes > 0) stored.push(wrap);
+      }
+      return stored;
+    });
+  }
+
+  /** The epochs of a channel `deviceId` holds a wrap for, each as the commit that carried it with only that wrap. */
+  epochsFor(channelId: string, deviceId: string): DeliveredCommit[] {
+    return this.all("SELECT * FROM epoch_wraps WHERE channel_id = ? AND device_id = ? ORDER BY epoch", channelId, deviceId).map((row) => ({
+      scope: "text",
+      channelId,
+      epoch: Number(row.epoch),
+      sender: String(row.sender),
+      createdAt: Number(row.created_at),
+      pairs: JSON.parse(String(row.pairs)) as [string, string][],
+      sig: String(row.sig),
+      wraps: [JSON.parse(String(row.wrap)) as Wrap],
+    }));
+  }
+
+  /** Forgets every wrap addressed to `deviceId` (the history device being turned off). */
+  deleteWrapsFor(deviceId: string): void {
+    this.run("DELETE FROM epoch_wraps WHERE device_id = ?", deviceId);
+  }
+
+  /** Which of `epochs` in a channel each device holds a wrap for. */
+  holders(channelId: string, epochs: number[]): Map<string, number[]> {
+    const held = new Map<string, number[]>();
+    if (epochs.length === 0) return held;
+    const rows = this.all(`SELECT device_id, epoch FROM epoch_wraps WHERE channel_id = ? AND epoch IN (${epochs.map(() => "?").join(",")}) ORDER BY epoch`, channelId, ...epochs);
+    for (const row of rows) held.set(String(row.device_id), [...(held.get(String(row.device_id)) ?? []), Number(row.epoch)]);
+    return held;
   }
 
   // Audit

@@ -13,6 +13,8 @@ import { App } from "../src/app.ts";
 import { findBinary } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
+import { startPanelServer } from "../src/panelServer.ts";
+import { fingerprintOf, makeSelfSigned } from "../src/tls.ts";
 import { makeIssuer, tempDir } from "./helpers.ts";
 
 silenceLogs(true);
@@ -57,15 +59,16 @@ type Outcome =
   | { ok: false; code: string };
 
 /** One handshake with the app's port; the self-signed certificate is accepted. */
-function handshake(options: ConnectionOptions): Promise<Outcome> {
+function handshake(options: ConnectionOptions, port = clientPort): Promise<Outcome & { fingerprint?: string }> {
   return new Promise((resolve) => {
-    const socket = connect({ host: "127.0.0.1", port: clientPort, rejectUnauthorized: false, ...options }, () => {
+    const socket = connect({ host: "127.0.0.1", port, rejectUnauthorized: false, ...options }, () => {
       const outcome: Outcome = {
         ok: true,
         protocol: socket.getProtocol(),
         cipher: socket.getCipher().standardName,
         group: (socket.getEphemeralKeyInfo() as { name?: string } | null)?.name,
       };
+      if (options.servername === "fingerprint") return void (socket.end(), resolve({ ...outcome, fingerprint: socket.getPeerCertificate().fingerprint256 }));
       socket.end();
       resolve(outcome);
     });
@@ -107,4 +110,51 @@ test("the server's suite order wins over a client that prefers ChaCha20", { skip
 test("ChaCha20-Poly1305 is accepted when it is all the client has", { skip }, async () => {
   const outcome = await handshake({ minVersion: "TLSv1.3", ciphers: "TLS_CHACHA20_POLY1305_SHA256", ecdhCurve: "X25519MLKEM768" });
   assert.deepEqual(outcome, { ok: true, protocol: "TLSv1.3", cipher: "TLS_CHACHA20_POLY1305_SHA256", group: "X25519MLKEM768" });
+});
+
+async function certificate() {
+  const made = await makeSelfSigned(["127.0.0.1"]);
+  return { ...made, fingerprint: fingerprintOf(made.cert), mode: "self-signed", expiresAt: Date.now() + 86400_000, problem: "" };
+}
+
+test("an exposed panel serves a renewed certificate, with the same TLS policy", async () => {
+  const [panelPort] = await freePorts(1);
+  const store = new Store(":memory:");
+  store.setSetting("panelHost", "0.0.0.0");
+  store.setSetting("panelPort", String(panelPort));
+  const first = await certificate();
+  const panel = await startPanelServer({
+    store, hub: {} as never, voice: {} as never, version: "test", assets: tempDir("assets"), certificate: () => first, restart() {},
+  });
+  try {
+    const hybrid = { minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", servername: "fingerprint" } as const;
+    assert.equal((await handshake(hybrid, panelPort)).fingerprint, first.fingerprint);
+    const renewed = await certificate();
+    panel.setCertificate(renewed);
+    const after = await handshake(hybrid, panelPort);
+    assert.deepEqual([after.fingerprint, after.ok && after.group], [renewed.fingerprint, "X25519MLKEM768"]);
+    // The policy still holds on the renewed context.
+    assert.equal((await handshake({ minVersion: "TLSv1.3", ecdhCurve: "X25519" }, panelPort)).ok, false);
+  } finally {
+    await panel.close();
+    store.close();
+  }
+});
+
+test("a failed renewal keeps a certificate that is still valid and records the problem for the Overview", { skip }, async () => {
+  const hybrid = { minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", servername: "fingerprint" } as const;
+  const current = app.certificate;
+  // Pretend the operator's own files are in use and have gone missing.
+  app.certificate = { ...current, mode: "files" };
+  app.store.setSetting("tlsMode", "files");
+  app.store.setSetting("certFile", "/nonexistent/cert.pem");
+  app.store.setSetting("keyFile", "/nonexistent/key.pem");
+  await app.renewCertificate();
+  assert.equal(app.certificate.mode, "files");
+  assert.match(app.certificate.problem, /Renewing the certificate failed/);
+  assert.equal((await handshake(hybrid)).fingerprint, current.fingerprint);
+  // Fixed: the next renewal applies the new one and the warning clears.
+  app.store.setSetting("tlsMode", "self-signed");
+  await app.renewCertificate();
+  assert.deepEqual([app.certificate.mode, app.certificate.problem], ["self-signed", ""]);
 });

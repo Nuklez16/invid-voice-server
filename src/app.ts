@@ -15,6 +15,8 @@ import { Store } from "./store.ts";
 import { loadCertificate, renewIn, type Certificate } from "./tls.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** How soon a failed certificate renewal is tried again. */
+const RENEW_RETRY_MS = 3600_000;
 export const VERSION: string = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
 
 export interface AppOptions {
@@ -95,15 +97,18 @@ export class App {
     const { store } = this;
     if (store.setting("panelPassword")) return;
     const code = store.secret("setupCode", () => randomToken(9));
-    const key = store.secret("initialPrivilegeKey", () => store.createPrivilegeKey(FIRST_KEY_LABEL).key);
+    // The first privilege key is made once. Its readable copy is dropped at
+    // setup or when any key is redeemed, and is not made again after that.
+    const made = store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL);
+    const key = made ? store.peekSecret("initialPrivilegeKey") : store.secret("initialPrivilegeKey", () => store.createPrivilegeKey(FIRST_KEY_LABEL).key);
     log.info("server", "First start. Open the web panel and finish setup with this code:");
     log.info("server", `  Setup code:     ${code}`);
     if (key) log.info("server", `  Privilege key:  ${key}  (redeem in the app to become admin)`);
   }
 
-  private async loadCertificate(): Promise<void> {
+  private fetchCertificate(): Promise<Certificate & { problem: string }> {
     const { store } = this;
-    this.certificate = await loadCertificate(this.options.dataDir, {
+    return loadCertificate(this.options.dataDir, {
       mode: store.setting("tlsMode"),
       domain: store.setting("domain"),
       acmeEmail: store.setting("acmeEmail"),
@@ -111,15 +116,45 @@ export class App {
       keyFile: store.setting("keyFile"),
       publicIp: store.setting("publicIp"),
     });
+  }
+
+  private async loadCertificate(): Promise<void> {
+    this.certificate = await this.fetchCertificate();
+    this.scheduleRenewal();
+  }
+
+  private scheduleRenewal(wait = renewIn(this.certificate)): void {
     clearTimeout(this.renewTimer);
-    const wait = renewIn(this.certificate);
-    if (wait !== null) {
-      // setTimeout tops out near 24 days; check again daily until it is due.
-      this.renewTimer = setTimeout(() => {
-        void this.loadCertificate().then(() => this.client?.setCertificate(this.certificate));
-      }, Math.min(wait, 24 * 3600_000));
-      this.renewTimer.unref();
+    if (wait === null) return;
+    // setTimeout tops out near 24 days; check again daily until it is due.
+    this.renewTimer = setTimeout(() => void this.renewCertificate(), Math.min(wait, 24 * 3600_000));
+    this.renewTimer.unref();
+  }
+
+  /**
+   * Renews an ACME certificate and puts it on both the app's port and the
+   * panel. When renewal fails while the current certificate is still valid,
+   * that one stays (falling back to self-signed would cut off every app) and
+   * renewal is tried again in an hour.
+   */
+  async renewCertificate(): Promise<void> {
+    const current = this.certificate;
+    const next = await this.fetchCertificate();
+    if (next.problem && current.mode !== "self-signed" && current.expiresAt > Date.now()) {
+      this.certificate = { ...current, problem: `Renewing the certificate failed: ${next.problem} The current one is used until ${new Date(current.expiresAt).toISOString()}.` };
+      log.error("tls", `CERTIFICATE RENEWAL FAILED: ${next.problem} Keeping the current certificate (valid until ${new Date(current.expiresAt).toISOString()}); trying again in an hour.`);
+      this.scheduleRenewal(RENEW_RETRY_MS);
+      return;
     }
+    this.certificate = next;
+    this.applyCertificate();
+    this.scheduleRenewal();
+  }
+
+  /** Serves the current certificate on every TLS listener. */
+  private applyCertificate(): void {
+    this.client?.setCertificate(this.certificate);
+    this.panel?.setCertificate(this.certificate);
   }
 
   async stop(reason = "The server is shutting down."): Promise<void> {

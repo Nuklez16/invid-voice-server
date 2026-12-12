@@ -44,6 +44,8 @@ export interface Overview {
   online: Presence[];
   counts: { members: number; admins: number; channels: number; bans: number };
   initialKey: string;
+  /** Things the operator should act on, such as a certificate problem. */
+  warnings: string[];
 }
 
 export interface Channel {
@@ -103,6 +105,8 @@ export interface Settings {
   maxImageMb: number;
   maxVideoMb: number;
   maxAudioMb: number;
+  /** The server holds a history device so newcomers read text history straight away. */
+  historyEscrow: boolean;
 }
 
 export interface Emoji {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { randomBytes, scryptSync } from "node:crypto";
 import { test } from "node:test";
-import { Attempts, can, checkPassword, hashPassword, PassError, PassKeys, verifyPass } from "../src/auth.ts";
+import { Attempts, can, checkPassword, checkPasswordAsync, hashPassword, PANEL_PASSWORD_COST, PassError, PassKeys, verifyPass } from "../src/auth.ts";
 import { silenceLogs } from "../src/log.ts";
 import { makeIssuer } from "./helpers.ts";
 
@@ -68,4 +69,23 @@ test("passwords hash and check; permissions and attempt limits hold", () => {
   assert.equal(attempts.blocked("1.2.3.4", 200), true);
   assert.equal(attempts.blocked("5.6.7.8", 200), false);
   assert.equal(attempts.blocked("1.2.3.4", 2000), false);
+});
+
+test("panel passwords use scrypt N=2^17; older hashes verify by the parameters they were made with", async () => {
+  const panel = hashPassword("a long password", PANEL_PASSWORD_COST);
+  assert.match(panel, /^scrypt\$N=131072,r=8,p=1\$[\w-]{22}\$[\w-]{43}$/);
+  assert.equal(await checkPasswordAsync("a long password", panel), true);
+  assert.equal(await checkPasswordAsync("a long passworD", panel), false);
+  assert.match(hashPassword("server"), /^scrypt\$N=16384,r=8,p=1\$/, "the server password, checked on every connect, stays cheaper");
+
+  // A hash from before the parameters were stored: Node's defaults.
+  const salt = randomBytes(16);
+  const legacy = `scrypt$${salt.toString("base64url")}$${scryptSync("old password", salt, 32).toString("base64url")}`;
+  assert.equal(checkPassword("old password", legacy), true);
+  assert.equal(await checkPasswordAsync("old password", legacy), true);
+  assert.equal(checkPassword("other", legacy), false);
+  // A stored hash cannot ask for an absurd cost, or a malformed one.
+  assert.equal(checkPassword("x", `scrypt$N=4194304,r=8,p=1$${salt.toString("base64url")}$AAAA`), false);
+  assert.equal(checkPassword("x", `scrypt$N=1000,r=8,p=1$${salt.toString("base64url")}$AAAA`), false);
+  assert.equal(await checkPasswordAsync("x", "scrypt$$"), false);
 });

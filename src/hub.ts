@@ -4,18 +4,39 @@
 // (panelServer.ts), so both follow one set of rules.
 
 import { once } from "node:events";
-import { closeSync, createReadStream, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { can, checkPassword, randomToken, type Action, type Identity } from "./auth.ts";
 import { log } from "./log.ts";
 import type { Voice, VoiceState } from "./livekit.ts";
-import { EMOJI_MAX_BYTES, EMOJI_NAME, EMOJI_TYPES, kindOf, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
-import { ADMIN_ROLE, BITRATES, CHANNEL_KINDS, randomId, type Attachment, type Channel, type ChannelKind, type ChannelFile, type Emoji, type Member, type Store } from "./store.ts";
+import { commitSignedBytes, META_CT_MAX, parseBundle, parseCommit, parseSealed, SEALED_CT_MAX, verifySignature } from "./e2ee.ts";
+import { createHistoryDevice, historyShare, unwrapSecret, type HistoryKeys } from "./history.ts";
+import { EMOJI_MAX_BYTES, EMOJI_NAME, EMOJI_TYPES, MEDIA_TYPES, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
+import { Refusal, refuse } from "./refusal.ts";
+import { ADMIN_ROLE, BITRATES, CHANNEL_KINDS, randomId, type Attachment, type Channel, type ChannelKind, type ChannelFile, type CommitHeader, type DeliveredCommit, type Emoji, type Member, type Sealed, type Store, type Wrap } from "./store.ts";
+
+export { Refusal } from "./refusal.ts";
 
 export const PROTOCOL = 1;
-const SESSION_TTL_MS = 12 * 3600_000;
+/**
+ * A session lives this long without a connection: to open the WebSocket
+ * after POST /api/session, and to reconnect after a dropped one. While a
+ * connection is open it does not expire; a normal close or a takeover ends it.
+ */
+export const SESSION_GRACE_MS = 2 * 60_000;
+/** Close codes of a clean close handshake (1005: one without a status), meaning the app hung up on purpose. */
+const NORMAL_CLOSE = [1000, 1001, 1005];
+/** The most devices one person registers. */
+const DEVICES_MAX = 10;
+/** How long to let changes to a voice channel settle before asking for a new voice key. */
+const VOICE_REKEY_MS = 300;
+/** `e2ee.need` is sent at most this often for one device in one channel. */
+const NEED_MS = 30_000;
+/** What a sealed message or file stands in for where a name or body is stored. */
+const SEALED_ATTACHMENT_NAME = "attachment";
+const SEALED_FILE_NAME = "file";
 const MESSAGE_MAX = 2000;
 const HISTORY_PAGE = 50;
 /** Text flood guard: this many messages per window, per connection. */
@@ -69,6 +90,12 @@ export interface Connection {
   awayMessage: string;
   typedAt: number;
   reacted: number[];
+  /** The session this connection was opened with. */
+  token: string;
+  /** The encryption device the app registered on this connection (device.register). */
+  deviceId: string | null;
+  /** When the person entered their current voice channel. */
+  channelAt: number;
 }
 
 /** An app's own account of its voice connection. Reported, not measured here. */
@@ -109,20 +136,6 @@ export interface Quality {
   loss: number | null;
 }
 
-/** A refusal the person should see. `code` is stable; `message` is for people. */
-export class Refusal extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
-const refuse = (code: string, message: string): never => {
-  throw new Refusal(code, message);
-};
-
 function text(value: unknown, max: number, what: string, required = true): string {
   const clean = typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim() : "";
   if (!clean && required) refuse("invalid", `${what} is needed.`);
@@ -155,9 +168,24 @@ function bitrate(value: unknown): number {
 
 type Payload = Record<string, unknown>;
 
+/** A voice channel's key state. Voice epochs are never stored: they go when the channel empties. */
+interface VoiceKeys {
+  epoch: number;
+  /** The device asked to commit `epoch + 1`, until it does. */
+  asked: string | null;
+  timer?: NodeJS.Timeout;
+}
+
 export class Hub {
   readonly online = new Map<number, Connection>();
   private readonly sessions = new Map<string, { memberId: number; expiresAt: number }>();
+  /** How long voice channel changes settle before a rekey; tests shorten it. */
+  voiceRekeyMs = VOICE_REKEY_MS;
+  private readonly voiceKeys = new Map<string, VoiceKeys>();
+  /** Text rekeys asked for after a ban or kick, by channel: the epoch wanted and the device asked. */
+  private readonly textRekeys = new Map<string, { epoch: number; asked: string | null }>();
+  /** When `e2ee.need` was last sent, by channel and device. */
+  private readonly needSent = new Map<string, number>();
   private readonly store: Store;
   private readonly voice: Voice;
   private readonly version: string;
@@ -172,6 +200,7 @@ export class Hub {
     this.version = version;
     this.filesDir = filesDir;
     if (filesDir) mkdirSync(filesDir, { recursive: true });
+    this.syncHistory();
     // Housekeeping that must not keep the process alive on its own.
     setInterval(() => this.broadcastQuality(), QUALITY_MS).unref();
     setInterval(() => this.clearUnsent(), 10 * 60_000).unref();
@@ -293,7 +322,7 @@ export class Hub {
     const now = Date.now();
     for (const [token, session] of this.sessions) if (session.expiresAt < now) this.sessions.delete(token);
     const token = randomToken();
-    const expiresAt = now + SESSION_TTL_MS;
+    const expiresAt = now + SESSION_GRACE_MS;
     this.sessions.set(token, { memberId: identity.id, expiresAt });
     return { token, expiresAt };
   }
@@ -305,19 +334,25 @@ export class Hub {
     const member = this.store.member(session.memberId);
     if (!member || this.store.banFor(member.id)) return null;
 
-    // One connection per person: a new one takes over from the old.
+    // One connection per person: a new one takes over from the old, and the
+    // old one's session ends unless it is the same session reconnecting.
     const previous = this.online.get(member.id);
     if (previous) {
       this.tell(previous, "replaced");
       previous.socket.close(4001, "Connected from somewhere else");
+      if (previous.token !== token) this.sessions.delete(previous.token);
       if (previous.channelId) void this.voice.remove(previous.channelId, member.id);
     }
+    // An open connection keeps its session alive.
+    session.expiresAt = Number.POSITIVE_INFINITY;
     const now = Date.now();
     const connection: Connection = {
       member, socket, channelId: null, muted: false, deafened: false, sent: [],
       connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0, reacted: [],
+      token: token as string, deviceId: null, channelAt: 0,
     };
     this.online.set(member.id, connection);
+    if (previous?.channelId) this.scheduleVoiceRekey(previous.channelId);
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
       server: { id: this.store.serverId, name: this.store.setting("serverName"), version: this.version },
@@ -327,6 +362,8 @@ export class Hub {
       voice: this.voice.state,
       limits: { message: MESSAGE_MAX, bitrate: BITRATES, file: this.fileLimit(), attachments: this.attachmentLimits() },
       emojis: this.emojiList(),
+      devices: this.store.deviceBundles(),
+      history: this.historyKeys()?.bundle ?? null,
     });
     this.tell(connection, "quality", { members: this.quality() });
     this.broadcastPresence();
@@ -334,10 +371,24 @@ export class Hub {
     return connection;
   }
 
-  detach(connection: Connection): void {
+  /**
+   * A connection closed with WebSocket close `code`. A normal close ends its
+   * session; a dropped one leaves the session for SESSION_GRACE_MS so the app
+   * can reconnect with it.
+   */
+  detach(connection: Connection, code?: number): void {
     if (this.online.get(connection.member.id) !== connection) return;
     this.online.delete(connection.member.id);
-    if (connection.channelId) void this.voice.remove(connection.channelId, connection.member.id);
+    const session = this.sessions.get(connection.token);
+    if (session) {
+      if (code !== undefined && NORMAL_CLOSE.includes(code)) this.sessions.delete(connection.token);
+      else session.expiresAt = Date.now() + SESSION_GRACE_MS;
+    }
+    if (connection.channelId) {
+      void this.voice.remove(connection.channelId, connection.member.id);
+      this.scheduleVoiceRekey(connection.channelId);
+    }
+    this.dispatchTextRekeys();
     this.broadcastPresence();
     log.info("hub", `${connection.member.username} disconnected`);
   }
@@ -361,7 +412,11 @@ export class Hub {
   }
 
   voiceChanged(state: VoiceState): void {
-    if (state !== "running") for (const connection of this.online.values()) connection.channelId = null;
+    if (state !== "running") {
+      for (const connection of this.online.values()) connection.channelId = null;
+      for (const keys of this.voiceKeys.values()) clearTimeout(keys.timer);
+      this.voiceKeys.clear();
+    }
     this.broadcast("voice", { voice: state });
     this.broadcastPresence();
   }
@@ -370,16 +425,23 @@ export class Hub {
     if (channel.kind === "text") refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
     if (this.voice.state !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
     const previous = connection.channelId;
+    const previousAt = connection.channelAt;
     connection.channelId = channel.id;
+    if (previous !== channel.id) connection.channelAt = Date.now();
     let token: string;
     try {
       token = await this.voice.joinToken(channel, connection.member);
     } catch (error) {
       connection.channelId = previous;
+      connection.channelAt = previousAt;
       log.error("hub", `Could not open ${channel.name}: ${(error as Error).message}`);
       return refuse("voice_offline", "Voice is offline on this server right now.");
     }
-    if (previous && previous !== channel.id) void this.voice.remove(previous, connection.member.id);
+    if (previous && previous !== channel.id) {
+      void this.voice.remove(previous, connection.member.id);
+      this.scheduleVoiceRekey(previous);
+    }
+    if (previous !== channel.id) this.scheduleVoiceRekey(channel.id);
     this.broadcastPresence();
     return token;
   }
@@ -392,8 +454,8 @@ export class Hub {
       memberId: connection.member.id,
       permissions: this.store.permissions(connection.member.id),
     };
-    // Anything the person does counts as activity, bar the app's own reports.
-    if (!["stats.report", "member.info", "files.list", "voice.state"].includes(String(request.op))) connection.activeAt = Date.now();
+    // Anything the person does counts as activity, bar the app's own reports and key housekeeping.
+    if (!["stats.report", "member.info", "files.list", "voice.state", "device.register", "e2ee.commit", "e2ee.keys"].includes(String(request.op))) connection.activeAt = Date.now();
     switch (request.op) {
       case "activity":
         return {};
@@ -427,10 +489,20 @@ export class Hub {
       case "channel.leave": {
         const previous = connection.channelId;
         connection.channelId = null;
-        if (previous) void this.voice.remove(previous, connection.member.id);
+        if (previous) {
+          void this.voice.remove(previous, connection.member.id);
+          this.scheduleVoiceRekey(previous);
+        }
         this.broadcastPresence();
         return {};
       }
+      case "device.register":
+        this.registerDevice(connection, request.bundle);
+        return {};
+      case "e2ee.commit":
+        return this.commit(connection, request.commit);
+      case "e2ee.keys":
+        return this.keys(connection, request.channelId);
       case "voice.state":
         connection.muted = Boolean(request.muted);
         connection.deafened = Boolean(request.deafened);
@@ -458,7 +530,7 @@ export class Hub {
       case "text.send": {
         const channel = this.channelOr404(request.channelId);
         const attachments = this.unsent(connection, channel.id, request.attachmentIds);
-        const body = text(request.body, MESSAGE_MAX, "A message", attachments.length === 0);
+        const sealed = this.sealedText(connection, channel.id, request);
         const now = Date.now();
         connection.sent = connection.sent.filter((at) => now - at < TEXT_WINDOW_MS);
         if (connection.sent.length >= TEXT_BURST) refuse("slow_down", "You're sending messages too quickly.");
@@ -470,7 +542,7 @@ export class Hub {
           if (!original || original.channelId !== channel.id) refuse("not_found", "The message you replied to no longer exists.");
           replyTo = original!.id;
         }
-        const message = this.store.addMessage(channel.id, connection.member.id, body, attachments, replyTo);
+        const message = this.store.addMessage(channel.id, connection.member.id, sealed, attachments, replyTo);
         this.broadcast("message", { message });
         return { message };
       }
@@ -478,7 +550,7 @@ export class Hub {
         const current = this.store.message(Number(request.messageId));
         if (!current || current.deleted) return refuse("not_found", "That message no longer exists.");
         if (current.author.id !== connection.member.id) refuse("forbidden", "You can only edit your own messages.");
-        const message = this.store.editMessage(current.id, text(request.body, MESSAGE_MAX, "A message", current.attachments.length === 0))!;
+        const message = this.store.editMessage(current.id, this.sealedText(connection, current.channelId, request))!;
         this.broadcast("message.updated", { message });
         return { message };
       }
@@ -553,6 +625,273 @@ export class Hub {
     }
   }
 
+  // End-to-end encryption (docs/e2ee.md): the hub stores and relays device
+  // bundles, commits, wraps and sealed text, and asks for new keys when the
+  // people who should hold them change. It never holds a key itself.
+
+  /** device.register: ties `connection` to one of its person's devices. */
+  private registerDevice(connection: Connection, value: unknown): void {
+    const bundle = parseBundle(value, connection.member.id);
+    const known = this.store.device(bundle.deviceId);
+    if (known && known.userId !== connection.member.id) refuse("forbidden", "That device belongs to someone else.");
+    if (!known && this.store.devicesOf(connection.member.id).length >= DEVICES_MAX) {
+      refuse("full", `A person can have up to ${DEVICES_MAX} devices on this server.`);
+    }
+    this.store.saveDevice(bundle);
+    connection.deviceId = bundle.deviceId;
+    this.broadcast("devices", { devices: this.store.deviceBundles() });
+    // Someone already in voice now has a device to give the voice key to.
+    if (connection.channelId) this.scheduleVoiceRekey(connection.channelId);
+    this.dispatchTextRekeys();
+    // A holder of epochs the history device lacks may have just come online.
+    for (const channelId of this.store.epochChannels()) this.needForHistory(channelId);
+  }
+
+  // The history device (docs/e2ee.md, "History for newcomers")
+
+  /** The history device's keys, while the operator has it turned on. */
+  private historyKeys(): HistoryKeys | undefined {
+    const stored = this.store.peekSecret("historyDevice");
+    return stored ? JSON.parse(stored) as HistoryKeys : undefined;
+  }
+
+  /**
+   * Makes or removes the history device to match the `historyEscrow` setting.
+   * Turning it off deletes its keys and every wrap addressed to it; shares it
+   * already made stay with their recipients.
+   */
+  syncHistory(): void {
+    const wanted = this.store.setting("historyEscrow") === "1";
+    const keys = this.historyKeys();
+    if (wanted && !keys) {
+      const made = createHistoryDevice();
+      this.store.secret("historyDevice", () => JSON.stringify(made));
+      log.info("e2ee", "History device made: newcomers can read text history straight away");
+      this.broadcast("history", { history: made.bundle });
+      for (const channelId of this.store.epochChannels()) this.needForHistory(channelId);
+    } else if (!wanted && keys) {
+      this.store.deleteWrapsFor(keys.bundle.deviceId);
+      this.store.clearSecret("historyDevice");
+      for (const key of this.needSent.keys()) if (key.endsWith(`\0${keys.bundle.deviceId}`)) this.needSent.delete(key);
+      log.info("e2ee", "History device deleted");
+      this.broadcast("history", { history: null });
+    }
+  }
+
+  /** Devices a text epoch is for: everyone's who is not banned, and the history device. */
+  private eligibleDevices(): string[] {
+    const history = this.historyKeys();
+    return [...this.store.eligibleDevices(), ...(history ? [history.bundle.deviceId] : [])];
+  }
+
+  /** Asks holders of a channel's epochs that `device` lacks to share them, at most every NEED_MS. */
+  private askToShare(channelId: string, device: string, missing: number[], except?: Connection): void {
+    if (missing.length === 0) return;
+    const asked = `${channelId}\0${device}`;
+    const now = Date.now();
+    if (now - (this.needSent.get(asked) ?? 0) < NEED_MS) return;
+    this.needSent.set(asked, now);
+    for (const [key, at] of this.needSent) if (now - at >= NEED_MS) this.needSent.delete(key);
+    const holders = this.store.holders(channelId, missing);
+    for (const [holder, other] of this.deviceConnections()) {
+      const has = holders.get(holder);
+      if (other !== except && has) this.tell(other, "e2ee.need", { channelId, device, epochs: has });
+    }
+  }
+
+  /** Epochs of a channel `device` holds no wrap for. */
+  private missingEpochs(channelId: string, device: string): number[] {
+    const held = new Set(this.store.epochsFor(channelId, device).map((commit) => commit.epoch));
+    return Array.from({ length: this.store.latestEpoch(channelId) }, (_, index) => index + 1).filter((epoch) => !held.has(epoch));
+  }
+
+  /** The history device needs every epoch; online apps are asked to share the ones it lacks. */
+  private needForHistory(channelId: string): void {
+    const history = this.historyKeys();
+    if (history) this.askToShare(channelId, history.bundle.deviceId, this.missingEpochs(channelId, history.bundle.deviceId));
+  }
+
+  /**
+   * Shares the epochs in `missing` that the history device holds with
+   * `connection`'s device, signed by the history device. Returns the epochs shared.
+   */
+  private shareFromHistory(connection: Connection, channelId: string, missing: number[]): Set<number> {
+    const shared = new Set<number>();
+    const history = this.historyKeys();
+    const recipient = connection.deviceId ? this.store.device(connection.deviceId)?.bundle : undefined;
+    if (!history || !recipient || missing.length === 0) return shared;
+    const wanted = new Set(missing);
+    for (const held of this.store.epochsFor(channelId, history.bundle.deviceId)) {
+      if (!wanted.has(held.epoch)) continue;
+      let secret: Buffer;
+      try {
+        secret = unwrapSecret(history, held.wraps[0], { scope: "text", channelId, epoch: held.epoch, sender: held.sender });
+      } catch {
+        log.warn("e2ee", `The history device could not open its key for epoch ${held.epoch} in ${channelId}`);
+        continue;
+      }
+      const { header, wraps } = historyShare(history, channelId, held.epoch, secret, recipient);
+      secret.fill(0);
+      this.deliver(header, this.store.saveTextCommit(header, wraps, false));
+      shared.add(held.epoch);
+    }
+    return shared;
+  }
+
+
+  /** The device `id` if it is registered to `connection`'s person. */
+  private ownDevice(connection: Connection, id: string, what: string): void {
+    if (this.store.device(id)?.userId !== connection.member.id) refuse("invalid", `${what} is not one of your registered devices.`);
+  }
+
+  /** A sealed message or file record, checked against the channel's text epochs and the sender's devices. */
+  private checkSealed(connection: Connection, channelId: string, sealed: Sealed): Sealed {
+    this.ownDevice(connection, sealed.device, "The sealing device");
+    if (!this.store.hasEpoch(channelId, sealed.epoch)) refuse("invalid", "That message was sealed with a key this channel does not have.");
+    return sealed;
+  }
+
+  /** The sealed text of text.send or text.edit. Plain text is refused: there is no unencrypted mode. */
+  private sealedText(connection: Connection, channelId: string, request: Payload): Sealed {
+    const plain = typeof request.body === "string" ? request.body.trim() : request.body;
+    if ((plain !== undefined && plain !== null && plain !== "") || request.sealed === undefined || request.sealed === null) {
+      refuse("invalid", "This server only takes encrypted messages.");
+    }
+    return this.checkSealed(connection, channelId, parseSealed(request.sealed, SEALED_CT_MAX, "The message"));
+  }
+
+  /** The live connection of each device, by device id. */
+  private deviceConnections(): Map<string, Connection> {
+    const found = new Map<string, Connection>();
+    for (const connection of this.online.values()) if (connection.deviceId) found.set(connection.deviceId, connection);
+    return found;
+  }
+
+  /** Sends each wrap to its device's connection, with the commit's signed header. */
+  private deliver(header: CommitHeader, wraps: Wrap[]): void {
+    const connections = this.deviceConnections();
+    for (const wrap of wraps) {
+      const connection = connections.get(wrap.device);
+      if (connection) this.tell(connection, "e2ee.commit", { commit: { ...header, wraps: [wrap] } satisfies DeliveredCommit });
+    }
+  }
+
+  /**
+   * e2ee.commit: a new epoch, or a share of an existing text epoch. Replies
+   * whether it made the epoch (`created`) and which devices got a wrap
+   * (`stored`): a commit meant as a new epoch that lands on an epoch someone
+   * else just made reads as a share, so its sender checks `created`.
+   */
+  private commit(connection: Connection, value: unknown): Payload {
+    const { header, wraps } = parseCommit(value);
+    const channel = this.channelOr404(header.channelId);
+    this.ownDevice(connection, header.sender, "The commit's sender");
+    const sender = this.store.device(header.sender)!;
+    const { sig, ...signed } = header;
+    if (!verifySignature(sender.bundle.ed25519, commitSignedBytes(signed), sig)) refuse("invalid", "The commit's signature is wrong.");
+
+    if (header.scope === "voice") {
+      if (channel.kind !== "voice") refuse("invalid", "A text channel has no voice key.");
+      if (connection.channelId !== channel.id) refuse("invalid", "Join the channel before giving it a voice key.");
+      const keys = this.voiceKeys.get(channel.id) ?? { epoch: 0, asked: null };
+      if (header.epoch !== keys.epoch + 1 || (keys.asked !== null && keys.asked !== header.sender)) {
+        refuse("stale", "Someone else's voice key won. Wait for the server to ask again.");
+      }
+      const present = new Set([...this.online.values()].filter((other) => other.channelId === channel.id && other.deviceId).map((other) => other.deviceId!));
+      if (wraps.some((wrap) => !present.has(wrap.device))) refuse("invalid", "A voice key can only go to devices in the channel.");
+      keys.epoch = header.epoch;
+      keys.asked = null;
+      this.voiceKeys.set(channel.id, keys);
+      this.deliver(header, wraps);
+      return { created: true, stored: wraps.map((wrap) => wrap.device) };
+    }
+
+    const eligible = new Set(this.eligibleDevices());
+    if (wraps.some((wrap) => !eligible.has(wrap.device))) refuse("invalid", "A key can only go to registered devices of people on this server.");
+    const latest = this.store.latestEpoch(channel.id);
+    const create = header.epoch === latest + 1;
+    if (!create && !this.store.hasEpoch(channel.id, header.epoch)) refuse("stale", "Someone else's key won. Fetch the channel's keys and try again.");
+    const stored = this.store.saveTextCommit(header, wraps, create);
+    if (create) {
+      const pending = this.textRekeys.get(channel.id);
+      if (pending && header.epoch >= pending.epoch) this.textRekeys.delete(channel.id);
+    }
+    this.deliver(header, stored);
+    return { created: create, stored: stored.map((wrap) => wrap.device) };
+  }
+
+  /**
+   * e2ee.keys: the text epochs of a channel this device holds. For the ones
+   * it lacks, devices that hold them are asked to share (`e2ee.need`).
+   */
+  private keys(connection: Connection, channelId: unknown): Payload {
+    const channel = this.channelOr404(channelId);
+    const device = connection.deviceId ?? refuse("invalid", "Register this device first.");
+    const latest = this.store.latestEpoch(channel.id);
+    let missing = this.missingEpochs(channel.id, device);
+    // The history device, when there is one, shares what it holds at once.
+    const shared = this.shareFromHistory(connection, channel.id, missing);
+    missing = missing.filter((epoch) => !shared.has(epoch));
+    this.askToShare(channel.id, device, missing, connection);
+    this.needForHistory(channel.id);
+    return { latest, epochs: this.store.epochsFor(channel.id, device) };
+  }
+
+  /** After a ban or kick: every channel with text keys needs a new epoch the removed person cannot read. */
+  private requestTextRekeys(): void {
+    for (const channelId of this.store.epochChannels()) {
+      this.textRekeys.set(channelId, { epoch: this.store.latestEpoch(channelId) + 1, asked: null });
+    }
+    this.dispatchTextRekeys();
+  }
+
+  /** Asks an online device (the longest connected) for each text rekey still owed, unless the one asked is still here. */
+  private dispatchTextRekeys(): void {
+    if (this.textRekeys.size === 0) return;
+    const connections = [...this.online.values()]
+      .filter((connection) => connection.deviceId && !this.store.banFor(connection.member.id))
+      .sort((left, right) => left.connectedAt - right.connectedAt);
+    const present = new Set(connections.map((connection) => connection.deviceId));
+    for (const [channelId, pending] of this.textRekeys) {
+      const latest = this.store.latestEpoch(channelId);
+      if (latest >= pending.epoch || !this.store.channel(channelId)) {
+        this.textRekeys.delete(channelId);
+        continue;
+      }
+      if (pending.asked && present.has(pending.asked)) continue;
+      const chosen = connections[0];
+      pending.asked = chosen?.deviceId ?? null;
+      if (chosen) this.tell(chosen, "e2ee.rekey", { scope: "text", channelId, epoch: latest + 1, devices: this.eligibleDevices() });
+    }
+  }
+
+  /** The people in a voice channel changed: ask for a new voice key once things settle. */
+  private scheduleVoiceRekey(channelId: string): void {
+    const keys = this.voiceKeys.get(channelId) ?? { epoch: 0, asked: null };
+    this.voiceKeys.set(channelId, keys);
+    clearTimeout(keys.timer);
+    keys.timer = setTimeout(() => this.voiceRekey(channelId), this.voiceRekeyMs);
+    keys.timer.unref();
+  }
+
+  /** Asks the device that has been in the channel longest to commit the next voice epoch for everyone in it. */
+  private voiceRekey(channelId: string): void {
+    const keys = this.voiceKeys.get(channelId);
+    if (!keys) return;
+    keys.timer = undefined;
+    const inside = [...this.online.values()].filter((connection) => connection.channelId === channelId).sort((left, right) => left.channelAt - right.channelAt);
+    if (inside.length === 0) {
+      // Nobody left: the voice key is forgotten (forward secrecy for voice).
+      this.voiceKeys.delete(channelId);
+      return;
+    }
+    const devices = inside.filter((connection) => connection.deviceId);
+    keys.asked = devices[0]?.deviceId ?? null;
+    if (devices[0]) {
+      this.tell(devices[0], "e2ee.rekey", { scope: "voice", channelId, epoch: keys.epoch + 1, devices: devices.map((connection) => connection.deviceId) });
+    }
+  }
+
   // Admin actions, shared with the panel
 
   createChannel(actor: Actor, input: Payload): Channel {
@@ -608,6 +947,9 @@ export class Hub {
       connection.channelId = null;
       this.tell(connection, "moved", { channelId: null, token: null, reason: "The channel was deleted." });
     }
+    clearTimeout(this.voiceKeys.get(channel.id)?.timer);
+    this.voiceKeys.delete(channel.id);
+    this.textRekeys.delete(channel.id);
     await this.voice.closeRoom(channel.id);
     this.broadcastChannels();
     this.broadcastPresence();
@@ -627,6 +969,7 @@ export class Hub {
     const why = text(reason, 200, "A reason", false);
     this.store.audit(actor.name, "member.kick", why ? `${member.username}: ${why}` : member.username);
     this.drop(member.id, "kicked", why);
+    this.requestTextRekeys();
   }
 
   ban(actor: Actor, userId: unknown, reason: unknown): void {
@@ -638,12 +981,16 @@ export class Hub {
     this.store.revokeRole(member.id, ADMIN_ROLE);
     this.store.audit(actor.name, "member.ban", why ? `${member.username}: ${why}` : member.username);
     this.drop(member.id, "banned", why);
+    // Their devices are no longer anyone's recipients.
+    this.broadcast("devices", { devices: this.store.deviceBundles() });
+    this.requestTextRekeys();
   }
 
   unban(actor: Actor, userId: unknown): void {
     this.require(actor, "member.ban");
     if (!this.store.unban(Number(userId))) refuse("not_found", "That person is not banned.");
     this.store.audit(actor.name, "member.unban", String(userId));
+    this.broadcast("devices", { devices: this.store.deviceBundles() });
   }
 
   /** Puts someone in a channel, or out of voice with `channelId` null. */
@@ -654,7 +1001,10 @@ export class Hub {
     if (channelId === null || channelId === undefined) {
       const previous = connection.channelId;
       connection.channelId = null;
-      if (previous) void this.voice.remove(previous, member.id);
+      if (previous) {
+        void this.voice.remove(previous, member.id);
+        this.scheduleVoiceRekey(previous);
+      }
       this.tell(connection, "moved", { channelId: null, token: null, reason: `${actor.name} removed you from the channel.` });
       this.broadcastPresence();
       return;
@@ -723,15 +1073,21 @@ export class Hub {
   sessionConnection(token: unknown): Connection {
     const session = typeof token === "string" ? this.sessions.get(token) : undefined;
     const connection = session && session.expiresAt > Date.now() ? this.online.get(session.memberId) : undefined;
-    return connection ?? refuse("signed_out", "Connect to the server first.");
+    // Only the session of the open connection, not an older one of the same person.
+    return connection && connection.token === token ? connection : refuse("signed_out", "Connect to the server first.");
   }
 
-  /** Stores an upload from `body`, which must deliver exactly `size` bytes. */
-  async addFile(connection: Connection, channelId: unknown, name: unknown, size: number, body: Readable): Promise<ChannelFile> {
+  /**
+   * Stores an upload from `body`, which must deliver exactly `size` bytes.
+   * `meta` is the sealed record with the file's real name (docs/e2ee.md);
+   * with it, `name` is ignored and a placeholder is stored.
+   */
+  async addFile(connection: Connection, channelId: unknown, name: unknown, size: number, body: Readable, meta?: unknown): Promise<ChannelFile> {
     const limit = this.fileLimit();
     if (!limit.enabled || !this.filesDir) refuse("files_off", "File transfer is switched off on this server.");
     const channel = this.channelOr404(channelId);
-    const clean = fileName(name);
+    const sealed = meta === undefined || meta === null ? null : this.checkSealed(connection, channel.id, parseSealed(meta, META_CT_MAX, "The file record"));
+    const clean = sealed ? SEALED_FILE_NAME : fileName(name);
     if (!Number.isInteger(size) || size <= 0) refuse("invalid", "The file is empty.");
     if (size > limit.maxBytes) refuse("too_large", `Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
     const id = randomId(20);
@@ -742,14 +1098,14 @@ export class Hub {
       refuse("not_found", "That channel no longer exists.");
     }
     const file: ChannelFile = {
-      id, channelId: channel.id, name: clean, size,
+      id, channelId: channel.id, name: clean, meta: sealed, size,
       uploader: { id: connection.member.id, username: connection.member.username },
       createdAt: Date.now(),
     };
     this.store.addFile(file);
     connection.activeAt = Date.now();
     this.broadcast("files", { channelId: channel.id });
-    log.info("hub", `${connection.member.username} uploaded ${clean} (${size} bytes) to ${channel.name}`);
+    log.info("hub", `${connection.member.username} uploaded ${sealed ? "a sealed file" : clean} (${size} bytes) to ${channel.name}`);
     return file;
   }
 
@@ -799,35 +1155,25 @@ export class Hub {
 
   /**
    * Stores an image, video or sound for a message `connection` is about to
-   * send. It is checked to be what it claims from its first bytes.
+   * send. The bytes are ciphertext (docs/e2ee.md), so nothing can be checked
+   * but the size the declared `kind` allows; it is only ever served as a download.
    */
-  async addAttachment(connection: Connection, channelId: unknown, name: unknown, claimed: string, size: number, body: Readable): Promise<Attachment> {
+  async addAttachment(connection: Connection, channelId: unknown, kind: unknown, size: number, body: Readable): Promise<Attachment> {
     const channel = this.channelOr404(channelId);
-    const kind = kindOf(claimed) ?? refuse("invalid", "Only images (PNG, JPEG, GIF, WebP), video (MP4, WebM) and sound (MP3, Ogg, WAV, WebM, M4A) can be sent in chat.");
-    const limit = this.attachmentLimits()[kind];
-    if (!limit) refuse("files_off", `This server does not take ${kind === "audio" ? "sound" : kind} uploads.`);
+    if (typeof kind !== "string" || !(kind in MEDIA_TYPES)) return refuse("invalid", "Say whether the attachment is an image, video or audio.");
+    const declared = kind as MediaKind;
+    const limit = this.attachmentLimits()[declared];
+    if (!limit) refuse("files_off", `This server does not take ${declared === "audio" ? "sound" : declared} uploads.`);
     if (!Number.isInteger(size) || size <= 0) refuse("invalid", "The file is empty.");
-    if (size > limit) refuse("too_large", `${kind === "image" ? "Images" : kind === "video" ? "Videos" : "Sounds"} can be up to ${Math.floor(limit / 1048576)} MB on this server.`);
+    if (size > limit) refuse("too_large", `${declared === "image" ? "Images" : declared === "video" ? "Videos" : "Sounds"} can be up to ${Math.floor(limit / 1048576)} MB on this server.`);
     const id = randomId(20);
     const path = join(this.filesDir!, id);
     await this.receive(path, size, body);
-    const head = Buffer.alloc(SNIFF_BYTES);
-    const handle = openSync(path, "r");
-    try {
-      readSync(handle, head, 0, SNIFF_BYTES, 0);
-    } finally {
-      closeSync(handle);
-    }
-    const type = sniff(head, claimed);
-    if (!type || kindOf(type) !== kind) {
-      rmSync(path, { force: true });
-      refuse("invalid", "That file is not the kind it says it is.");
-    }
     if (!this.store.channel(channel.id)) {
       rmSync(path, { force: true });
       refuse("not_found", "That channel no longer exists.");
     }
-    const attachment: Attachment = { id, kind, type: type!, name: fileName(name), size };
+    const attachment: Attachment = { id, kind: declared, type: "application/octet-stream", name: SEALED_ATTACHMENT_NAME, size };
     this.store.addAttachment(attachment, channel.id, connection.member.id);
     return attachment;
   }

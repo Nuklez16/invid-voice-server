@@ -11,7 +11,13 @@ One service, `invid-voice` (Linux) or **Invid Voice Server** (Windows). It keeps
 | Logs | `journalctl -u invid-voice` | `C:\ProgramData\InvidVoice\logs` |
 | Command | `invid-voice` | `invid-voice.cmd` in the program folder |
 
-The data folder holds `voice.db` (channels, text, people, settings), the certificate in `tls/` and the generated `livekit.yaml`. Back up the whole folder. To move a server, install on the new machine, stop the service, copy the folder across and start it.
+The data folder holds `voice.db` (channels, text, people, settings), the certificate in `tls/` and the generated `livekit.yaml`. Back up the whole folder.
+
+Messages, attachments and channel files are encrypted end to end by the apps, so `voice.db` and `files/` hold ciphertext, public keys and wrapped keys, not anything readable (messages from before encryption excepted). The database runs with `secure_delete`, so deleted messages, keys and secrets are overwritten rather than left in free space in the file. The panel's setup code and the first privilege key are removed from it once setup is done (the key is shown on the Overview until it is used or the server restarts) or once any privilege key is redeemed. The panel password is an scrypt hash (N=2^17); older hashes keep working.
+
+**Encryption** under Settings has one switch, **Let newcomers read history straight away**, off by default. Normally someone new to a channel gets the keys to its history from another member who is online. With the switch on, the server keeps a history device of its own whose keys can read text history (not voice), so newcomers read it at once; you, or anyone who gets the data folder, could read it too, and apps say so in the channel header. Turning it off deletes that key.
+
+App sessions last only as long as the connection: a session ends when the app disconnects normally, when the person connects from somewhere else, or two minutes after a dropped connection (long enough to reconnect). After that the app signs in again with a fresh voice pass from Invid.au, which it does by itself. To move a server, install on the new machine, stop the service, copy the folder across and start it.
 
 ## The web panel
 
@@ -35,7 +41,7 @@ Forgot the panel password: run `invid-voice reset-panel-password` on the server,
 - **By domain with Let's Encrypt**: point the domain at the server, open port 80, choose **Let's Encrypt** under Settings, enter the domain and restart. The certificate renews itself 30 days before it expires.
 - **Your own certificate**: choose **My own certificate files** and give the full-chain and key paths. The service account needs to read them.
 
-If a certificate cannot be loaded the server falls back to the self-signed one and the Overview says why.
+If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to both the app's port and the panel (when it is on HTTPS) without a restart.
 
 The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au) use Node's defaults.
 

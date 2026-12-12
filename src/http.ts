@@ -1,7 +1,7 @@
 // Small helpers shared by the two HTTP servers.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Refusal } from "./hub.ts";
+import { Refusal } from "./refusal.ts";
 import { PassError } from "./auth.ts";
 import { log } from "./log.ts";
 
@@ -28,6 +28,7 @@ const STATUS: Record<string, number> = {
   signed_out: 401,
   too_large: 413,
   files_off: 403,
+  stale: 409,
 };
 
 export function sendJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

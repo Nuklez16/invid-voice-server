@@ -1,0 +1,143 @@
+# End-to-end encryption
+
+Voice, text and attachments are encrypted end to end by the apps. The server relays and stores ciphertext and the public keys and wrapped keys needed to read it; it never holds a key that decrypts content. There is no unencrypted mode: an app that cannot encrypt does not send.
+
+This is Invid's own group key scheme ("Invid E2EE v1"). It is built from standard primitives but it is **not** MLS, and voice uses LiveKit's frame encryption, **not** SFrame. Both are planned for the native engine.
+
+| | |
+| --- | --- |
+| Content cipher | AES-256-GCM (WebCrypto), 96-bit random IV |
+| Key exchange | Hybrid: X25519 and ML-KEM-768, both secrets fed to HKDF-SHA-384 |
+| Key derivation | HKDF-SHA-384 |
+| Signatures | Ed25519, one key per device |
+| Libraries | WebCrypto for AES-GCM, HKDF, SHA; `@noble/curves` (X25519, Ed25519) and `@noble/post-quantum` (ML-KEM-768) |
+
+## Encoding
+
+Binary values in JSON are base64url without padding (`b64`). `bytes(text)` is UTF-8. `‖` is concatenation. Labels are ASCII; numbers in labels are plain decimal. JSON arrays used as signed input are serialised with `JSON.stringify` exactly as written (no spaces), so both sides produce identical bytes. Device ids are sorted by plain code-unit order of their b64 strings.
+
+HKDF-SHA-384 is RFC 5869 built on HMAC-SHA-384 (an empty salt means 48 zero bytes). Implementations must not rely on a platform HKDF that limits `info` to 1024 bytes, because the wrap step's `info` is about 1.2 KB.
+
+## Devices
+
+Each app install has a **device**: a random 16-byte `deviceId` and three key pairs (X25519, ML-KEM-768, Ed25519), created once and kept on that computer (see Local storage). A person may have several devices (multi-device); each is a separate recipient of keys.
+
+A **device bundle**:
+
+```json
+{ "v": 1, "userId": 12, "deviceId": "b64", "x25519": "b64(32)", "mlkem": "b64(1184)", "ed25519": "b64(32)", "createdAt": 1765500000000, "sig": "b64(64)" }
+```
+
+`sig` = Ed25519(device key, `bytes("invid-e2ee-device-v1\n") ‖ bytes(JSON.stringify([v, userId, deviceId, x25519, mlkem, ed25519, createdAt]))`).
+
+Apps check every bundle's signature, and **pin** each person's devices the first time they see them (trust on first use). A new or changed device for someone already pinned is shown in the server log and in that person's Client info, where both people can compare a **security code**: the first 30 bytes of SHA-384 over that person's device public keys (sorted by `deviceId`, each `ed25519 ‖ x25519 ‖ mlkem`), shown as 12 groups of 5 digits (each group: 20 bits as a number mod 100000). Binding devices to Invid accounts with a signature from Invid.au is planned; until then the server could add a device for someone, which the pinning and security codes reveal.
+
+## Epochs and keys
+
+Keys belong to a **scope** and a channel: `text` (one per channel, for messages, attachments and channel files) or `voice` (one per voice channel, for its media). Each scope has numbered **epochs**, starting at 1. An epoch has a random 32-byte **epoch secret**, from which the keys are derived:
+
+`key(purpose) = HKDF-SHA-384(ikm = secret, salt = empty, info = bytes("invid-e2ee-v1 " + purpose + "\0" + channelId + "\0" + epoch), length = 32)`
+
+| Purpose | Scope | Used for |
+| --- | --- | --- |
+| `voice` | voice | LiveKit frame encryption (AES-256-GCM, 256-bit key) |
+| `text` | text | Message bodies and their attachment keys |
+| `files` | text | Channel file names and file keys |
+
+Attachments and channel files each have their own random 256-bit key, carried inside the encrypted message or file record, so every file has an independent key.
+
+## Wrapping a secret for a device
+
+To give a secret `s` (32 bytes) to device `R`, the sender:
+
+1. Makes an ephemeral X25519 pair `e`; `ss1 = X25519(e.private, R.x25519)`.
+2. `(kem, ss2) = ML-KEM-768.encapsulate(R.mlkem)` (`kem` is 1088 bytes).
+3. `ctx = bytes("invid-e2ee-wrap-v1\0" + JSON.stringify([scope, channelId, epoch, senderDeviceId, R.deviceId])) ‖ e.public ‖ kem`
+4. `k = HKDF-SHA-384(ikm = ss1 ‖ ss2, salt = empty, info = ctx, length = 32)`
+5. `ct = AES-256-GCM(k, iv = random 12, plaintext = s, aad = ctx)`
+
+A **wrap** is `{ "device": R.deviceId, "eph": b64(e.public), "kem": b64(kem), "iv": b64, "ct": b64 }`. Both secrets must be broken to recover `s`.
+
+## Commits
+
+A **commit** starts a new epoch, or adds wraps to an existing one (a **share**):
+
+```json
+{ "scope": "text", "channelId": "ch_x", "epoch": 4, "sender": "deviceId", "createdAt": 1765500000000,
+  "pairs": [["deviceId", "b64(sha256)"], ...], "wraps": [ ... ], "sig": "b64" }
+```
+
+`pairs` is `[[device, b64(SHA-256(eph ‖ kem ‖ iv ‖ ct))], ...]` for every wrap, sorted by `device`, and `sig` = Ed25519(sender, `bytes("invid-e2ee-commit-v1\n") ‖ bytes(JSON.stringify([scope, channelId, epoch, sender, createdAt, pairs]))`). The sender includes `pairs`; the server checks every wrap against it and keeps it, and passes it on when it delivers a commit trimmed to one recipient's wrap, so each recipient can check the signature and that its wrap is the one that was signed.
+
+Apps accept a commit only if the signature verifies against a pinned device of someone currently on the server (or the server's history device, below), and their own wrap decrypts. The server also checks the signature, as a sanity check, and the ordering.
+
+### Rules
+
+- **Text.** A new epoch is made when someone is banned or kicked (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned. Older epochs stay readable: history persists.
+- **Newcomers to text.** A device with no wrap for some epochs asks with `e2ee.keys`; the server sends `e2ee.need` to online devices holding those epochs, and the first to answer shares them (commit with the same `epoch`, one wrap). Until then the app shows "Waiting for a member to share the keys".
+- **First message.** A channel with no text epoch gets epoch 1 from whoever sends first.
+- **Voice.** Whenever the people in a voice channel change, the server sends `e2ee.rekey` to one device in the channel (the one there longest), which commits a new voice epoch wrapped for every device in the channel. Voice epochs are not stored: they live in memory and are gone when the channel empties (forward secrecy for voice). The LiveKit key index is `epoch % 16`; apps keep the previous key briefly so frames in flight still decrypt.
+
+## Messages
+
+A message's text is sent **sealed**:
+
+```json
+"sealed": { "epoch": 4, "device": "deviceId", "iv": "b64", "ct": "b64" }
+```
+
+`ct` = AES-256-GCM(`key(text)`, iv, plaintext, aad = `bytes("invid-e2ee-msg-v1\0" + channelId + "\0" + epoch + "\0" + authorUserId + "\0" + device)`), plaintext being:
+
+```json
+{ "v": 1, "uid": "b64(16)", "body": "text", "sentAt": 1765500000000,
+  "attachments": [{ "id": "att id", "key": "b64(32)", "iv": "b64", "name": "clip.mp4", "type": "video/mp4", "kind": "video", "size": 123 }],
+  "sig": "b64" }
+```
+
+`sig` = Ed25519(device, `bytes("invid-e2ee-msg-sig-v1\0" + channelId + "\0" + epoch + "\0" + authorUserId + "\0" + uid + "\0") ‖ SHA-256(bytes(JSON.stringify([body, attachments, sentAt])))`), so the sending device is authenticated, not just membership.
+
+**Replay protection:** the AAD binds a message to its channel, epoch, author and device; apps also hide any message whose `uid` was already seen under a different message id. An edit keeps its `uid` and is accepted only for the same message id.
+
+The server stores `sealed` and an empty `body`. A reply carries the original's `sealed` in `replyTo` so the app can show the quote. Reactions (emoji), typing, presence, sizes and times are metadata the server sees.
+
+Messages sent before encryption existed keep their plain `body` and are labelled as not encrypted. New plain messages are refused.
+
+## Attachments and channel files
+
+The app encrypts the file with a fresh 256-bit key and 12-byte IV (AES-256-GCM over the whole file) and uploads the ciphertext as `application/octet-stream`, declaring `kind` (`image`, `video`, `audio`) for the server's size limits. The server cannot check what it is and only serves it as a download (`application/octet-stream`, `nosniff`, sandboxing CSP). The app decrypts it into a local `blob:` URL with the type from the sealed message.
+
+Channel files work the same way; their name, type, key and IV travel in a record `{ name, type, key, iv, sig }` sealed with `key(files)` of the channel's current text epoch (`meta: { epoch, device, iv, ct }`, AAD `bytes("invid-e2ee-file-v1\0" + channelId + "\0" + epoch + "\0" + device)`), where `sig` = Ed25519(device, `bytes("invid-e2ee-file-sig-v1\0" + channelId + "\0" + epoch + "\0") ‖ SHA-256(bytes(JSON.stringify([name, type, key, iv])))`).
+
+Server emoji are public server assets and are not encrypted.
+
+## History for newcomers
+
+Someone who was away reads what they missed without help: every epoch made while they were offline was wrapped for their devices. A **newcomer** (or a new install) has no wraps for older epochs. By default another member's app shares them (`e2ee.need`), so a newcomer waits only if nobody else is online.
+
+An operator can choose, per server, **Let newcomers read history straight away** (web panel, off by default). The server then has a **history device**: a bundle like any other, with `userId` 0, whose private keys the server holds (made when the option is turned on, deleted when it is turned off). `hello.history` and the `history` event carry its bundle, or null. While it exists:
+
+- Apps wrap every new text epoch for it too, and answer `e2ee.need` for it like for anyone, so older epochs reach it.
+- When a device asks `e2ee.keys` and lacks epochs the history device holds, the server unwraps them and sends shares signed by the history device.
+- Apps accept commits and shares signed by the history device, and show "History on this server can be read by its operator" in the channel header. The server's operator could read text history (not voice); everything is still encrypted in transit and on disk.
+
+Turning it off deletes the history device's keys and its wraps. Shares it already made stay valid.
+
+## Protocol additions
+
+| Op / event | Fields | Notes |
+| --- | --- | --- |
+| `device.register` | `bundle` | On every connect. `userId` must be yours; up to 10 devices a person. Replies `{}`. |
+| `hello.devices`, `devices` event | `devices: [bundle]` | Every registered device of everyone who has been on the server and is not banned |
+| `e2ee.commit` | `commit` | Server checks: scope, channel, `epoch` = latest + 1 for a new epoch (or an existing epoch for a share), recipients registered (and, for voice, in the channel), sender is a device of the caller. Refused with `stale` if someone else's commit won. |
+| `e2ee.commit` event | `commit` with only the recipient's wrap | Sent to each recipient device's connection |
+| `e2ee.keys` | `channelId` | Replies `{ epochs: [commit with my wrap] , latest }` for text |
+| `e2ee.need` event | `channelId`, `device`, `epochs` | Asks holders to share |
+| `e2ee.commit` reply | `created`, `stored` | `created` is false when another device made that epoch first; the sender then drops its secret and waits for the other commit, which it receives as an `e2ee.commit` event |
+| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one) |
+| `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
+| `text.send`, `text.edit` | `sealed` instead of `body` | `body` must be absent or empty |
+| `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
+
+## Local storage
+
+Device private keys are kept in IndexedDB, encrypted with AES-256-GCM under a non-extractable WebCrypto key stored beside them, so the raw keys never sit in storage as plain bytes. Epoch secrets are kept the same way so history stays readable offline. Binding this to the Windows account (DPAPI) is planned.

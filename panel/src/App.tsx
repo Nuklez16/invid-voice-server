@@ -234,7 +234,7 @@ function OverviewTab({ onSignedOut }: TabProps) {
             </>
           )}
           {tls.mode !== "self-signed" && <p class="muted">Certificate valid until {when(tls.expiresAt)}.</p>}
-          {tls.problem && <Notice tone="warn">Certificate problem: {tls.problem} The self-signed certificate is in use.</Notice>}
+          {tls.problem && <Notice tone="warn">Certificate problem: {tls.problem}{tls.mode === "self-signed" && " The self-signed certificate is in use."}</Notice>}
         </Card>
         <Card title="Server">
           <dl class="facts">
@@ -644,6 +644,14 @@ function SettingsTab({ onSignedOut }: TabProps) {
             <input class="input" type="number" min={1} required {...text("filesQuotaMb")} />
           </Field>
         </div>
+      </Card>
+
+      <Card title="Encryption">
+        <p class="muted">Voice, text and files are encrypted end to end by the apps. Someone new to a channel gets the keys to its history from another member who is online.</p>
+        <label class="check">
+          <input type="checkbox" checked={form.historyEscrow} onChange={(event) => setForm({ ...form, historyEscrow: event.currentTarget.checked })} /> Let newcomers read history straight away
+        </label>
+        <p class="muted">The server then keeps a key that can read text history, so you (or anyone who gets this server's data) could read it. Voice stays private. Turning this off deletes that key.</p>
       </Card>
 
       <Card title="Network">

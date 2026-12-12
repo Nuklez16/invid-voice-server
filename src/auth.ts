@@ -2,7 +2,7 @@
 // a one-minute token signed by Invid.au and addressed to this server
 // (docs/protocol.md). Passwords for the server and the panel are scrypt hashes.
 
-import { createPublicKey, randomBytes, scryptSync, timingSafeEqual, verify, type KeyObject } from "node:crypto";
+import { createPublicKey, randomBytes, scrypt, scryptSync, timingSafeEqual, verify, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { log } from "./log.ts";
 
@@ -146,19 +146,64 @@ export async function verifyPass(pass: unknown, serverId: string, keys: PassKeys
 }
 
 // Passwords
+//
+// Stored as `scrypt$N=<N>,r=<r>,p=<p>$<salt>$<hash>` (base64url). Hashes from
+// before the parameters were written down, `scrypt$<salt>$<hash>`, used Node's
+// defaults (N=2^14, r=8, p=1) and still verify with those.
 
-export function hashPassword(password: string): string {
-  const salt = randomBytes(16);
-  const hash = scryptSync(password, salt, 32);
-  return `scrypt$${salt.toString("base64url")}$${hash.toString("base64url")}`;
+export interface ScryptCost {
+  N: number;
+  r: number;
+  p: number;
 }
 
+/** Node's defaults, which hashes without parameters were made with. */
+const LEGACY_COST: ScryptCost = { N: 2 ** 14, r: 8, p: 1 };
+/** The server password is checked on every connect, so it stays cheap enough not to stall the server. */
+export const SERVER_PASSWORD_COST: ScryptCost = LEGACY_COST;
+/** The panel password guards everything: 128 MiB and a few hundred milliseconds a guess. */
+export const PANEL_PASSWORD_COST: ScryptCost = { N: 2 ** 17, r: 8, p: 1 };
+
+const scryptOptions = (cost: ScryptCost) => ({ ...cost, maxmem: 256 * cost.N * cost.r + 1024 * 1024 });
+
+export function hashPassword(password: string, cost: ScryptCost = SERVER_PASSWORD_COST): string {
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 32, scryptOptions(cost));
+  return `scrypt$N=${cost.N},r=${cost.r},p=${cost.p}$${salt.toString("base64url")}$${hash.toString("base64url")}`;
+}
+
+/** A stored hash's parts, or null when it is not one of ours or asks for an absurd cost. */
+function parseHash(stored: string): { cost: ScryptCost; salt: Buffer; expected: Buffer } | null {
+  const parts = stored.split("$");
+  if (parts[0] !== "scrypt" || (parts.length !== 3 && parts.length !== 4)) return null;
+  let cost = LEGACY_COST;
+  if (parts.length === 4) {
+    const match = /^N=(\d+),r=(\d+),p=(\d+)$/.exec(parts[1]);
+    if (!match) return null;
+    cost = { N: Number(match[1]), r: Number(match[2]), p: Number(match[3]) };
+    if (cost.N < 2 || cost.N > 2 ** 20 || (cost.N & (cost.N - 1)) !== 0 || cost.r < 1 || cost.r > 32 || cost.p < 1 || cost.p > 16) return null;
+  }
+  const [salt, hash] = parts.slice(-2);
+  if (!salt || !hash) return null;
+  return { cost, salt: Buffer.from(salt, "base64url"), expected: Buffer.from(hash, "base64url") };
+}
+
+/** Checks a password against a stored hash, by the cost it was made with. Blocks; see checkPasswordAsync. */
 export function checkPassword(password: unknown, stored: string): boolean {
-  const [scheme, salt, hash] = stored.split("$");
-  if (typeof password !== "string" || scheme !== "scrypt" || !salt || !hash) return false;
-  const expected = Buffer.from(hash, "base64url");
-  const given = scryptSync(password, Buffer.from(salt, "base64url"), expected.length);
-  return timingSafeEqual(given, expected);
+  const parsed = parseHash(stored);
+  if (typeof password !== "string" || !parsed || parsed.expected.length === 0) return false;
+  const given = scryptSync(password, parsed.salt, parsed.expected.length, scryptOptions(parsed.cost));
+  return timingSafeEqual(given, parsed.expected);
+}
+
+/** checkPassword off the main thread, for costly hashes such as the panel's. */
+export async function checkPasswordAsync(password: unknown, stored: string): Promise<boolean> {
+  const parsed = parseHash(stored);
+  if (typeof password !== "string" || !parsed || parsed.expected.length === 0) return false;
+  const given = await new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, parsed.salt, parsed.expected.length, scryptOptions(parsed.cost), (error, key) => (error ? reject(error) : resolve(key)));
+  });
+  return timingSafeEqual(given, parsed.expected);
 }
 
 export function sameText(a: string, b: string): boolean {

@@ -158,7 +158,10 @@ export async function loadCertificate(dataDir: string, settings: TlsSettings): P
     return { ...(await selfSigned(dir, settings)), problem: "" };
   } catch (error) {
     const problem = (error as Error).message;
-    log.error("tls", `${problem} Using the self-signed certificate instead.`);
+    const wanted = settings.mode === "acme" ? `a Let's Encrypt certificate for ${settings.domain || "(no domain)"}` : "the configured certificate files";
+    // Loud on purpose: apps that expect a trusted certificate will now refuse to connect.
+    log.error("tls", `CERTIFICATE PROBLEM: could not load ${wanted}: ${problem}`);
+    log.error("tls", "Serving the self-signed certificate instead. Apps that connect by domain will refuse it until this is fixed; see the panel's Overview.");
     return { ...(await selfSigned(dir, settings)), problem };
   }
 }
