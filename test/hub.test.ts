@@ -816,6 +816,162 @@ test("a ban asks the longest-connected device for a new text epoch without the b
   assert.equal(eve.closed.length, 1);
 });
 
+test("a kick rekey leaves out the kicked person's devices, and new wraps for them are withheld until they reconnect", async () => {
+  const { store, hub, join } = setup();
+  const [lobby] = store.channels();
+  const ana = join(1, "ana");
+  store.grantRole(1, "admin", "test");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const all = [ana, ben, cy].map((person) => person.device.deviceId);
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 1, all) });
+
+  await ana.ask({ op: "member.kick", userId: 3 });
+  assert.deepEqual(ana.events("e2ee.rekey").at(-1), { event: "e2ee.rekey", scope: "text", channelId: lobby.id, epoch: 2, devices: all.slice(0, 2) });
+  // Kicked, not banned: still listed, so an app whose view lags may wrap for them; that wrap is not kept.
+  assert.ok(store.deviceBundles().some((bundle) => bundle.deviceId === cy.device.deviceId));
+  assert.deepEqual(await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 2, all) }), { created: true, stored: all.slice(0, 2) });
+  // A rotation while they are away leaves them out too.
+  assert.deepEqual((await ben.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby.id, 3, all) }) as Frame).stored, all.slice(0, 2));
+  assert.deepEqual(store.epochsFor(lobby.id, cy.device.deviceId).map((commit) => commit.epoch), [1]);
+
+  // Back again: the members are asked to share what they missed, and new epochs include them.
+  const back = join(3, "cy");
+  const keys = await back.ask({ op: "e2ee.keys", channelId: lobby.id }) as Frame;
+  assert.deepEqual(keys.epochs.map((commit: Frame) => commit.epoch), [1]);
+  assert.deepEqual(ana.events("e2ee.need").at(-1), { event: "e2ee.need", channelId: lobby.id, device: cy.device.deviceId, epochs: [2, 3] });
+  assert.deepEqual((await ben.ask({ op: "e2ee.commit", commit: { ...makeCommit(ben.device, "text", lobby.id, 3, [cy.device.deviceId]), share: true } }) as Frame).stored, [cy.device.deviceId]);
+  assert.deepEqual((await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 4, all) }) as Frame).stored, all);
+  hub.detach(back.connection, 1000);
+});
+
+test("device.remove: your own other devices, or anyone's offline device as an admin; it loses its wraps and a text rekey follows", async () => {
+  const { store, join, refused } = setup();
+  const [lobby] = store.channels();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const laptop = makeDevice(2);
+  await ben.ask({ op: "device.register", bundle: laptop.bundle });
+  await ben.ask({ op: "device.register", bundle: ben.device.bundle });
+  const all = [ana.device.deviceId, ben.device.deviceId, laptop.deviceId];
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 1, all) });
+
+  await refused(ben.ask({ op: "device.remove", deviceId: ben.device.deviceId }), "invalid");
+  await refused(ben.ask({ op: "device.remove", deviceId: ana.device.deviceId }), "forbidden");
+  await refused(ben.ask({ op: "device.remove", deviceId: randomB64(16) }), "not_found");
+  await refused(ben.ask({ op: "device.remove" }), "not_found");
+
+  await ben.ask({ op: "device.remove", deviceId: laptop.deviceId });
+  assert.deepEqual(store.devicesOf(2), [ben.device.deviceId]);
+  assert.deepEqual(store.epochsFor(lobby.id, laptop.deviceId), []);
+  assert.deepEqual(ana.events("devices").at(-1)!.devices.map((bundle: Frame) => bundle.deviceId), all.slice(0, 2));
+  assert.deepEqual(ana.events("e2ee.rekey").at(-1), { event: "e2ee.rekey", scope: "text", channelId: lobby.id, epoch: 2, devices: all.slice(0, 2) });
+  // Gone: no longer a recipient.
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 2, all) }), "invalid");
+  await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 2, all.slice(0, 2)) });
+
+  // An admin removes someone else's device, but not one that is connected.
+  store.grantRole(1, "admin", "test");
+  await refused(ana.ask({ op: "device.remove", deviceId: ben.device.deviceId }), "invalid");
+  const old = makeDevice(2);
+  await ben.ask({ op: "device.register", bundle: old.bundle });
+  await ben.ask({ op: "device.register", bundle: ben.device.bundle });
+  await ana.ask({ op: "device.remove", deviceId: old.deviceId });
+  assert.deepEqual(store.devicesOf(2), [ben.device.deviceId]);
+  assert.equal(store.auditLog()[0].action, "device.remove");
+  // A removed device may register again; it is a fresh start.
+  await ben.ask({ op: "device.register", bundle: old.bundle });
+  assert.equal(store.devicesOf(2).length, 2);
+});
+
+test("devices unseen for 90 days are removed, with their wraps; connected ones count as seen", async () => {
+  const { store, hub, join } = setup();
+  const [lobby] = store.channels();
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const ana = join(1, "ana");
+    const ben = join(2, "ben");
+    const all = [ana.device.deviceId, ben.device.deviceId];
+    await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 1, all) });
+    hub.detach(ben.connection, 1000);
+    mock.timers.tick(89 * 86_400_000);
+    hub.expireDevices();
+    assert.equal(store.devicesOf(2).length, 1);
+    mock.timers.tick(2 * 86_400_000);
+    hub.expireDevices();
+    assert.deepEqual(store.devicesOf(2), []);
+    assert.deepEqual(store.devicesOf(1), [ana.device.deviceId], "connected the whole time");
+    assert.deepEqual(store.epochsFor(lobby.id, ben.device.deviceId), []);
+    assert.deepEqual(ana.events("devices").at(-1)!.devices.map((bundle: Frame) => bundle.deviceId), [ana.device.deviceId]);
+    assert.deepEqual(ana.events("e2ee.rekey").at(-1)!.devices, [ana.device.deviceId]);
+    // Reconnecting registers it again and marks it seen.
+    join(2, "ben");
+    mock.timers.tick(60 * 86_400_000);
+    hub.expireDevices();
+    assert.equal(store.devicesOf(2).length, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("an asked device that stays silent is passed over: after 30 s for text, 10 s for voice, and round again once all were tried", async () => {
+  const { store, hub, join } = setup();
+  const [lobby] = store.channels();
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    hub.voiceRekeyMs = 300;
+    const ana = join(1, "ana");
+    store.grantRole(1, "admin", "test");
+    mock.timers.tick(1);
+    const ben = join(2, "ben");
+    mock.timers.tick(1);
+    const cy = join(3, "cy");
+    mock.timers.tick(1);
+    const dan = join(4, "dan");
+    const all = [ana, ben, cy, dan].map((person) => person.device.deviceId);
+    await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", lobby.id, 1, all) });
+    const asked = (...people: (typeof ana)[]) => people.map((person) => person.events("e2ee.rekey").filter((frame) => frame.scope === "text").length);
+
+    await ana.ask({ op: "member.ban", userId: 4 });
+    assert.deepEqual(asked(ana, ben, cy), [1, 0, 0]);
+    mock.timers.tick(29_000);
+    assert.deepEqual(asked(ana, ben, cy), [1, 0, 0]);
+    mock.timers.tick(1_000);
+    assert.deepEqual(asked(ana, ben, cy), [1, 1, 0], "ana is silent: ben next");
+    // Ana's late commit would still be taken; here nobody answers.
+    mock.timers.tick(30_000);
+    assert.deepEqual(asked(ana, ben, cy), [1, 1, 1]);
+    mock.timers.tick(30_000);
+    assert.deepEqual(asked(ana, ben, cy), [2, 1, 1], "everyone tried: start over");
+    assert.equal(ana.events("e2ee.rekey").at(-1)!.epoch, 2);
+    await cy.ask({ op: "e2ee.commit", commit: makeCommit(cy.device, "text", lobby.id, 2, all.slice(0, 3)) });
+    mock.timers.tick(120_000);
+    assert.deepEqual(asked(ana, ben, cy), [2, 1, 1], "done: nobody else is asked");
+
+    // Voice: ana is there longest; ben is asked 10 s later if she stays silent, then cy.
+    const voiceAsked = (...people: (typeof ana)[]) => people.map((person) => person.events("e2ee.rekey").filter((frame) => frame.scope === "voice").length);
+    for (const person of [ana, ben, cy]) {
+      await person.ask({ op: "channel.join", channelId: lobby.id });
+      mock.timers.tick(1);
+    }
+    mock.timers.tick(300);
+    assert.deepEqual(voiceAsked(ana, ben, cy), [1, 0, 0]);
+    mock.timers.tick(10_000);
+    assert.deepEqual(voiceAsked(ana, ben, cy), [1, 1, 0]);
+    assert.deepEqual(ben.events("e2ee.rekey").at(-1), { event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 1, devices: all.slice(0, 3) });
+    // Only the device asked now may commit.
+    await assert.rejects(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "voice", lobby.id, 1, all.slice(0, 3)) }), (error) => error instanceof Refusal && error.code === "stale");
+    mock.timers.tick(10_000);
+    mock.timers.tick(10_000);
+    assert.deepEqual(voiceAsked(ana, ben, cy), [2, 1, 1]);
+    await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "voice", lobby.id, 1, all.slice(0, 3)) });
+    mock.timers.tick(60_000);
+    assert.deepEqual(voiceAsked(ana, ben, cy), [2, 1, 1], "committed: nobody else is asked");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("only sealed messages are taken; sealed text is stored and comes back in history and replies; old plain rows still read", async () => {
   const { store, join, refused } = setup();
   const lobby = store.channels()[0].id;

@@ -930,6 +930,25 @@ export class Store {
     );
   }
 
+  /** Forgets a device and every wrap addressed to it. */
+  removeDevice(deviceId: string): void {
+    this.transaction(() => {
+      this.run("DELETE FROM epoch_wraps WHERE device_id = ?", deviceId);
+      this.run("DELETE FROM devices WHERE device_id = ?", deviceId);
+    });
+  }
+
+  /** Marks devices as seen now (ones still connected). */
+  touchDevices(deviceIds: string[]): void {
+    const now = Date.now();
+    for (const id of deviceIds) this.run("UPDATE devices SET last_seen = ? WHERE device_id = ?", now, id);
+  }
+
+  /** Devices last seen before `before`. */
+  staleDevices(before: number): string[] {
+    return this.all("SELECT device_id FROM devices WHERE last_seen < ?", before).map((row) => String(row.device_id));
+  }
+
   /** The newest text epoch of a channel; 0 before the first. */
   latestEpoch(channelId: string): number {
     return Number(this.one("SELECT COALESCE(MAX(epoch), 0) AS latest FROM text_epochs WHERE channel_id = ?", channelId)?.latest ?? 0);

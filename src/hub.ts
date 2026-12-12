@@ -30,8 +30,16 @@ export const SESSION_GRACE_MS = 2 * 60_000;
 const NORMAL_CLOSE = [1000, 1001, 1005];
 /** The most devices one person registers. */
 const DEVICES_MAX = 10;
+/** A device unseen this long is removed, with its wraps. */
+export const DEVICE_EXPIRY_MS = 90 * 24 * 60 * 60_000;
+/** How often devices are checked for expiry (and once at startup). */
+const DEVICE_SWEEP_MS = 24 * 60 * 60_000;
 /** How long to let changes to a voice channel settle before asking for a new voice key. */
 const VOICE_REKEY_MS = 300;
+/** A device asked for a voice key that has not committed it by then is passed over for the next. */
+export const VOICE_ASK_MS = 10_000;
+/** A device asked for a text rekey that has not committed it by then is passed over for the next. */
+export const TEXT_ASK_MS = 30_000;
 /** `e2ee.need` is sent at most this often for one device in one channel. */
 const NEED_MS = 30_000;
 /** What a sealed message or file stands in for where a name or body is stored. */
@@ -173,7 +181,31 @@ interface VoiceKeys {
   epoch: number;
   /** The device asked to commit `epoch + 1`, until it does. */
   asked: string | null;
+  /** Devices asked for this round of `epoch + 1`, so an unresponsive one is passed over. */
+  tried: Set<string>;
+  /** The settling delay before asking. */
   timer?: NodeJS.Timeout;
+  /** Passes over `asked` if it has not committed in VOICE_ASK_MS. */
+  askTimer?: NodeJS.Timeout;
+}
+
+/** A text rekey owed after a ban, kick or device removal. */
+interface TextRekey {
+  epoch: number;
+  asked: string | null;
+  /** Devices asked for this epoch, so an unresponsive one is passed over. */
+  tried: Set<string>;
+  /** Passes over `asked` if it has not committed in TEXT_ASK_MS. */
+  askTimer?: NodeJS.Timeout;
+}
+
+/** The next device to ask from `candidates` (in order of preference): the first not yet tried, or after every one has been, the first again. */
+function nextCandidate(candidates: string[], tried: Set<string>): string | null {
+  if (candidates.length === 0) return null;
+  const fresh = candidates.find((id) => !tried.has(id));
+  if (fresh) return fresh;
+  tried.clear();
+  return candidates[0];
 }
 
 export class Hub {
@@ -182,8 +214,14 @@ export class Hub {
   /** How long voice channel changes settle before a rekey; tests shorten it. */
   voiceRekeyMs = VOICE_REKEY_MS;
   private readonly voiceKeys = new Map<string, VoiceKeys>();
-  /** Text rekeys asked for after a ban or kick, by channel: the epoch wanted and the device asked. */
-  private readonly textRekeys = new Map<string, { epoch: number; asked: string | null }>();
+  /** Text rekeys asked for after a ban, kick or device removal, by channel. */
+  private readonly textRekeys = new Map<string, TextRekey>();
+  /**
+   * People kicked and not yet back. Their devices are left out of text rekeys
+   * and no new text wraps are kept or delivered for them until they reconnect;
+   * then members share what they missed (e2ee.need). Kept in memory only.
+   */
+  private readonly kicked = new Set<number>();
   /** When `e2ee.need` was last sent, by channel and device. */
   private readonly needSent = new Map<string, number>();
   private readonly store: Store;
@@ -204,6 +242,8 @@ export class Hub {
     // Housekeeping that must not keep the process alive on its own.
     setInterval(() => this.broadcastQuality(), QUALITY_MS).unref();
     setInterval(() => this.clearUnsent(), 10 * 60_000).unref();
+    this.expireDevices();
+    setInterval(() => this.expireDevices(), DEVICE_SWEEP_MS).unref();
   }
 
   // Views
@@ -352,6 +392,8 @@ export class Hub {
       token: token as string, deviceId: null, channelAt: 0,
     };
     this.online.set(member.id, connection);
+    // Back after a kick: a recipient of new text keys again.
+    this.kicked.delete(member.id);
     if (previous?.channelId) this.scheduleVoiceRekey(previous.channelId);
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
@@ -414,7 +456,10 @@ export class Hub {
   voiceChanged(state: VoiceState): void {
     if (state !== "running") {
       for (const connection of this.online.values()) connection.channelId = null;
-      for (const keys of this.voiceKeys.values()) clearTimeout(keys.timer);
+      for (const keys of this.voiceKeys.values()) {
+        clearTimeout(keys.timer);
+        clearTimeout(keys.askTimer);
+      }
       this.voiceKeys.clear();
     }
     this.broadcast("voice", { voice: state });
@@ -498,6 +543,9 @@ export class Hub {
       }
       case "device.register":
         this.registerDevice(connection, request.bundle);
+        return {};
+      case "device.remove":
+        this.removeDevice(actor, connection, request.deviceId);
         return {};
       case "e2ee.commit":
         return this.commit(connection, request.commit);
@@ -647,6 +695,42 @@ export class Hub {
     for (const channelId of this.store.epochChannels()) this.needForHistory(channelId);
   }
 
+  /**
+   * device.remove: a person removes one of their own devices (not the one
+   * they are using), or an admin anyone's that is not connected. Its bundle
+   * and wraps go, and every channel with text keys gets a new epoch it cannot read.
+   */
+  private removeDevice(actor: Actor, connection: Connection, deviceId: unknown): void {
+    const id = typeof deviceId === "string" ? deviceId : "";
+    const found = (id && this.store.device(id)) || refuse("not_found", "That device is not registered on this server.");
+    const own = found.userId === connection.member.id;
+    if (!own) this.require(actor, "member.ban");
+    if (id === connection.deviceId) refuse("invalid", "This is the device you are using now. Remove it from another one.");
+    if ([...this.online.values()].some((other) => other.deviceId === id)) refuse("invalid", "That device is connected right now. Kick them first.");
+    if (!own) this.store.audit(actor.name, "device.remove", `${this.store.member(found.userId)?.username ?? found.userId}: ${id}`);
+    this.forgetDevices([id]);
+    log.info("e2ee", `${actor.name} removed a device of ${own ? "their own" : `member ${found.userId}`}`);
+  }
+
+  /** Removes devices unseen for DEVICE_EXPIRY_MS; ones connected now count as seen. */
+  expireDevices(): void {
+    this.store.touchDevices([...this.deviceConnections().keys()]);
+    const stale = this.store.staleDevices(Date.now() - DEVICE_EXPIRY_MS);
+    if (stale.length === 0) return;
+    this.forgetDevices(stale);
+    log.info("e2ee", `Removed ${stale.length} device(s) unseen for 90 days`);
+  }
+
+  /** Deletes devices and their wraps, tells everyone, and asks for text epochs they cannot read. */
+  private forgetDevices(ids: string[]): void {
+    for (const id of ids) {
+      this.store.removeDevice(id);
+      for (const key of this.needSent.keys()) if (key.endsWith(`\0${id}`)) this.needSent.delete(key);
+    }
+    this.broadcast("devices", { devices: this.store.deviceBundles() });
+    this.requestTextRekeys();
+  }
+
   // The history device (docs/e2ee.md, "History for newcomers")
 
   /** The history device's keys, while the operator has it turned on. */
@@ -678,10 +762,21 @@ export class Hub {
     }
   }
 
-  /** Devices a text epoch is for: everyone's who is not banned, and the history device. */
+  /** Devices a text epoch may be wrapped for: everyone's who is not banned, and the history device. */
   private eligibleDevices(): string[] {
     const history = this.historyKeys();
     return [...this.store.eligibleDevices(), ...(history ? [history.bundle.deviceId] : [])];
+  }
+
+  /** Devices of people kicked and not yet back: their new text wraps are withheld. */
+  private withheldDevices(): Set<string> {
+    return new Set([...this.kicked].flatMap((memberId) => this.store.devicesOf(memberId)));
+  }
+
+  /** Devices a text rekey is for: the eligible ones, less those of people kicked and not yet back. */
+  private rekeyDevices(): string[] {
+    const withheld = this.withheldDevices();
+    return this.eligibleDevices().filter((id) => !withheld.has(id));
   }
 
   /** Asks holders of a channel's epochs that `device` lacks to share them, at most every NEED_MS. */
@@ -794,7 +889,7 @@ export class Hub {
     if (header.scope === "voice") {
       if (channel.kind !== "voice") refuse("invalid", "A text channel has no voice key.");
       if (connection.channelId !== channel.id) refuse("invalid", "Join the channel before giving it a voice key.");
-      const keys = this.voiceKeys.get(channel.id) ?? { epoch: 0, asked: null };
+      const keys = this.voiceKeys.get(channel.id) ?? { epoch: 0, asked: null, tried: new Set<string>() };
       if (header.epoch !== keys.epoch + 1 || (keys.asked !== null && keys.asked !== header.sender)) {
         refuse("stale", "Someone else's voice key won. Wait for the server to ask again.");
       }
@@ -802,6 +897,8 @@ export class Hub {
       if (wraps.some((wrap) => !present.has(wrap.device))) refuse("invalid", "A voice key can only go to devices in the channel.");
       keys.epoch = header.epoch;
       keys.asked = null;
+      keys.tried.clear();
+      clearTimeout(keys.askTimer);
       this.voiceKeys.set(channel.id, keys);
       this.deliver(header, wraps);
       return { created: true, stored: wraps.map((wrap) => wrap.device) };
@@ -813,10 +910,13 @@ export class Hub {
     const create = header.epoch === latest + 1;
     if (!create && !this.store.hasEpoch(channel.id, header.epoch)) refuse("stale", "Someone else's key won. Fetch the channel's keys and try again.");
     if (!create && !share) return { created: false, stored: [] };
-    const stored = this.store.saveTextCommit(header, wraps, create);
+    // A commit may still be wrapped for someone kicked (an app's view of the
+    // devices lags): their wraps are left out until they reconnect.
+    const withheld = this.withheldDevices();
+    const stored = this.store.saveTextCommit(header, wraps.filter((wrap) => !withheld.has(wrap.device)), create);
     if (create) {
       const pending = this.textRekeys.get(channel.id);
-      if (pending && header.epoch >= pending.epoch) this.textRekeys.delete(channel.id);
+      if (pending && header.epoch >= pending.epoch) this.dropTextRekey(channel.id);
     }
     this.deliver(header, stored);
     return { created: create, stored: stored.map((wrap) => wrap.device) };
@@ -839,48 +939,80 @@ export class Hub {
     return { latest, epochs: this.store.epochsFor(channel.id, device) };
   }
 
-  /** After a ban or kick: every channel with text keys needs a new epoch the removed person cannot read. */
+  /** After a ban, kick or device removal: every channel with text keys needs a new epoch the removed devices cannot read. */
   private requestTextRekeys(): void {
     for (const channelId of this.store.epochChannels()) {
-      this.textRekeys.set(channelId, { epoch: this.store.latestEpoch(channelId) + 1, asked: null });
+      clearTimeout(this.textRekeys.get(channelId)?.askTimer);
+      this.textRekeys.set(channelId, { epoch: this.store.latestEpoch(channelId) + 1, asked: null, tried: new Set() });
     }
     this.dispatchTextRekeys();
   }
 
-  /** Asks an online device (the longest connected) for each text rekey still owed, unless the one asked is still here. */
+  private dropTextRekey(channelId: string): void {
+    clearTimeout(this.textRekeys.get(channelId)?.askTimer);
+    this.textRekeys.delete(channelId);
+  }
+
+  /**
+   * Asks an online device for each text rekey still owed, unless the one
+   * asked is still here: the longest connected not yet tried. One that has
+   * not committed within TEXT_ASK_MS is passed over for the next, and after
+   * every one has been tried the first is asked again.
+   */
   private dispatchTextRekeys(): void {
     if (this.textRekeys.size === 0) return;
-    const connections = [...this.online.values()]
+    const candidates = [...this.online.values()]
       .filter((connection) => connection.deviceId && !this.store.banFor(connection.member.id))
-      .sort((left, right) => left.connectedAt - right.connectedAt);
-    const present = new Set(connections.map((connection) => connection.deviceId));
+      .sort((left, right) => left.connectedAt - right.connectedAt)
+      .map((connection) => connection.deviceId!);
+    const connections = this.deviceConnections();
     for (const [channelId, pending] of this.textRekeys) {
       const latest = this.store.latestEpoch(channelId);
       if (latest >= pending.epoch || !this.store.channel(channelId)) {
-        this.textRekeys.delete(channelId);
+        this.dropTextRekey(channelId);
         continue;
       }
-      if (pending.asked && present.has(pending.asked)) continue;
-      const chosen = connections[0];
-      pending.asked = chosen?.deviceId ?? null;
-      if (chosen) this.tell(chosen, "e2ee.rekey", { scope: "text", channelId, epoch: latest + 1, devices: this.eligibleDevices() });
+      if (pending.asked && connections.has(pending.asked)) continue;
+      clearTimeout(pending.askTimer);
+      pending.askTimer = undefined;
+      const chosen = nextCandidate(candidates, pending.tried);
+      pending.asked = chosen;
+      if (!chosen) continue;
+      pending.tried.add(chosen);
+      this.tell(connections.get(chosen)!, "e2ee.rekey", { scope: "text", channelId, epoch: latest + 1, devices: this.rekeyDevices() });
+      pending.askTimer = setTimeout(() => {
+        if (this.textRekeys.get(channelId) !== pending || pending.asked !== chosen) return;
+        // Still connected but silent: ask the next one.
+        pending.asked = null;
+        this.dispatchTextRekeys();
+      }, TEXT_ASK_MS);
+      pending.askTimer.unref();
     }
   }
 
   /** The people in a voice channel changed: ask for a new voice key once things settle. */
   private scheduleVoiceRekey(channelId: string): void {
-    const keys = this.voiceKeys.get(channelId) ?? { epoch: 0, asked: null };
+    const keys = this.voiceKeys.get(channelId) ?? { epoch: 0, asked: null, tried: new Set<string>() };
     this.voiceKeys.set(channelId, keys);
     clearTimeout(keys.timer);
-    keys.timer = setTimeout(() => this.voiceRekey(channelId), this.voiceRekeyMs);
+    clearTimeout(keys.askTimer);
+    keys.timer = setTimeout(() => this.voiceRekey(channelId, true), this.voiceRekeyMs);
     keys.timer.unref();
   }
 
-  /** Asks the device that has been in the channel longest to commit the next voice epoch for everyone in it. */
-  private voiceRekey(channelId: string): void {
+  /**
+   * Asks a device in the channel to commit the next voice epoch for everyone
+   * in it: after a change (`fresh`), the one there longest; when the one asked
+   * has not committed within VOICE_ASK_MS, the next not yet tried, and after
+   * every one has been tried, the first again.
+   */
+  private voiceRekey(channelId: string, fresh: boolean): void {
     const keys = this.voiceKeys.get(channelId);
     if (!keys) return;
     keys.timer = undefined;
+    clearTimeout(keys.askTimer);
+    keys.askTimer = undefined;
+    if (fresh) keys.tried.clear();
     const inside = [...this.online.values()].filter((connection) => connection.channelId === channelId).sort((left, right) => left.channelAt - right.channelAt);
     if (inside.length === 0) {
       // Nobody left: the voice key is forgotten (forward secrecy for voice).
@@ -888,10 +1020,18 @@ export class Hub {
       return;
     }
     const devices = inside.filter((connection) => connection.deviceId);
-    keys.asked = devices[0]?.deviceId ?? null;
-    if (devices[0]) {
-      this.tell(devices[0], "e2ee.rekey", { scope: "voice", channelId, epoch: keys.epoch + 1, devices: devices.map((connection) => connection.deviceId) });
-    }
+    const ids = devices.map((connection) => connection.deviceId!);
+    const chosen = nextCandidate(ids, keys.tried);
+    keys.asked = chosen;
+    if (!chosen) return;
+    keys.tried.add(chosen);
+    this.tell(devices.find((connection) => connection.deviceId === chosen)!, "e2ee.rekey", { scope: "voice", channelId, epoch: keys.epoch + 1, devices: ids });
+    const epoch = keys.epoch;
+    keys.askTimer = setTimeout(() => {
+      if (this.voiceKeys.get(channelId) !== keys || keys.asked !== chosen || keys.epoch !== epoch) return;
+      this.voiceRekey(channelId, false);
+    }, VOICE_ASK_MS);
+    keys.askTimer.unref();
   }
 
   // Admin actions, shared with the panel
@@ -950,8 +1090,9 @@ export class Hub {
       this.tell(connection, "moved", { channelId: null, token: null, reason: "The channel was deleted." });
     }
     clearTimeout(this.voiceKeys.get(channel.id)?.timer);
+    clearTimeout(this.voiceKeys.get(channel.id)?.askTimer);
     this.voiceKeys.delete(channel.id);
-    this.textRekeys.delete(channel.id);
+    this.dropTextRekey(channel.id);
     await this.voice.closeRoom(channel.id);
     this.broadcastChannels();
     this.broadcastPresence();
@@ -971,6 +1112,8 @@ export class Hub {
     const why = text(reason, 200, "A reason", false);
     this.store.audit(actor.name, "member.kick", why ? `${member.username}: ${why}` : member.username);
     this.drop(member.id, "kicked", why);
+    // Left out of the new text epochs until they reconnect.
+    this.kicked.add(member.id);
     this.requestTextRekeys();
   }
 

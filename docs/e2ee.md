@@ -73,7 +73,10 @@ Apps accept a commit only if the signature verifies against a pinned device of s
 
 ### Rules
 
-- **Text.** A new epoch is made when someone is banned or kicked (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned. Older epochs stay readable: history persists.
+- **Text.** A new epoch is made when someone is banned or kicked or a device is removed (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned. Older epochs stay readable: history persists.
+- **Kicked people.** A kick's rekey leaves out the kicked person's devices, and until they reconnect the server keeps no new wraps for them (it drops any a commit carries). Once back, they ask with `e2ee.keys` and members share what they missed, as for newcomers.
+- **Removed devices.** A person may remove their own devices other than the one in use, and an admin (`member.ban`) any device that is not connected; the server also removes devices unseen for 90 days. A removed device's bundle and wraps are deleted and every channel with a text epoch is rekeyed, so it gets no later keys. It can register again later as a fresh device.
+- **Unresponsive devices.** A device asked with `e2ee.rekey` that is still connected but has not committed the epoch within 10 seconds (voice) or 30 seconds (text) is passed over: the server asks the next candidate, and after every one has been tried, starts over. A late commit from a device passed over is still taken for text (the first commit of an epoch wins) and refused as `stale` for voice.
 - **Newcomers to text.** A device with no wrap for some epochs asks with `e2ee.keys`; the server sends `e2ee.need` to online devices holding those epochs, and the first to answer shares them (commit with the same `epoch`, one wrap). Until then the app shows "Waiting for a member to share the keys".
 - **First message.** A channel with no text epoch gets epoch 1 from whoever sends first.
 - **Voice.** Whenever the people in a voice channel change, the server sends `e2ee.rekey` to one device in the channel (the one there longest), which commits a new voice epoch wrapped for every device in the channel. Voice epochs are not stored: they live in memory and are gone when the channel empties (forward secrecy for voice). The LiveKit key index is `epoch % 16`; apps keep the previous key briefly so frames in flight still decrypt.
@@ -127,6 +130,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | Op / event | Fields | Notes |
 | --- | --- | --- |
 | `device.register` | `bundle` | On every connect. `userId` must be yours; up to 10 devices a person. Replies `{}`. |
+| `device.remove` | `deviceId` | Your own device other than the one you are using, or (with `member.ban`) anyone's that is not connected. Replies `{}`; `devices` is sent again |
 | `hello.devices`, `devices` event | `devices: [bundle]` | Every registered device of everyone who has been on the server and is not banned |
 | `e2ee.commit` | `commit` | Server checks: scope, channel, `epoch` = latest + 1 for a new epoch (or an existing epoch for a share), recipients registered (and, for voice, in the channel), sender is a device of the caller. Refused with `stale` if someone else's commit won. |
 | `e2ee.commit` event | `commit` with only the recipient's wrap | Sent to each recipient device's connection |
@@ -134,7 +138,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `e2ee.need` event | `channelId`, `device`, `epochs` | Asks holders to share |
 | `e2ee.commit` `share: true` | unsigned flag on a share | Marks a commit that adds wraps to an existing epoch. Without it, a commit for an existing epoch is a new epoch that lost a race: the server stores and delivers none of it |
 | `e2ee.commit` reply | `created`, `stored` | `created` is false when another device made that epoch first; the sender then drops its secret and waits for the other commit, which it receives as an `e2ee.commit` event |
-| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one) |
+| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one, and leave out people kicked and not yet back) |
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
 | `text.send`, `text.edit` | `sealed` instead of `body` | `body` must be absent or empty |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
