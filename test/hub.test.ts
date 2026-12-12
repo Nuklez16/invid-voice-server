@@ -526,3 +526,48 @@ test("a message gathers at most 20 different reactions", async () => {
   await ana.ask({ op: "reaction.remove", messageId: message.id, emoji: emoji[0] });
   await ana.ask({ op: "reaction.add", messageId: message.id, emoji: emoji[0] });
 });
+
+test("text channels chat like any channel but nobody joins or is moved into them", async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-text-"));
+  try {
+    const { store, hub, join, refused } = setup(dir);
+    const ana = join(1, "ana");
+    store.grantRole(1, "admin", "test");
+    const ben = join(2, "ben");
+    const [lobby] = store.channels();
+    assert.equal(ana.events("hello")[0].channels[0].kind, "voice");
+
+    const { channel } = await ana.ask({ op: "channel.create", name: "general", kind: "text", topic: "Say hi" }) as Frame;
+    assert.equal(channel.kind, "text");
+    assert.equal(ben.events("channels").at(-1)!.channels.find((row: Frame) => row.id === channel.id).kind, "text");
+    assert.equal((await ana.ask({ op: "channel.create", name: "Squad" }) as Frame).channel.kind, "voice");
+    await refused(ana.ask({ op: "channel.create", name: "Odd", kind: "video" }), "invalid");
+
+    // A channel keeps its kind, and people land in the default, so that must be voice.
+    await refused(ana.ask({ op: "channel.update", channelId: channel.id, kind: "voice" }), "invalid");
+    await refused(ana.ask({ op: "channel.update", channelId: lobby.id, kind: "text" }), "invalid");
+    await refused(ana.ask({ op: "channel.update", channelId: channel.id, isDefault: true }), "invalid");
+    await ana.ask({ op: "channel.update", channelId: channel.id, name: "chat", kind: "text" });
+    assert.equal(store.channel(channel.id)!.name, "chat");
+    assert.equal(store.channel(lobby.id)!.isDefault, true);
+
+    await refused(ben.ask({ op: "channel.join", channelId: channel.id }), "invalid");
+    await ben.ask({ op: "channel.join", channelId: lobby.id });
+    await refused(ana.ask({ op: "member.move", userId: 2, channelId: channel.id }), "invalid");
+    assert.equal(ben.connection.channelId, lobby.id);
+
+    // Chat, typing, reactions, attachments and files are the same as in a voice channel.
+    await ben.ask({ op: "typing", channelId: channel.id });
+    assert.equal(ana.events("typing").at(-1)!.channelId, channel.id);
+    const image = await hub.addAttachment(ana.connection, channel.id, "map.png", "image/png", PNG.length + 10, Readable.from([Buffer.concat([PNG, Buffer.alloc(10)])]));
+    const { message } = await ana.ask({ op: "text.send", channelId: channel.id, body: "hello", attachmentIds: [image.id] }) as Frame;
+    assert.equal(ben.events("message").at(-1)!.message.channelId, channel.id);
+    await ben.ask({ op: "reaction.add", messageId: message.id, emoji: "👍" });
+    assert.deepEqual(store.message(message.id)!.reactions, [{ emoji: "👍", userIds: [2] }]);
+    assert.equal(((await ben.ask({ op: "text.history", channelId: channel.id })) as Frame).messages.length, 1);
+    const file = await hub.addFile(ben.connection, channel.id, "notes.txt", 5, Readable.from([Buffer.from("notes")]));
+    assert.deepEqual(((await ana.ask({ op: "files.list", channelId: channel.id })) as Frame).files.map((row: Frame) => row.id), [file.id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

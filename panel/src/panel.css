@@ -369,6 +369,16 @@ input[type="checkbox"] {
   text-transform: uppercase;
 }
 
+.kind-icon {
+  display: inline-flex;
+  width: 16px;
+  margin-right: 6px;
+  justify-content: center;
+  vertical-align: -2px;
+  color: var(--ui-text-3);
+  font-weight: 600;
+}
+
 .badge--warn {
   background: var(--ui-warn-tint);
   color: var(--ui-warn);

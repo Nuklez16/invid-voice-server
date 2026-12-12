@@ -279,6 +279,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ channels: Channel[]; bitrates: { min: number; max: number; default: number } }>("/channels"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
   const [name, setName] = useState("");
+  const [kind, setKind] = useState<Channel["kind"]>("voice");
   const [editing, setEditing] = useState<Channel | null>(null);
   if (!data) return <Notice>{loadError}</Notice>;
   const { channels, bitrates } = data;
@@ -292,16 +293,16 @@ function ChannelsTab({ onSignedOut }: TabProps) {
     <>
       <Notice>{loadError || error}</Notice>
       <Card title="Channels">
-        <p class="muted">Each channel is a voice room with its own text chat. People land in the default channel when they connect.</p>
+        <p class="muted">A voice channel is a room people join to talk, with its own text chat. A text channel is chat only. People land in the default channel, always a voice one, when they connect. A channel's kind can't be changed later.</p>
         <table class="table">
           <thead><tr><th>Name</th><th>Topic</th><th>Quality</th><th>Screen sharing</th><th /></tr></thead>
           <tbody>
             {channels.map((channel, index) => (
               <tr key={channel.id}>
-                <td>{channel.name}{channel.isDefault && <span class="badge">Default</span>}</td>
+                <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}</td>
                 <td class="muted">{channel.topic || "None"}</td>
-                <td>{channel.bitrate / 1000} kbps Opus</td>
-                <td>{channel.screenshare ? "Allowed, up to 1080p" : "Off"}</td>
+                <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.bitrate / 1000} kbps Opus`}</td>
+                <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "None" : channel.screenshare ? "Allowed, up to 1080p" : "Off"}</td>
                 <td class="table__actions">
                   <button class="button button--ghost button--sm" aria-label={`Move ${channel.name} up`} disabled={busy || index === 0} onClick={() => move(index, -1)}>Up</button>
                   <button class="button button--ghost button--sm" aria-label={`Move ${channel.name} down`} disabled={busy || index === channels.length - 1} onClick={() => move(index, 1)}>Down</button>
@@ -317,8 +318,10 @@ function ChannelsTab({ onSignedOut }: TabProps) {
             ))}
           </tbody>
         </table>
-        <form class="row" onSubmit={(event) => { event.preventDefault(); void act(() => api("/channels", { body: { name } })).then((ok) => ok && setName("")); }}>
+        <form class="row" onSubmit={(event) => { event.preventDefault(); void act(() => api("/channels", { body: { name, kind } })).then((ok) => ok && setName("")); }}>
           <input class="input" placeholder="New channel name" aria-label="New channel name" required maxLength={40} value={name} onInput={(event) => setName(event.currentTarget.value)} />
+          <label class="check"><input type="radio" name="kind" checked={kind === "voice"} onChange={() => setKind("voice")} /> <KindIcon kind="voice" />Voice</label>
+          <label class="check"><input type="radio" name="kind" checked={kind === "text"} onChange={() => setKind("text")} /> <KindIcon kind="text" />Text</label>
           <button class="button button--primary" disabled={busy}>Add channel</button>
         </form>
       </Card>
@@ -334,6 +337,16 @@ function ChannelsTab({ onSignedOut }: TabProps) {
   );
 }
 
+/** `#` for a text channel, a speaker for a voice one, as the app shows them. */
+function KindIcon({ kind }: { kind: Channel["kind"] }) {
+  if (kind === "text") return <span class="kind-icon" title="Text channel" aria-label="Text channel">#</span>;
+  return (
+    <span class="kind-icon" title="Voice channel" aria-label="Voice channel">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" /></svg>
+    </span>
+  );
+}
+
 function ChannelEditor({ channel, bitrates, onClose, onSave }: {
   channel: Channel;
   bitrates: { min: number; max: number };
@@ -341,17 +354,23 @@ function ChannelEditor({ channel, bitrates, onClose, onSave }: {
   onSave: (change: object) => void;
 }) {
   const [form, setForm] = useState({ name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault });
+  // Bitrate, screen sharing and being the default only mean something where people talk.
+  const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, bitrate: form.kbps * 1000, screenshare: form.screenshare, ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
-        <h2>Edit channel</h2>
+      <form class="dialog stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+        <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
-        <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
-          <input type="range" min={bitrates.min / 1000} max={bitrates.max / 1000} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
-        </Field>
-        <label class="check"><input type="checkbox" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} /> Allow screen sharing (up to 1080p)</label>
-        <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel</label>
+        {voice && (
+          <>
+            <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
+              <input type="range" min={bitrates.min / 1000} max={bitrates.max / 1000} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
+            </Field>
+            <label class="check"><input type="checkbox" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} /> Allow screen sharing (up to 1080p)</label>
+            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel</label>
+          </>
+        )}
         <div class="row row--end">
           <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
           <button class="button button--primary">Save</button>

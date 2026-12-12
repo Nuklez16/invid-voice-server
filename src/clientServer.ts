@@ -16,6 +16,7 @@ import { Refusal, type Hub } from "./hub.ts";
 import { log } from "./log.ts";
 import type { Voice } from "./livekit.ts";
 import type { Certificate } from "./tls.ts";
+import { tlsPolicy } from "./tlsPolicy.ts";
 
 // The app's pages are served from its own origin and reach this server
 // through a loopback tunnel, so every answer has to allow cross-origin use.
@@ -220,7 +221,7 @@ export function startClientServer(options: {
     });
   }
 
-  const server = createServer({ cert: options.certificate.cert, key: options.certificate.key, minVersion: "TLSv1.2" }, (request, response) => {
+  const server = createServer({ ...tlsPolicy, cert: options.certificate.cert, key: options.certificate.key }, (request, response) => {
     route(request, response).catch((failure) => sendFailure(response, failure, CORS));
   });
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -249,7 +250,7 @@ export function startClientServer(options: {
       server.off("error", reject);
       resolve({
         server,
-        setCertificate: (certificate) => server.setSecureContext({ cert: certificate.cert, key: certificate.key }),
+        setCertificate: (certificate) => server.setSecureContext({ ...tlsPolicy, cert: certificate.cert, key: certificate.key }),
         close: () => new Promise((done) => {
           clearInterval(pinger);
           for (const socket of sockets.clients) socket.terminate();

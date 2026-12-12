@@ -6,6 +6,8 @@ What Invid Desktop and a voice server say to each other. Version **1** (`protoco
 
 Everything runs over TLS on one TCP port (default 9987). A server reached by domain presents a certificate from a public authority. A server reached by IP address presents a self-signed certificate, and the app remembers its SHA-256 fingerprint the first time (after the person confirms it) and refuses a different one later.
 
+The TLS is 1.3 only, with one key exchange group, the hybrid post-quantum `X25519MLKEM768`, and two cipher suites, `TLS_AES_256_GCM_SHA384` preferred over `TLS_CHACHA20_POLY1305_SHA256` (the server's order wins). A client offering TLS 1.2, only classical groups such as plain X25519, or neither suite is refused at the handshake; there is no fallback. The panel uses the same policy when it serves HTTPS. The policy lives in `src/tlsPolicy.ts`.
+
 The app's pages cannot open TLS to a pinned certificate themselves, so the app's native side runs a loopback tunnel and the pages talk to `127.0.0.1`. The server therefore answers every HTTP request with `Access-Control-Allow-Origin: *` and uses no cookies.
 
 Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP is blocked.
@@ -43,13 +45,13 @@ Frames are JSON text. The app sends requests `{ id, op, … }` and gets `{ re: i
 | `replaced` | | You connected from somewhere else |
 | `closing` | `reason` | The server is shutting down or restarting |
 
-Shapes: a **channel** is `{ id, name, topic, position, parentId, codec, bitrate, screenshare, isDefault }`; `codec` is `"opus"` and `parentId` is null in this version. A **member** in `presence` is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin }`. A **message** is `{ id, channelId, author: { id, username, avatar }, body, createdAt, editedAt, deleted }`. `me` is `{ id, username, avatar, admin, serverMuted, permissions }`.
+Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault }`; `codec` is `"opus"` and `parentId` is null in this version. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. The default channel is always a voice channel. A **member** in `presence` is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin }`. A **message** is `{ id, channelId, author: { id, username, avatar }, body, createdAt, editedAt, deleted }`. `me` is `{ id, username, avatar, admin, serverMuted, permissions }`.
 
 ### Requests
 
 | `op` | Fields | Reply | Who |
 | --- | --- | --- | --- |
-| `channel.join` | `channelId` | `channelId`, `token` | Anyone |
+| `channel.join` | `channelId` | `channelId`, `token` | Anyone; refused (`invalid`) for a text channel |
 | `channel.leave` | | | Anyone |
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
 | `typing` | `channelId` | | Anyone; passed on at most every 2 seconds per person, and again at once after they send |
@@ -59,12 +61,12 @@ Shapes: a **channel** is `{ id, name, topic, position, parentId, codec, bitrate,
 | `text.edit` | `messageId`, `body` | `message` | The author |
 | `text.delete` | `messageId` | | The author, or `message.moderate` |
 | `key.redeem` | `key` | | Anyone; grants admin once |
-| `channel.create` | `name`, `topic?`, `bitrate?`, `screenshare?` | `channel` | `channel.manage` |
-| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true` | `channel` | `channel.manage` |
+| `channel.create` | `name`, `kind?` (`"voice"`, the default, or `"text"`), `topic?`, `bitrate?`, `screenshare?` | `channel` | `channel.manage` |
+| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true` | `channel` | `channel.manage`; a different `kind` is refused (`invalid`), as is `isDefault` on a text channel |
 | `channel.delete` | `channelId` | | `channel.manage` |
 | `channel.reorder` | `ids` | | `channel.manage` |
 | `member.kick` | `userId`, `reason?` | | `member.kick` |
-| `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move` |
+| `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move`; refused (`invalid`) into a text channel |
 | `member.mute` | `userId`, `muted` | | `member.mute` |
 | `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` |
 | `member.admin` | `userId`, `admin` | | `role.grant` |
@@ -110,7 +112,7 @@ The largest image, video and sound are set in the panel (**Chat uploads**) and c
 
 ## Voice
 
-Each channel is a LiveKit room named by the channel id. `channel.join` returns a LiveKit token for that room, good for two minutes to connect; LiveKit renews it while connected. The app connects `livekit-client` to the same host and port (signalling is proxied at `/rtc`).
+Each voice channel is a LiveKit room named by the channel id; text channels have none. `channel.join` returns a LiveKit token for that room, good for two minutes to connect; LiveKit renews it while connected. The app connects `livekit-client` to the same host and port (signalling is proxied at `/rtc`).
 
 The token lets a person publish a microphone track, plus screen share video and audio when the channel allows it, and nothing if they are server-muted. The app publishes Opus at the channel's `bitrate`, and screen shares at no more than 1920x1080 and 30 frames a second. That cap is the app's; the server cannot see a stream's resolution.
 

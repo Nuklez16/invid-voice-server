@@ -37,6 +37,8 @@ Forgot the panel password: run `invid-voice reset-panel-password` on the server,
 
 If a certificate cannot be loaded the server falls back to the self-signed one and the Overview says why.
 
+The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au) use Node's defaults.
+
 If the server is behind NAT, forward 9987/tcp, 7882/udp and 7881/tcp. LiveKit finds the public address by itself; when people connect but hear nothing, set **Public IP address** under Settings and restart.
 
 ## Admins

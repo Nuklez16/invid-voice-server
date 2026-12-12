@@ -49,6 +49,8 @@ export interface Overview {
 export interface Channel {
   id: string;
   name: string;
+  /** Voice is joined to talk and has a chat; text is chat only. Fixed once made. */
+  kind: "voice" | "text";
   topic: string;
   bitrate: number;
   screenshare: boolean;

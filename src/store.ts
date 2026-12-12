@@ -4,9 +4,15 @@
 import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
+/** Voice channels are joined to talk and also keep a chat; text channels only chat. */
+export type ChannelKind = "voice" | "text";
+export const CHANNEL_KINDS: readonly ChannelKind[] = ["voice", "text"];
+
 export interface Channel {
   id: string;
   name: string;
+  /** Fixed when the channel is made. */
+  kind: ChannelKind;
   topic: string;
   position: number;
   /** Reserved for sub-channels; always null for now. */
@@ -253,6 +259,8 @@ const SCHEMA = [
      created_at INTEGER NOT NULL,
      PRIMARY KEY (message_id, emoji, user_id)
    ) STRICT;`,
+  // Text channels: chat only, nobody joins them to talk.
+  `ALTER TABLE channels ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -286,6 +294,7 @@ function toChannel(row: Row): Channel {
   return {
     id: String(row.id),
     name: String(row.name),
+    kind: row.kind === "text" ? "text" : "voice",
     topic: String(row.topic),
     position: Number(row.position),
     parentId: row.parent_id === null ? null : String(row.parent_id),
@@ -431,13 +440,15 @@ export class Store {
     return row && toChannel(row);
   }
 
-  createChannel(input: { name: string; topic?: string; bitrate?: number; screenshare?: boolean }): Channel {
+  createChannel(input: { name: string; kind?: ChannelKind; topic?: string; bitrate?: number; screenshare?: boolean }): Channel {
     const id = `ch_${randomId(12)}`;
-    const count = Number(this.one("SELECT COUNT(*) AS n FROM channels")!.n);
+    const kind = input.kind ?? "voice";
+    // People land in the default channel, so only a voice channel can be it.
+    const hasDefault = Boolean(this.one("SELECT 1 FROM channels WHERE is_default = 1"));
     const position = Number(this.one("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM channels")!.p);
     this.run(
-      "INSERT INTO channels (id, name, topic, position, bitrate, screenshare, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      id, input.name, input.topic ?? "", position, input.bitrate ?? BITRATES.default, input.screenshare === false ? 0 : 1, count === 0 ? 1 : 0, Date.now(),
+      "INSERT INTO channels (id, name, kind, topic, position, bitrate, screenshare, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      id, input.name, kind, input.topic ?? "", position, input.bitrate ?? BITRATES.default, input.screenshare === false ? 0 : 1, !hasDefault && kind === "voice" ? 1 : 0, Date.now(),
     );
     return this.channel(id)!;
   }

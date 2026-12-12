@@ -12,7 +12,7 @@ import { can, checkPassword, randomToken, type Action, type Identity } from "./a
 import { log } from "./log.ts";
 import type { Voice, VoiceState } from "./livekit.ts";
 import { EMOJI_MAX_BYTES, EMOJI_NAME, EMOJI_TYPES, kindOf, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
-import { ADMIN_ROLE, BITRATES, randomId, type Attachment, type Channel, type ChannelFile, type Emoji, type Member, type Store } from "./store.ts";
+import { ADMIN_ROLE, BITRATES, CHANNEL_KINDS, randomId, type Attachment, type Channel, type ChannelKind, type ChannelFile, type Emoji, type Member, type Store } from "./store.ts";
 
 export const PROTOCOL = 1;
 const SESSION_TTL_MS = 12 * 3600_000;
@@ -367,6 +367,7 @@ export class Hub {
   }
 
   private async place(connection: Connection, channel: Channel): Promise<string> {
+    if (channel.kind === "text") refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
     if (this.voice.state !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
     const previous = connection.channelId;
     connection.channelId = channel.id;
@@ -557,8 +558,10 @@ export class Hub {
   createChannel(actor: Actor, input: Payload): Channel {
     this.require(actor, "channel.manage");
     if (this.store.channels().length >= 200) refuse("invalid", "This server has as many channels as it can hold.");
+    if (input.kind !== undefined && !CHANNEL_KINDS.includes(input.kind as ChannelKind)) refuse("invalid", "A channel is either voice or text.");
     const channel = this.store.createChannel({
       name: text(input.name, 40, "A channel name"),
+      kind: input.kind as ChannelKind | undefined,
       topic: text(input.topic, 200, "A topic", false),
       bitrate: input.bitrate === undefined ? undefined : bitrate(input.bitrate),
       screenshare: input.screenshare === undefined ? undefined : Boolean(input.screenshare),
@@ -571,6 +574,9 @@ export class Hub {
   async updateChannel(actor: Actor, id: unknown, input: Payload): Promise<Channel> {
     this.require(actor, "channel.manage");
     const current = this.channelOr404(id);
+    // Voice rooms, presence and history all assume a channel keeps its kind.
+    if (input.kind !== undefined && input.kind !== current.kind) refuse("invalid", "A channel's kind can't be changed. Make a new channel instead.");
+    if (input.isDefault === true && current.kind === "text") refuse("invalid", "Only a voice channel can be the default; people land there when they connect.");
     const channel = this.store.updateChannel(current.id, {
       ...(input.name !== undefined && { name: text(input.name, 40, "A channel name") }),
       ...(input.topic !== undefined && { topic: text(input.topic, 200, "A topic", false) }),

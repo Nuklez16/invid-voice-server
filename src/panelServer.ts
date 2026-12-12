@@ -15,6 +15,7 @@ import { log, recentLogs } from "./log.ts";
 import type { Voice } from "./livekit.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
 import type { Certificate } from "./tls.ts";
+import { tlsPolicy } from "./tlsPolicy.ts";
 
 const SESSION_TTL_MS = 12 * 3600_000;
 /** The label of the privilege key made on first start. */
@@ -427,7 +428,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
   };
 
   const certificate = context.certificate();
-  const server = secure ? createHttps({ cert: certificate.cert, key: certificate.key }, handler) : createHttp(handler);
+  const server = secure ? createHttps({ ...tlsPolicy, cert: certificate.cert, key: certificate.key }, handler) : createHttp(handler);
   const panelPort = Number(store.setting("panelPort"));
   return new Promise((resolve, reject) => {
     server.once("error", reject);
