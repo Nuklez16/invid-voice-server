@@ -48,6 +48,7 @@ export interface PanelContext {
 }
 
 export const isLoopback = (host: string) => host === "localhost" || host === "::1" || host.startsWith("127.");
+const isWildcard = (host: string) => host === "0.0.0.0" || host === "::" || host === "";
 
 function addresses(): string[] {
   const found: string[] = [];
@@ -390,7 +391,8 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       server.off("error", reject);
       resolve({
         server,
-        url: `${secure ? "https" : "http"}://${isLoopback(host) ? "127.0.0.1" : addresses()[0] ?? host}:${panelPort}`,
+        // The address it is bound to; for "every address", one of this machine's.
+        url: `${secure ? "https" : "http"}://${isLoopback(host) ? "127.0.0.1" : isWildcard(host) ? addresses()[0] ?? host : host}:${panelPort}`,
         close: () => new Promise((done) => {
           server.close(() => done());
           server.closeAllConnections();
