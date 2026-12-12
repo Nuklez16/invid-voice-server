@@ -30,6 +30,11 @@ const TYPING_MS = 2_000;
 /** How often everyone is told how good each other's connection is. */
 const QUALITY_MS = 5_000;
 const AWAY_MESSAGE_MAX = 80;
+/** Different emoji one message can gather, as Discord allows. */
+const REACTIONS_MAX = 20;
+const REACT_BURST = 20;
+/** One emoji character (with its modifiers and joiners), or a server emoji by name. */
+const STANDARD_EMOJI = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[#*0-9]\ufe0f?\u20e3)[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\ufe0f\u20e3]*$/u;
 
 /** What the hub needs from a WebSocket; tests pass a plain object. */
 export interface Socket {
@@ -63,6 +68,7 @@ export interface Connection {
   away: boolean;
   awayMessage: string;
   typedAt: number;
+  reacted: number[];
 }
 
 /** An app's own account of its voice connection. Reported, not measured here. */
@@ -309,7 +315,7 @@ export class Hub {
     const now = Date.now();
     const connection: Connection = {
       member, socket, channelId: null, muted: false, deafened: false, sent: [],
-      connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0,
+      connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0, reacted: [],
     };
     this.online.set(member.id, connection);
     this.tell(connection, "hello", {
@@ -457,7 +463,13 @@ export class Hub {
         if (connection.sent.length >= TEXT_BURST) refuse("slow_down", "You're sending messages too quickly.");
         connection.sent.push(now);
         connection.typedAt = 0;
-        const message = this.store.addMessage(channel.id, connection.member.id, body, attachments);
+        let replyTo: number | null = null;
+        if (request.replyTo !== undefined && request.replyTo !== null) {
+          const original = this.store.message(Number(request.replyTo));
+          if (!original || original.channelId !== channel.id) refuse("not_found", "The message you replied to no longer exists.");
+          replyTo = original!.id;
+        }
+        const message = this.store.addMessage(channel.id, connection.member.id, body, attachments, replyTo);
         this.broadcast("message", { message });
         return { message };
       }
@@ -477,6 +489,22 @@ export class Hub {
         for (const id of this.store.attachmentIds({ messageId: current.id })) this.removeAttachment(id);
         if (current.author.id !== connection.member.id) this.store.audit(actor.name, "message.delete", `${current.author.username} in ${current.channelId}`);
         this.broadcast("message.updated", { message });
+        return {};
+      }
+      case "reaction.add":
+      case "reaction.remove": {
+        const current = this.store.message(Number(request.messageId));
+        if (!current || current.deleted) return refuse("not_found", "That message no longer exists.");
+        const emoji = this.reactionEmoji(request.emoji);
+        const on = request.op === "reaction.add";
+        const now = Date.now();
+        connection.reacted = connection.reacted.filter((at) => now - at < TEXT_WINDOW_MS);
+        if (connection.reacted.length >= REACT_BURST) refuse("slow_down", "You're reacting too quickly.");
+        connection.reacted.push(now);
+        if (!this.store.react(current.id, connection.member.id, emoji, on, REACTIONS_MAX)) {
+          refuse("full", `A message can have up to ${REACTIONS_MAX} different reactions.`);
+        }
+        this.broadcast("message.updated", { message: this.store.message(current.id)! });
         return {};
       }
       case "key.redeem": {
@@ -745,6 +773,15 @@ export class Hub {
     } finally {
       this.incoming -= size;
     }
+  }
+
+  /** A reaction's emoji as stored: one emoji character, or `:name:` of one of this server's emoji. */
+  private reactionEmoji(value: unknown): string {
+    const emoji = typeof value === "string" ? value.trim() : "";
+    const custom = /^:([a-z0-9_]{2,32}):$/.exec(emoji);
+    if (custom && this.store.emojis().some((item) => item.name === custom[1])) return emoji;
+    if (emoji.length <= 32 && STANDARD_EMOJI.test(emoji)) return emoji;
+    return refuse("invalid", "That is not an emoji.");
   }
 
   // Chat attachments

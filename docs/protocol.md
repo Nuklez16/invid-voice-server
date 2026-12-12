@@ -54,7 +54,8 @@ Shapes: a **channel** is `{ id, name, topic, position, parentId, codec, bitrate,
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
 | `typing` | `channelId` | | Anyone; passed on at most every 2 seconds per person, and again at once after they send |
 | `text.history` | `channelId`, `before?` | `messages` (oldest first, up to 50), `hasMore` | Anyone |
-| `text.send` | `channelId`, `body`, `attachmentIds?` (up to 4) | `message` | Anyone; `body` may be empty when there are attachments |
+| `text.send` | `channelId`, `body`, `attachmentIds?` (up to 4, kept in this order), `replyTo?` (a message id in the same channel) | `message` | Anyone; `body` may be empty when there are attachments |
+| `reaction.add` / `reaction.remove` | `messageId`, `emoji` | | Anyone; `emoji` is one emoji character or `:name:` of a server emoji. Up to 20 different emoji a message. Broadcasts `message.updated` |
 | `text.edit` | `messageId`, `body` | `message` | The author |
 | `text.delete` | `messageId` | | The author, or `message.moderate` |
 | `key.redeem` | `key` | | Anyone; grants admin once |
@@ -92,6 +93,8 @@ Each channel holds files for everyone on the server. A **file** is `{ id, channe
 `token` is the session token of a connected app, as on the WebSocket. Names are cleaned of path separators and control characters. Files are never served for display, only for saving. Deleting a channel deletes its files.
 
 ## Chat attachments and emoji
+
+Every message also carries `replyTo`, null or `{ id, author: { id, username }, body, deleted, attachments }` (the start of the answered message's text as it reads now, and how many attachments it has), and `reactions`, `[{ emoji, userIds }]` in the order each emoji was first given. Deleting a message removes its reactions.
 
 Images, video and sound can be sent in a channel's chat. Upload each first, then send its id with the message in `text.send`. An **attachment** is `{ id, kind, type, name, size }` with `kind` one of `image`, `video`, `audio`; every message carries `attachments` (often empty).
 

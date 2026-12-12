@@ -37,6 +37,24 @@ export interface Message {
   editedAt: number | null;
   deleted: boolean;
   attachments: Attachment[];
+  /** The message this one answers, as it reads now. */
+  replyTo: Reply | null;
+  /** Reactions in the order each was first given. `emoji` is the character, or `:name:` for a server emoji. */
+  reactions: Reaction[];
+}
+
+export interface Reply {
+  id: number;
+  author: { id: number; username: string };
+  /** The start of its text, empty when deleted or only attachments. */
+  body: string;
+  deleted: boolean;
+  attachments: number;
+}
+
+export interface Reaction {
+  emoji: string;
+  userIds: number[];
 }
 
 /** An image, video or sound sent with a message. The bytes are on disk by id. */
@@ -225,7 +243,20 @@ const SCHEMA = [
      size INTEGER NOT NULL,
      created_at INTEGER NOT NULL
    ) STRICT;`,
+  // Replies and reactions, and attachments kept in the order they were sent.
+  `ALTER TABLE messages ADD COLUMN reply_to INTEGER;
+   ALTER TABLE attachments ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE reactions (
+     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL,
+     emoji TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     PRIMARY KEY (message_id, emoji, user_id)
+   ) STRICT;`,
 ];
+
+/** How much of a replied-to message's text travels with the reply. */
+const REPLY_PREVIEW = 160;
 
 const ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
@@ -288,6 +319,8 @@ function toMessage(row: Row): Message {
     editedAt: row.edited_at === null ? null : Number(row.edited_at),
     deleted,
     attachments: [],
+    replyTo: row.reply_to === null || row.reply_to === undefined ? null : { id: Number(row.reply_to), author: { id: 0, username: "" }, body: "", deleted: true, attachments: 0 },
+    reactions: [],
   };
 }
 
@@ -480,12 +513,62 @@ export class Store {
     this.run("DELETE FROM attachments WHERE id = ?", id);
   }
 
+  /** Fills in what a message row leaves out: attachments, reactions and what it replies to. */
   private withAttachments(messages: Message[]): Message[] {
     const ids = messages.filter((message) => !message.deleted).map((message) => message.id);
-    if (ids.length === 0) return messages;
-    const rows = this.all(`SELECT * FROM attachments WHERE message_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at, id`, ...ids);
-    for (const message of messages) message.attachments = rows.filter((row) => Number(row.message_id) === message.id).map(toAttachment);
+    if (ids.length > 0) {
+      const marks = ids.map(() => "?").join(",");
+      const rows = this.all(`SELECT * FROM attachments WHERE message_id IN (${marks}) ORDER BY position, created_at, id`, ...ids);
+      for (const message of messages) message.attachments = rows.filter((row) => Number(row.message_id) === message.id).map(toAttachment);
+      const given = this.all(`SELECT * FROM reactions WHERE message_id IN (${marks}) ORDER BY rowid`, ...ids);
+      for (const message of messages) {
+        const reactions = new Map<string, number[]>();
+        for (const row of given) {
+          if (Number(row.message_id) !== message.id) continue;
+          const emoji = String(row.emoji);
+          reactions.set(emoji, [...(reactions.get(emoji) ?? []), Number(row.user_id)]);
+        }
+        message.reactions = [...reactions].map(([emoji, userIds]) => ({ emoji, userIds }));
+      }
+    }
+    const replied = [...new Set(messages.flatMap((message) => (message.replyTo && !message.deleted ? [message.replyTo.id] : [])))];
+    if (replied.length > 0) {
+      const marks = replied.map(() => "?").join(",");
+      const rows = new Map(this.all(`${MESSAGE_SELECT} WHERE g.id IN (${marks})`, ...replied).map((row) => [Number(row.id), row]));
+      const counts = new Map(this.all(`SELECT message_id, COUNT(*) AS count FROM attachments WHERE message_id IN (${marks}) GROUP BY message_id`, ...replied)
+        .map((row) => [Number(row.message_id), Number(row.count)]));
+      for (const message of messages) {
+        if (!message.replyTo) continue;
+        if (message.deleted) {
+          message.replyTo = null;
+          continue;
+        }
+        const row = rows.get(message.replyTo.id);
+        if (!row) continue;
+        const deleted = row.deleted_at !== null;
+        message.replyTo = {
+          id: message.replyTo.id,
+          author: { id: Number(row.author_id), username: String(row.username) },
+          body: deleted ? "" : String(row.body).slice(0, REPLY_PREVIEW),
+          deleted,
+          attachments: deleted ? 0 : counts.get(message.replyTo.id) ?? 0,
+        };
+      }
+    }
     return messages;
+  }
+
+  /** Adds or takes back `userId`'s `emoji` on a message. Returns false when a new emoji would pass `distinctMax`. */
+  react(messageId: number, userId: number, emoji: string, on: boolean, distinctMax: number): boolean {
+    if (!on) {
+      this.run("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?", messageId, userId, emoji);
+      return true;
+    }
+    const known = this.one("SELECT 1 AS found FROM reactions WHERE message_id = ? AND emoji = ? LIMIT 1", messageId, emoji);
+    const distinct = Number(this.one("SELECT COUNT(DISTINCT emoji) AS count FROM reactions WHERE message_id = ?", messageId)?.count ?? 0);
+    if (!known && distinct >= distinctMax) return false;
+    this.run("INSERT OR IGNORE INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)", messageId, userId, emoji, Date.now());
+    return true;
   }
 
   // Emoji
@@ -645,15 +728,17 @@ export class Store {
   // Text
 
   /** Stores a message with the unsent attachments `attachmentIds`, together. */
-  addMessage(channelId: string, authorId: number, body: string, attachmentIds: string[] = []): Message {
+  addMessage(channelId: string, authorId: number, body: string, attachmentIds: string[] = [], replyTo: number | null = null): Message {
     let id = 0;
     this.transaction(() => {
       const { lastInsertRowid } = this.run(
-        "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
-        channelId, authorId, body, Date.now(),
+        "INSERT INTO messages (channel_id, author_id, body, created_at, reply_to) VALUES (?, ?, ?, ?, ?)",
+        channelId, authorId, body, Date.now(), replyTo,
       );
       id = Number(lastInsertRowid);
-      for (const attachment of attachmentIds) this.run("UPDATE attachments SET message_id = ? WHERE id = ? AND message_id IS NULL", id, attachment);
+      attachmentIds.forEach((attachment, position) => {
+        this.run("UPDATE attachments SET message_id = ?, position = ? WHERE id = ? AND message_id IS NULL", id, position, attachment);
+      });
     });
     return this.message(id)!;
   }
@@ -680,6 +765,7 @@ export class Store {
   /** Keeps the row so the conversation still reads in order; the text goes. */
   deleteMessage(id: number): Message | undefined {
     this.run("UPDATE messages SET body = '', deleted_at = ? WHERE id = ? AND deleted_at IS NULL", Date.now(), id);
+    this.run("DELETE FROM reactions WHERE message_id = ?", id);
     return this.message(id);
   }
 

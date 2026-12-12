@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { Readable } from "node:stream";
-import { test } from "node:test";
+import { after as cleanUp, test } from "node:test";
 import { hashPassword } from "../src/auth.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
 import type { Voice, VoiceState } from "../src/livekit.ts";
@@ -402,10 +402,11 @@ test("chat attachments are checked by their bytes, sent with a message, and clea
 
     // Someone else's attachment cannot be sent, nor one meant for another channel.
     await refused(ben.ask({ op: "text.send", channelId: lobby, body: "mine now", attachmentIds: [image.id] }), "invalid");
-    const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "", attachmentIds: [image.id, sound.id] }) as Frame;
+    // In the order sent, not the order uploaded.
+    const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "", attachmentIds: [sound.id, image.id] }) as Frame;
     assert.equal(message.body, "");
-    assert.deepEqual(message.attachments.map((item: Frame) => item.name), ["clutch.png", "call.ogg"]);
-    assert.deepEqual(ben.events("message").at(-1)!.message.attachments.map((item: Frame) => item.kind), ["image", "audio"]);
+    assert.deepEqual(message.attachments.map((item: Frame) => item.name), ["call.ogg", "clutch.png"]);
+    assert.deepEqual(ben.events("message").at(-1)!.message.attachments.map((item: Frame) => item.kind), ["audio", "image"]);
     assert.deepEqual((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).attachments.length, 2);
     // Sent once only.
     await refused(ana.ask({ op: "text.send", channelId: lobby, body: "again", attachmentIds: [image.id] }), "invalid");
@@ -456,4 +457,72 @@ test("custom emoji are added and removed from the panel and announced", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("replies carry what they answer, and reactions gather by emoji", async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-react-"));
+  cleanUp(() => rmSync(dir, { recursive: true, force: true }));
+  const { hub, join, refused } = setup(dir);
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const lobby = ana.events("hello")[0].channels[0].id;
+  hub.addEmoji(PANEL, "pog", PNG);
+
+  const { message: question } = await ana.ask({ op: "text.send", channelId: lobby, body: "scrim at 8?" }) as Frame;
+  assert.equal(question.replyTo, null);
+  assert.deepEqual(question.reactions, []);
+  const { message: answer } = await ben.ask({ op: "text.send", channelId: lobby, body: "in", replyTo: question.id }) as Frame;
+  assert.deepEqual(answer.replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "scrim at 8?", deleted: false, attachments: 0 });
+  await refused(ben.ask({ op: "text.send", channelId: lobby, body: "x", replyTo: 9999 }), "not_found");
+
+  // Reactions: one each per emoji, grouped, in the order first given.
+  await ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" });
+  await ana.ask({ op: "reaction.add", messageId: question.id, emoji: ":pog:" });
+  await ana.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" });
+  await ana.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" });
+  await ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍🏽" });
+  await ben.ask({ op: "reaction.add", messageId: question.id, emoji: "🏳️‍🌈" });
+  const updated = ana.events("message.updated").at(-1)!.message;
+  assert.deepEqual(updated.reactions, [
+    { emoji: "👍", userIds: [2, 1] },
+    { emoji: ":pog:", userIds: [1] },
+    { emoji: "👍🏽", userIds: [2] },
+    { emoji: "🏳️‍🌈", userIds: [2] },
+  ]);
+  await ana.ask({ op: "reaction.remove", messageId: question.id, emoji: "👍" });
+  assert.deepEqual(ben.events("message.updated").at(-1)!.message.reactions[0], { emoji: "👍", userIds: [2] });
+  // Only emoji: not text, not an unknown server emoji.
+  await refused(ben.ask({ op: "reaction.add", messageId: question.id, emoji: "lol" }), "invalid");
+  await refused(ben.ask({ op: "reaction.add", messageId: question.id, emoji: ":nope:" }), "invalid");
+  await refused(ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍 👍" }), "invalid");
+  // History carries both.
+  const history = (await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages;
+  assert.equal(history.at(-1).replyTo.id, question.id);
+  assert.equal(history.at(-2).reactions.length, 4);
+
+  // An edit shows in the reply; a deleted original reads as deleted, and its reactions go.
+  await ana.ask({ op: "text.edit", messageId: question.id, body: "scrim at 9?" });
+  assert.equal((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).replyTo.body, "scrim at 9?");
+  await ana.ask({ op: "text.delete", messageId: question.id });
+  const after = (await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages;
+  assert.deepEqual(after.at(-1).replyTo, { id: question.id, author: { id: 1, username: "ana" }, body: "", deleted: true, attachments: 0 });
+  assert.deepEqual(after.at(-2).reactions, []);
+  await refused(ben.ask({ op: "reaction.add", messageId: question.id, emoji: "👍" }), "not_found");
+});
+
+test("a message gathers at most 20 different reactions", async () => {
+  const { join, refused } = setup();
+  const ana = join(1, "ana");
+  const lobby = ana.events("hello")[0].channels[0].id;
+  const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "react" }) as Frame;
+  const emoji = [..."😀😁😂🤣😃😄😅😆😉😊😋😎😍😘🥰😗😙😚🙂🤗🤩"];
+  for (const one of emoji.slice(0, 20)) {
+    ana.connection.reacted = [];
+    await ana.ask({ op: "reaction.add", messageId: message.id, emoji: one });
+  }
+  ana.connection.reacted = [];
+  await refused(ana.ask({ op: "reaction.add", messageId: message.id, emoji: emoji[20] }), "full");
+  // One already there can still be added to.
+  await ana.ask({ op: "reaction.remove", messageId: message.id, emoji: emoji[0] });
+  await ana.ask({ op: "reaction.add", messageId: message.id, emoji: emoji[0] });
 });
