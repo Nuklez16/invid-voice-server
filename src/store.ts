@@ -457,6 +457,9 @@ const SCHEMA = [
      mentions INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (member_id, channel_id)
    ) STRICT;`,
+  // Pokes: everyone may poke on servers made before there was a permission for it.
+  `UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'member.poke')
+   WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'member.poke');`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

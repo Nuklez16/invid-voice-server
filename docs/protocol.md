@@ -50,6 +50,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `thread.deleted` | `threadId`, `parentId` | A thread was deleted |
 | `voice.elsewhere` | `channelId` | You joined voice from another device; this one is out of voice (its LiveKit session is ended). Joining again here takes it back |
 | `too_many_devices` | `max`, `message` | This connection is a sixth device; it closes with 4004 |
+| `poke` | `from`, `at`, `sealed` | Someone poked you, to every one of your connections. `from` is their user id, `at` the server's time (ms), `sealed` their note sealed to your devices (see End-to-end encryption, Pokes) or null for none. Show it with a sound until closed |
 | `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
 | `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent to any of the typist's devices. Show it for about 6 seconds, or until their message arrives |
 | `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
@@ -107,6 +108,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `role.reorder` | `roleIds` (every role except everyone and Admin, bottom to top) | | `role.manage` + rank: roles at or above your highest must stay where they are |
 | `member.roles` | `userId`, `roleIds` (the full set; not `everyone`) | | `role.manage` + rank: the person must be below you, and every role given or taken below your highest |
 | `member.admin` | `userId`, `admin` | | A shortcut for adding or removing the Admin role through `member.roles` (so only Admins, and the panel) |
+| `member.poke` | `userId`, `sealed?` | | `member.poke`; no rank rule. The person must be connected (`not_found`), not you (`invalid`), and you not timed out (`timed_out`). At most 5 pokes in 30 seconds (`slow_down` with `retryAfter`). `sealed` is checked outside only: addressed from you to them, sealed by a device of yours, `sentAt` within 5 minutes, wrapped only for their devices, at most 32 KB (`invalid`, `too_large`) |
 | `member.kick` | `userId`, `reason?` | | `member.kick` + rank |
 | `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move` + rank; refused (`invalid`) into a text channel, and (`forbidden`) into one the person can't view or join |
 | `member.mute` | `userId`, `muted` | | `member.mute` + rank |
@@ -129,9 +131,9 @@ Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`
 
 ### Roles and permissions
 
-Server keys: `channel.manage`, `member.kick`, `member.move`, `member.mute` (also time-outs), `member.ban`, `role.manage`, `server.manage`. Channel keys: `channel.view`, `voice.connect`, `voice.speak`, `voice.screenshare`, `text.send`, `text.attach`, `text.react`, `text.mentionEveryone`, `text.manage`, `text.bypassSlowmode`, `thread.create`. `*` is every permission.
+Server keys: `channel.manage`, `member.poke`, `member.kick`, `member.move`, `member.mute` (also time-outs), `member.ban`, `role.manage`, `server.manage`. Channel keys: `channel.view`, `voice.connect`, `voice.speak`, `voice.screenshare`, `text.send`, `text.attach`, `text.react`, `text.mentionEveryone`, `text.manage`, `text.bypassSlowmode`, `thread.create`. `*` is every permission.
 
-Two roles are built in: **everyone** (id `everyone`, position 0, held by everybody, can't be deleted or given; by default `channel.view voice.connect voice.speak voice.screenshare text.send text.attach text.react thread.create`) and **Admin** (id `admin`, `*`, always the top, can't be deleted). Server permissions are the union of everyone's and your roles'. In a channel: start from them (`*` means everything); apply the everyone override (remove `deny`, add `allow`); then all your roles' overrides together (remove the union of their `deny`, add the union of their `allow`). Threads use their channel's.
+Two roles are built in: **everyone** (id `everyone`, position 0, held by everybody, can't be deleted or given; by default `member.poke channel.view voice.connect voice.speak voice.screenshare text.send text.attach text.react thread.create`; servers from before pokes gain `member.poke` once) and **Admin** (id `admin`, `*`, always the top, can't be deleted). Server permissions are the union of everyone's and your roles'. In a channel: start from them (`*` means everything); apply the everyone override (remove `deny`, add `allow`); then all your roles' overrides together (remove the union of their `deny`, add the union of their `allow`). Threads use their channel's.
 
 **Rank.** You can only create, edit, give, take or reorder roles below your highest role, and only grant permissions you hold. Nobody can kick, ban, mute, move, time out or change the roles of someone whose highest role is at or above their own. Admins (and the panel) are exempt.
 

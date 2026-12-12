@@ -24,6 +24,7 @@ Everything stays end-to-end encrypted. Where the server needs to know something 
 | `text.bypassSlowmode` | channel | Not limited by slow mode |
 | `thread.create` | channel | Start threads |
 | `channel.manage` | server | Create, edit, reorder and delete channels, edit channel permissions, set slow mode |
+| `member.poke` | server | Poke people (a pop-up with a sound and an optional sealed note). No rank rule |
 | `member.kick`, `member.move`, `member.mute`, `member.ban` | server | As today; `member.mute` also covers time-outs |
 | `role.manage` | server | Create, edit, reorder and delete roles below your highest role, and give them to people |
 | `server.manage` | server | Anti-spam settings |
@@ -32,7 +33,7 @@ Everything stays end-to-end encrypted. Where the server needs to know something 
 
 ### Roles
 
-`role = { id, name, colour, position, permissions: string[], mentionable, hoist }`. Higher `position` is higher. Two built-in roles: **everyone** (id `everyone`, position 0, cannot be deleted or given; defaults `channel.view voice.connect voice.speak voice.screenshare text.send text.attach text.react thread.create`) and **Admin** (id `admin`, `*`, cannot be deleted). A person's server permissions are the union of everyone's and their roles'.
+`role = { id, name, colour, position, permissions: string[], mentionable, hoist }`. Higher `position` is higher. Two built-in roles: **everyone** (id `everyone`, position 0, cannot be deleted or given; defaults `member.poke channel.view voice.connect voice.speak voice.screenshare text.send text.attach text.react thread.create`) and **Admin** (id `admin`, `*`, cannot be deleted). A person's server permissions are the union of everyone's and their roles'.
 
 Rank rule: you can only create, edit, give, take or reorder roles whose position is below your highest role, and only grant permissions you hold yourself. Admins are exempt. Nobody can act (kick, ban, mute, move, time out, change roles) on someone whose highest role is at or above their own, unless they are Admin.
 

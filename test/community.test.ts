@@ -455,6 +455,92 @@ test("at most five devices at once: a sixth is refused with too_many_devices", a
   assert.equal(hub.online.has(1), false);
 });
 
+// Pokes
+
+/** A poke's sealed note as the app makes it; the server checks only its outside. */
+const sealedPoke = (from: TestDevice, to: number, toDevices: string[], extra: Frame = {}) => ({
+  v: 1, from: from.bundle.userId, to, device: from.deviceId, sentAt: Date.now(),
+  wraps: toDevices.map((device) => ({ device, eph: "e", kem: "k", iv: "i", ct: "c" })), iv: "iv", ct: "ct", ...extra,
+});
+
+test("pokes reach every device of the person poked, sealed only for them, with member.poke", async () => {
+  const { store, join, refused, hub } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const laptop = join(2, "ben", { device: makeDevice(2) });
+  const cara = join(3, "cara");
+  for (const one of [ana, ben, laptop, cara]) await one.registered;
+  assert.ok(store.permissions(1).includes("member.poke"), "everyone may poke by default");
+
+  // A plain poke, and one with a note sealed for both of Ben's devices.
+  await ana.ask({ op: "member.poke", userId: 2 });
+  const note = sealedPoke(ana.device, 2, [ben.device.deviceId, laptop.device.deviceId]);
+  await ana.ask({ op: "member.poke", userId: 2, sealed: note });
+  for (const device of [ben, laptop]) {
+    const pokes = device.events("poke");
+    assert.equal(pokes.length, 2);
+    assert.equal(pokes[0].from, 1);
+    assert.equal(pokes[0].sealed, null);
+    assert.deepEqual(pokes[1].sealed, note);
+  }
+  assert.equal(cara.events("poke").length, 0);
+  assert.equal(ana.events("poke").length, 0);
+
+  // Addressed wrongly, sealed by someone else's device or for someone else's: refused.
+  await refused(ana.ask({ op: "member.poke", userId: 2, sealed: sealedPoke(ana.device, 3, [ben.device.deviceId]) }), "invalid");
+  await refused(ana.ask({ op: "member.poke", userId: 2, sealed: sealedPoke(cara.device, 2, [ben.device.deviceId], { from: 1 }) }), "invalid");
+  await refused(ana.ask({ op: "member.poke", userId: 2, sealed: sealedPoke(ana.device, 2, [cara.device.deviceId]) }), "invalid");
+  await refused(ana.ask({ op: "member.poke", userId: 2, sealed: sealedPoke(ana.device, 2, [ben.device.deviceId], { sentAt: Date.now() - 3_600_000 }) }), "invalid");
+  await refused(ana.ask({ op: "member.poke", userId: 2, sealed: sealedPoke(ana.device, 2, [ben.device.deviceId], { ct: "x".repeat(40_000) }) }), "too_large");
+  // Not yourself, and not someone who isn't connected.
+  await refused(ana.ask({ op: "member.poke", userId: 1 }), "invalid");
+  store.touchMember(4, "dan", null);
+  await refused(ana.ask({ op: "member.poke", userId: 4 }), "not_found");
+
+  // Without member.poke (taken from everyone), refused; a role can give it back.
+  const everyone = store.role("everyone")!;
+  hub.updateRole(PANEL, "everyone", { permissions: everyone.permissions.filter((key) => key !== "member.poke") });
+  await refused(cara.ask({ op: "member.poke", userId: 2 }), "forbidden");
+  const pokers = hub.createRole(PANEL, { name: "Pokers", permissions: ["member.poke"] });
+  hub.setMemberRoles(PANEL, 3, [pokers.id]);
+  await cara.ask({ op: "member.poke", userId: 2 });
+  assert.equal(ben.events("poke").at(-1)!.from, 3);
+});
+
+test("pokes: five in thirty seconds, then slow_down with retryAfter; timed-out people can't poke", async () => {
+  const { join, refused, hub } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  await Promise.all([ana.registered, ben.registered]);
+  for (let index = 0; index < 5; index += 1) await ana.ask({ op: "member.poke", userId: 2 });
+  await assert.rejects(ana.ask({ op: "member.poke", userId: 2 }), (error) => error instanceof Refusal && error.code === "slow_down" && Number(error.extra?.retryAfter) > 0);
+  assert.equal(ben.events("poke").length, 5);
+  // Ben is timed out: he can't poke back.
+  hub.timeout(PANEL, 2, 5);
+  await refused(ben.ask({ op: "member.poke", userId: 1 }), "timed_out");
+});
+
+test("servers made before pokes give everyone member.poke once", () => {
+  const dir = tempDir("migrate-poke");
+  const file = joinPath(dir, "voice.db");
+  try {
+    let store = new Store(file);
+    store.close();
+    const db = new DatabaseSync(file);
+    db.exec(`UPDATE roles SET permissions = '["channel.view","text.send"]' WHERE id = 'everyone'; PRAGMA user_version = 7;`);
+    db.close();
+    store = new Store(file);
+    assert.deepEqual(store.role("everyone")!.permissions, ["channel.view", "text.send", "member.poke"]);
+    store.close();
+    // A new server has it once, not twice.
+    const fresh = new Store(":memory:");
+    assert.equal(fresh.role("everyone")!.permissions.filter((key) => key === "member.poke").length, 1);
+    fresh.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 4. Read state and mentions
 
 test("mentions are counted per person until read, an edit never counts anyone twice, and the limits hold", async () => {

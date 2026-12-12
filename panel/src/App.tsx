@@ -402,6 +402,7 @@ function slowmodeLabel(seconds: number): string {
 /** What each permission is called in the panel. */
 const PERMISSION_LABELS: Record<string, [string, string]> = {
   "channel.manage": ["Manage channels", "Create, edit, reorder and delete channels, their permissions and slow mode"],
+  "member.poke": ["Poke", "Send someone a pop-up with a short note"],
   "member.kick": ["Kick", "Disconnect people below them"],
   "member.move": ["Move", "Move people below them between voice channels"],
   "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],

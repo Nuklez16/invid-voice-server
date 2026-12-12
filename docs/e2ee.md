@@ -116,6 +116,17 @@ Channel files work the same way; their name, type, key and IV travel in a record
 
 Server emoji are public server assets and are not encrypted.
 
+## Pokes
+
+A poke's note (1 to 100 characters) is for one person: their devices only, with no epoch. The sender, with device `D`, poking user `to` whose devices (as `devices` lists them) are `R1…Rn`:
+
+1. Makes a fresh 32-byte secret `s` and wraps it for each `Ri` as above, with scope `poke`, `channelId = "poke:" + to`, `epoch = 1`.
+2. `outside = bytes("invid-e2ee-poke-v1\0" + JSON.stringify([from, to, D.deviceId, sentAt]))`
+3. `sig = Ed25519(D, outside ‖ bytes("\0" + JSON.stringify([text])))`
+4. `k = HKDF-SHA-384(ikm = s, salt = empty, info = bytes("invid-e2ee-poke-v1 note"), length = 32)`; `ct = AES-256-GCM(k, iv = random 12, plaintext = bytes(JSON.stringify({ text, sig })), aad = outside)`
+
+The **sealed poke** is `{ v: 1, from, to, device, sentAt, wraps, iv, ct }`. The recipient unwraps its own wrap, decrypts, and shows the note only if `sig` verifies against the pinned bundle of `device`, which must be one of `from`'s. Anything else shows "a note came but couldn't be opened". The server checks only the outside (see `member.poke` in protocol.md). A poke without a note carries no `sealed`; that it happened, who to whom and when are visible to the server, as for every message.
+
 ## History for newcomers
 
 Someone who was away reads what they missed without help: every epoch made while they were offline was wrapped for their devices. A **newcomer** (or a new install) has no wraps for older epochs. By default another member's app shares them (`e2ee.need`), so a newcomer waits only if nobody else is online.
@@ -145,6 +156,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
 | `text.send`, `text.edit` | `sealed` instead of `body`, `mentions?` | `body` must be absent or empty. `mentions` is the plaintext's v2 `mentions`, as metadata |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
+| `member.poke`, `poke` event | `sealed?` | A sealed poke (see Pokes); the server checks its outside and relays it to the recipient's connections |
 
 ## Local storage
 

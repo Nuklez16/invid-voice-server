@@ -85,6 +85,13 @@ const REACT_BURST = 20;
 export const MENTION_USERS_MAX = 20;
 export const MENTION_ROLES_MAX = 5;
 export const PINS_MAX = 50;
+/** Pokes one person may send in POKE_WINDOW_MS, to anyone. */
+export const POKE_BURST = 5;
+const POKE_WINDOW_MS = 30_000;
+/** How long a sealed poke may be, as JSON (wraps to up to DEVICES_MAX devices and up to 100 characters). */
+const POKE_SEALED_MAX = 32_768;
+/** How far a poke's sentAt may be from the server's clock. */
+const POKE_CLOCK_MS = 5 * 60_000;
 const ROLES_MAX = 250;
 const ROLE_NAME_MAX = 32;
 const THREAD_NAME_MAX = 100;
@@ -313,6 +320,8 @@ export class Hub {
   private readonly needSent = new Map<string, number>();
   /** Anti-spam state by person. */
   private readonly spam = new Map<number, Spam>();
+  /** When each person last poked, within POKE_WINDOW_MS. */
+  private readonly pokes = new Map<number, number[]>();
   /** When each person last posted in each channel, for slow mode. */
   private readonly lastPost = new Map<string, number>();
   private readonly store: Store;
@@ -1042,6 +1051,9 @@ export class Hub {
         return {};
       case "member.roles":
         this.setMemberRoles(actor, request.userId, request.roleIds);
+        return {};
+      case "member.poke":
+        this.poke(actor, connection, request.userId, request.sealed);
         return {};
       case "member.kick":
         this.kick(actor, request.userId, request.reason);
@@ -2001,6 +2013,49 @@ export class Hub {
     this.store.audit(actor.name, muted ? "member.mute" : "member.unmute", member.username);
     this.refresh(member.id);
     this.broadcastPresence();
+  }
+
+  /**
+   * member.poke: shows someone a short note, sealed to their devices so only
+   * they can read it (docs/e2ee.md, Pokes). Needs member.poke and that the
+   * person is connected; no rank rule, as a poke acts on nobody. Timed-out
+   * people can't poke, and nobody may send more than POKE_BURST in
+   * POKE_WINDOW_MS.
+   */
+  poke(actor: Actor, connection: Connection, userId: unknown, sealed: unknown): void {
+    this.require(actor, "member.poke");
+    const from = connection.member.id;
+    const member = this.memberOr404(userId);
+    if (member.id === from) refuse("invalid", "You can't poke yourself.");
+    const targets = this.connectionsOf(member.id);
+    if (!targets.length) refuse("not_found", `${member.username} isn't connected.`);
+    this.requireNotTimedOut(from);
+    const now = Date.now();
+    const recent = (this.pokes.get(from) ?? []).filter((at) => now - at < POKE_WINDOW_MS);
+    if (recent.length >= POKE_BURST) refuse("slow_down", "You're poking too quickly.", { retryAfter: recent[0] + POKE_WINDOW_MS - now });
+    const checked = sealed === undefined || sealed === null ? null : this.checkPoke(sealed, from, member.id, now);
+    recent.push(now);
+    this.pokes.set(from, recent);
+    for (const target of targets) this.tell(target, "poke", { from, at: now, sealed: checked });
+  }
+
+  /** A sealed poke's outside, as far as the server can check it: from and to whom, by a device of the sender's, wrapped only for the recipient's devices. */
+  private checkPoke(value: unknown, from: number, to: number, now: number): Payload {
+    const sealed = value as Record<string, unknown>;
+    if (!sealed || typeof sealed !== "object" || Array.isArray(sealed)) refuse("invalid", "A poke's note is sealed.");
+    if (JSON.stringify(sealed).length > POKE_SEALED_MAX) refuse("too_large", "That poke is too long.");
+    if (sealed.v !== 1 || sealed.from !== from || sealed.to !== to) refuse("invalid", "That poke is addressed wrongly.");
+    if (typeof sealed.device !== "string" || this.store.device(sealed.device)?.userId !== from) refuse("invalid", "That poke was sealed by a device that isn't yours.");
+    if (!Number.isSafeInteger(sealed.sentAt) || Math.abs(now - (sealed.sentAt as number)) > POKE_CLOCK_MS) refuse("invalid", "That poke's time is off; check your clock.");
+    if (typeof sealed.iv !== "string" || typeof sealed.ct !== "string") refuse("invalid", "A poke's note is sealed.");
+    const wraps = sealed.wraps;
+    if (!Array.isArray(wraps) || !wraps.length || wraps.length > DEVICES_MAX) refuse("invalid", "A poke is sealed for the person's devices.");
+    for (const wrap of wraps as Record<string, unknown>[]) {
+      if (!wrap || typeof wrap !== "object" || typeof wrap.device !== "string" || this.store.device(wrap.device)?.userId !== to) {
+        refuse("invalid", "A poke is sealed only for the person's own devices.");
+      }
+    }
+    return sealed as Payload;
   }
 
   /** member.timeout: keeps someone from posting, reacting and starting threads for `minutes` (0 lifts it). */
