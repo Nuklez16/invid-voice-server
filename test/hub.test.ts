@@ -657,8 +657,8 @@ test("text commits: a new epoch is latest + 1, shares fill gaps, each device get
   const ana = join(1, "ana");
   const ben = join(2, "ben");
   const cy = join(3, "cy");
-  const commit = (who: typeof ana, epoch: number, recipients: string[]) =>
-    who.ask({ op: "e2ee.commit", commit: makeCommit(who.device, "text", lobby, epoch, recipients) }) as Promise<Frame>;
+  const commit = (who: typeof ana, epoch: number, recipients: string[], share = false) =>
+    who.ask({ op: "e2ee.commit", commit: { ...makeCommit(who.device, "text", lobby, epoch, recipients), ...(share ? { share } : {}) } }) as Promise<Frame>;
   const ids = (...people: (typeof ana)[]) => people.map((person) => person.device.deviceId);
 
   await refused(commit(ana, 2, ids(ben)), "stale");
@@ -670,11 +670,14 @@ test("text commits: a new epoch is latest + 1, shares fill gaps, each device get
   assert.equal(ana.events("e2ee.commit").length, 1);
   assert.equal(cy.events("e2ee.commit").length, 0, "not a recipient");
 
+  // A second "new epoch 1" lost the race: dropped, so its different secret reaches nobody.
+  assert.deepEqual(await commit(ben, 1, ids(cy, ana)), { created: false, stored: [] });
+  assert.equal(cy.events("e2ee.commit").length, 0);
   // A share of an existing epoch: only devices without a wrap get one.
-  assert.deepEqual(await commit(ben, 1, ids(cy, ana)), { created: false, stored: ids(cy) });
+  assert.deepEqual(await commit(ben, 1, ids(cy, ana), true), { created: false, stored: ids(cy) });
   assert.equal(cy.events("e2ee.commit").length, 1);
   assert.equal(ana.events("e2ee.commit").length, 1, "ana already held epoch 1");
-  assert.deepEqual(await commit(ben, 1, ids(cy)), { created: false, stored: [] });
+  assert.deepEqual(await commit(ben, 1, ids(cy), true), { created: false, stored: [] });
   assert.equal(cy.events("e2ee.commit").length, 1);
 
   assert.equal((await commit(cy, 2, ids(ana, ben, cy))).created, true);
@@ -719,7 +722,7 @@ test("e2ee.keys returns the epochs a device holds and asks online holders to sha
   assert.equal(ana.events("e2ee.need").length, 1, "rate limited");
 
   // Ben answers for epoch 1; dan now holds it, signed by ben.
-  await ben.ask({ op: "e2ee.commit", commit: makeCommit(ben.device, "text", lobby, 1, [dan.device.deviceId]) });
+  await ben.ask({ op: "e2ee.commit", commit: { ...makeCommit(ben.device, "text", lobby, 1, [dan.device.deviceId]), share: true } });
   const after = await dan.ask({ op: "e2ee.keys", channelId: lobby }) as Frame;
   assert.deepEqual(after.epochs.map((commit: Frame) => [commit.epoch, commit.sender]), [[1, ben.device.deviceId]]);
 

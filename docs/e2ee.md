@@ -132,6 +132,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `e2ee.commit` event | `commit` with only the recipient's wrap | Sent to each recipient device's connection |
 | `e2ee.keys` | `channelId` | Replies `{ epochs: [commit with my wrap] , latest }` for text |
 | `e2ee.need` event | `channelId`, `device`, `epochs` | Asks holders to share |
+| `e2ee.commit` `share: true` | unsigned flag on a share | Marks a commit that adds wraps to an existing epoch. Without it, a commit for an existing epoch is a new epoch that lost a race: the server stores and delivers none of it |
 | `e2ee.commit` reply | `created`, `stored` | `created` is false when another device made that epoch first; the sender then drops its secret and waits for the other commit, which it receives as an `e2ee.commit` event |
 | `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one) |
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |

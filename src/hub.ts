@@ -779,11 +779,12 @@ export class Hub {
   /**
    * e2ee.commit: a new epoch, or a share of an existing text epoch. Replies
    * whether it made the epoch (`created`) and which devices got a wrap
-   * (`stored`): a commit meant as a new epoch that lands on an epoch someone
-   * else just made reads as a share, so its sender checks `created`.
+   * (`stored`). A share says so (`share: true`); a commit meant as a new
+   * epoch that lands on an epoch someone else just made is dropped with
+   * `created: false`, so its different secret never reaches anyone.
    */
   private commit(connection: Connection, value: unknown): Payload {
-    const { header, wraps } = parseCommit(value);
+    const { header, wraps, share } = parseCommit(value);
     const channel = this.channelOr404(header.channelId);
     this.ownDevice(connection, header.sender, "The commit's sender");
     const sender = this.store.device(header.sender)!;
@@ -811,6 +812,7 @@ export class Hub {
     const latest = this.store.latestEpoch(channel.id);
     const create = header.epoch === latest + 1;
     if (!create && !this.store.hasEpoch(channel.id, header.epoch)) refuse("stale", "Someone else's key won. Fetch the channel's keys and try again.");
+    if (!create && !share) return { created: false, stored: [] };
     const stored = this.store.saveTextCommit(header, wraps, create);
     if (create) {
       const pending = this.textRekeys.get(channel.id);

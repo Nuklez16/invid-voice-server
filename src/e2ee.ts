@@ -97,7 +97,7 @@ export function commitSignedBytes(header: Omit<CommitHeader, "sig">): Buffer {
  * wrap, strictly sorted by device, each with the hash of that wrap. The
  * signature is checked by the caller, who knows the sender's key.
  */
-export function parseCommit(value: unknown): { header: CommitHeader; wraps: Wrap[] } {
+export function parseCommit(value: unknown): { header: CommitHeader; wraps: Wrap[]; share: boolean } {
   const input = object(value, "The commit");
   if (input.scope !== "text" && input.scope !== "voice") refuse("invalid", "A commit's scope is text or voice.");
   if (typeof input.channelId !== "string" || input.channelId.length > 64) refuse("invalid", "The commit names no channel.");
@@ -128,7 +128,7 @@ export function parseCommit(value: unknown): { header: CommitHeader; wraps: Wrap
     pairs: computed,
     sig: b64(input.sig, SIZES.sig, "The commit's signature"),
   };
-  return { header, wraps };
+  return { header, wraps, share: input.share === true };
 }
 
 /** Text sealed by an app: a message (`sealed`) or a channel file record (`meta`). */
