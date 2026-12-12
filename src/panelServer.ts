@@ -8,13 +8,15 @@ import { createServer as createHttps } from "node:https";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { extname, join, normalize, sep } from "node:path";
-import { Attempts, checkPassword, hashPassword, randomToken, sameText } from "./auth.ts";
+import { Attempts, checkPasswordAsync, hashPassword, PANEL_PASSWORD_COST, randomToken, sameText } from "./auth.ts";
 import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./http.ts";
 import { PANEL, type Hub } from "./hub.ts";
 import { log, recentLogs } from "./log.ts";
 import type { Voice } from "./livekit.ts";
+import { CHANNEL_KEYS, SERVER_KEYS } from "./permissions.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
 import type { Certificate } from "./tls.ts";
+import { tlsPolicy } from "./tlsPolicy.ts";
 
 const SESSION_TTL_MS = 12 * 3600_000;
 /** The label of the privilege key made on first start. */
@@ -84,9 +86,25 @@ export function settingsView(store: Store) {
     rtcUdpPort: Number(store.setting("rtcUdpPort")),
     rtcTcpPort: Number(store.setting("rtcTcpPort")),
     maxFileMb: Number(store.setting("maxFileMb")),
+    maxImageMb: Number(store.setting("maxImageMb")),
+    maxVideoMb: Number(store.setting("maxVideoMb")),
+    maxAudioMb: Number(store.setting("maxAudioMb")),
     filesQuotaMb: Number(store.setting("filesQuotaMb")),
+    historyEscrow: store.setting("historyEscrow") === "1",
+    spamMessages: Number(store.setting("spamMessages")),
+    spamMentions: Number(store.setting("spamMentions")),
+    spamAttachments: Number(store.setting("spamAttachments")),
+    spamNewMemberMinutes: Number(store.setting("spamNewMemberMinutes")),
   };
 }
+
+/** The anti-spam settings: what each is called in errors, and its range (0 switches it off). */
+const SPAM_LIMITS = {
+  spamMessages: ["Messages per 10 seconds", 1000],
+  spamMentions: ["Mentions per message", 1000],
+  spamAttachments: ["Attachments per minute", 1000],
+  spamNewMemberMinutes: ["The new member wait", 10_080],
+} as const;
 
 /** Validates and saves settings. Returns which kind of restart they need. */
 export function saveSettings(store: Store, input: Record<string, unknown>): { restart: boolean; renamed: boolean } {
@@ -116,12 +134,29 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
   if (input.panelPassword !== undefined) {
     const password = String(input.panelPassword);
     if (password.length < 10 || password.length > 128) throw new HttpError(400, "invalid", "The panel password must be at least 10 characters.");
-    next.panelPassword = hashPassword(password);
+    next.panelPassword = hashPassword(password, PANEL_PASSWORD_COST);
   }
   if (input.maxFileMb !== undefined) {
     const mb = Number(input.maxFileMb);
     if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", "The file size limit must be between 0 (off) and 4096 MB.");
     next.maxFileMb = String(mb);
+  }
+  for (const [key, label] of [["maxImageMb", "image"], ["maxVideoMb", "video"], ["maxAudioMb", "sound"]] as const) {
+    if (input[key] === undefined) continue;
+    const mb = Number(input[key]);
+    if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", `The ${label} size limit must be between 0 (off) and 4096 MB.`);
+    next[key] = String(mb);
+  }
+  if (input.historyEscrow !== undefined) {
+    const on = input.historyEscrow;
+    if (![true, false, "1", "0", "true", "false"].includes(on as never)) throw new HttpError(400, "invalid", "historyEscrow is on or off.");
+    next.historyEscrow = on === true || on === "1" || on === "true" ? "1" : "0";
+  }
+  for (const [key, [label, max]] of Object.entries(SPAM_LIMITS) as [keyof typeof SPAM_LIMITS, (typeof SPAM_LIMITS)[keyof typeof SPAM_LIMITS]][]) {
+    if (input[key] === undefined) continue;
+    const value = Number(input[key]);
+    if (!Number.isInteger(value) || value < 0 || value > max) throw new HttpError(400, "invalid", `${label} must be between 0 (off) and ${max}.`);
+    next[key] = String(value);
   }
   if (input.filesQuotaMb !== undefined) {
     const mb = Number(input.filesQuotaMb);
@@ -157,7 +192,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb"];
+  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
   let restart = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
     if (store.setting(key) === value) continue;
@@ -170,6 +205,8 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
 export interface PanelServer {
   server: Server;
   url: string;
+  /** Serves a renewed certificate from now on; nothing for the plain-HTTP loopback panel. */
+  setCertificate(certificate: Certificate): void;
   close(): Promise<void>;
 }
 
@@ -179,6 +216,11 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
   const attempts = new Attempts();
   const host = store.setting("panelHost");
   const secure = !isLoopback(host);
+  /**
+   * The first-start privilege key, moved out of the database at setup so it
+   * is not kept at rest. Shown on the Overview until used or the server restarts.
+   */
+  let initialKey = "";
 
   function signedIn(request: IncomingMessage): boolean {
     const token = (request.headers.cookie ?? "").split(";").map((part) => part.trim().split("="))
@@ -219,7 +261,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       online: hub.presence(),
       counts: { members: members.length, admins: members.filter((member) => member.admin).length, channels: store.channels().length, bans: store.bans().length },
       // Shown until someone redeems it.
-      initialKey: store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL && !key.usedAt) ? store.secret("initialPrivilegeKey", () => "") : "",
+      initialKey: store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL && !key.usedAt) ? initialKey || store.peekSecret("initialPrivilegeKey") || "" : "",
+      // Things the operator should act on, such as a certificate that fell back to self-signed.
+      warnings: certificate.problem ? [`Certificate problem: ${certificate.problem}`] : [],
     };
   }
 
@@ -228,7 +272,8 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     const who = remoteAddress(request);
     const reads = method === "GET";
     if (!reads && !sameOrigin(request)) throw new HttpError(403, "forbidden", "Cross-site request refused.");
-    const body = reads || method === "DELETE" ? {} : await readJson(request);
+    // An emoji arrives as base64 in JSON, so its route takes a larger body.
+    const body = reads || method === "DELETE" ? {} : await readJson(request, path === "/emojis" ? 512 * 1024 : undefined);
     const needsSetup = !store.setting("panelPassword");
 
     if (reads && path === "/state") return sendJson(response, 200, { setup: needsSetup, signedIn: !needsSetup && signedIn(request), version: context.version });
@@ -243,7 +288,10 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       }
       if (typeof body.password !== "string") throw new HttpError(400, "invalid", "Choose a panel password.");
       saveSettings(store, { panelPassword: body.password, ...(body.serverName ? { serverName: body.serverName } : {}) });
+      // Neither the setup code nor the first privilege key stays in the database.
       store.clearSecret("setupCode");
+      initialKey = store.peekSecret("initialPrivilegeKey") ?? "";
+      store.clearSecret("initialPrivilegeKey");
       store.audit(PANEL.name, "panel.setup");
       hub.renamed();
       signIn(response);
@@ -252,7 +300,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
 
     if (method === "POST" && path === "/login") {
       if (attempts.blocked(who)) throw new HttpError(429, "slow_down", "Too many failed attempts. Try again in a few minutes.");
-      if (needsSetup || !checkPassword(body.password, store.setting("panelPassword"))) {
+      if (needsSetup || !(await checkPasswordAsync(body.password, store.setting("panelPassword")))) {
         attempts.fail(who);
         throw new HttpError(403, "forbidden", "That password is wrong.");
       }
@@ -295,6 +343,12 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       hub.reorderChannels(PANEL, body.ids);
       return sendJson(response, 200, { ok: true });
     }
+    const overrides = /^\/channels\/([\w-]+)\/overrides$/.exec(path);
+    if (overrides && reads) return sendJson(response, 200, { overrides: store.overrides(overrides[1]) });
+    if (overrides && method === "PUT") {
+      hub.setOverride(PANEL, overrides[1], body.target, body.allow, body.deny);
+      return sendJson(response, 200, { ok: true, overrides: store.overrides(overrides[1]) });
+    }
     const channel = /^\/channels\/([\w-]+)$/.exec(path);
     if (channel && method === "PATCH") return sendJson(response, 200, { ok: true, channel: await hub.updateChannel(PANEL, channel[1], body) });
     if (channel && method === "DELETE") {
@@ -306,19 +360,41 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     if (reads && path === "/members") {
       const online = new Map(hub.presence().map((entry) => [entry.id, entry]));
       return sendJson(response, 200, {
-        members: store.members().map((member) => ({ ...member, online: online.has(member.id), channelId: online.get(member.id)?.channelId ?? null })),
+        members: store.members().map((member) => ({
+          ...member,
+          online: online.has(member.id),
+          channelId: online.get(member.id)?.channelId ?? null,
+          roles: store.memberRoles(member.id),
+          devices: online.get(member.id)?.devices ?? 0,
+        })),
       });
     }
-    const member = /^\/members\/(\d+)\/(admin|kick|ban|mute|move)$/.exec(path);
+    const member = /^\/members\/(\d+)\/(admin|roles|kick|ban|mute|move|timeout)$/.exec(path);
     if (member && method === "POST") {
       const [, id, action] = member;
       if (action === "admin") hub.setAdmin(PANEL, id, Boolean(body.admin));
+      if (action === "roles") hub.setMemberRoles(PANEL, id, body.roleIds);
+      if (action === "timeout") hub.timeout(PANEL, id, body.minutes);
       if (action === "kick") hub.kick(PANEL, id, body.reason);
       if (action === "ban") hub.ban(PANEL, id, body.reason);
       if (action === "mute") await hub.serverMute(PANEL, id, Boolean(body.muted));
       if (action === "move") await hub.move(PANEL, id, body.channelId);
       return sendJson(response, 200, { ok: true });
     }
+    // Roles
+    if (reads && path === "/roles") return sendJson(response, 200, { roles: store.roles(), keys: { server: SERVER_KEYS, channel: CHANNEL_KEYS } });
+    if (method === "POST" && path === "/roles") return sendJson(response, 200, { ok: true, role: hub.createRole(PANEL, body) });
+    if (method === "POST" && path === "/roles/order") {
+      hub.reorderRoles(PANEL, body.roleIds);
+      return sendJson(response, 200, { ok: true });
+    }
+    const role = /^\/roles\/([\w-]+)$/.exec(path);
+    if (role && method === "PATCH") return sendJson(response, 200, { ok: true, role: hub.updateRole(PANEL, role[1], body) });
+    if (role && method === "DELETE") {
+      hub.deleteRole(PANEL, role[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
     if (reads && path === "/bans") return sendJson(response, 200, { bans: store.bans() });
     const ban = /^\/bans\/(\d+)$/.exec(path);
     if (ban && method === "DELETE") {
@@ -340,12 +416,35 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       return sendJson(response, 200, { ok: true });
     }
 
+    // Emoji
+    if (reads && path === "/emojis") return sendJson(response, 200, { emojis: store.emojis() });
+    if (method === "POST" && path === "/emojis") {
+      const data = typeof body.data === "string" ? Buffer.from(body.data, "base64") : Buffer.alloc(0);
+      return sendJson(response, 200, { ok: true, emoji: hub.addEmoji(PANEL, body.name, data) });
+    }
+    const emoji = /^\/emojis\/([\w-]+)$/.exec(path);
+    if (emoji && method === "GET") {
+      const { emoji: found, path: file } = hub.openEmoji(emoji[1]);
+      response.writeHead(200, {
+        "Content-Type": found.type,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=86400",
+      });
+      return void response.end(readFileSync(file));
+    }
+    if (emoji && method === "DELETE") {
+      hub.deleteEmoji(PANEL, emoji[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
     // Settings and logs
     if (reads && path === "/settings") return sendJson(response, 200, { settings: settingsView(store), defaults: DEFAULT_SETTINGS });
     if (method === "PUT" && path === "/settings") {
       const result = saveSettings(store, body);
       store.audit(PANEL.name, "settings.update", Object.keys(body).filter((name) => !/password/i.test(name)).join(", "));
       if (result.renamed) hub.renamed();
+      hub.syncHistory();
       return sendJson(response, 200, { ok: true, restartNeeded: result.restart, settings: settingsView(store) });
     }
     if (reads && path === "/logs") return sendJson(response, 200, { lines: recentLogs(300) });
@@ -395,7 +494,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
   };
 
   const certificate = context.certificate();
-  const server = secure ? createHttps({ cert: certificate.cert, key: certificate.key }, handler) : createHttp(handler);
+  const server = secure ? createHttps({ ...tlsPolicy, cert: certificate.cert, key: certificate.key }, handler) : createHttp(handler);
   const panelPort = Number(store.setting("panelPort"));
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -405,6 +504,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
         server,
         // The address it is bound to; for "every address", one of this machine's.
         url: `${secure ? "https" : "http"}://${isLoopback(host) ? "127.0.0.1" : isWildcard(host) ? addresses()[0] ?? host : host}:${panelPort}`,
+        setCertificate: (next) => {
+          if (secure) (server as ReturnType<typeof createHttps>).setSecureContext({ ...tlsPolicy, cert: next.cert, key: next.key });
+        },
         close: () => new Promise((done) => {
           server.close(() => done());
           server.closeAllConnections();

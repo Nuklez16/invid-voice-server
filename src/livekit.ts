@@ -41,6 +41,21 @@ const RESTART_DELAYS_MS = [1_000, 2_000, 5_000, 15_000, 30_000];
 
 const here = dirname(fileURLToPath(import.meta.url));
 
+/** What one person may publish in a voice channel: from voice.speak, voice.screenshare, the channel's switch and a server mute. */
+export interface Grant {
+  microphone: boolean;
+  screenshare: boolean;
+}
+
+/** LiveKit's publish permissions for a grant. */
+function permission(grant: Grant) {
+  const sources = [
+    ...(grant.microphone ? [TrackSource.MICROPHONE] : []),
+    ...(grant.screenshare ? [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO] : []),
+  ];
+  return { canPublish: sources.length > 0, canPublishData: false, canPublishSources: sources };
+}
+
 export function findBinary(explicit?: string): string {
   const name = process.platform === "win32" ? "livekit-server.exe" : "livekit-server";
   const candidates = [explicit, process.env.LIVEKIT_BINARY, join(here, "..", "bin", name)].filter(Boolean) as string[];
@@ -252,26 +267,15 @@ export class Voice {
     this.webhook = undefined;
   }
 
-  /** Opens the channel's room if needed and returns a token to join it. */
-  async joinToken(channel: Channel, member: { id: number; username: string; serverMuted: boolean }): Promise<string> {
+  /** Opens the channel's room if needed and returns a token to join it, letting them publish what `grant` allows. */
+  async joinToken(channel: Channel, member: { id: number; username: string }, grant: Grant): Promise<string> {
     await this.rooms.createRoom({ name: channel.id, emptyTimeout: 60, departureTimeout: 20 });
     const token = new AccessToken(this.options.apiKey, this.options.apiSecret, {
       identity: String(member.id),
       name: member.username,
       ttl: TOKEN_TTL_SECONDS,
     });
-    token.addGrant({
-      room: channel.id,
-      roomJoin: true,
-      canSubscribe: true,
-      canPublish: !member.serverMuted,
-      canPublishData: false,
-      canUpdateOwnMetadata: false,
-      canPublishSources: [
-        TrackSource.MICROPHONE,
-        ...(channel.screenshare ? [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO] : []),
-      ],
-    });
+    token.addGrant({ room: channel.id, roomJoin: true, canSubscribe: true, canUpdateOwnMetadata: false, ...permission(grant) });
     return token.toJwt();
   }
 
@@ -281,19 +285,11 @@ export class Voice {
     await this.rooms.removeParticipant(room, String(identity)).catch(() => undefined);
   }
 
-  /** Applies a server mute to someone already in a room. */
-  async setCanPublish(channel: Channel, identity: number, allowed: boolean): Promise<void> {
+  /** Applies a change in what someone already in a room may publish (a server mute, a role or channel change). */
+  async setCanPublish(channel: Channel, identity: number, grant: Grant): Promise<void> {
     if (this.state !== "running") return;
     await this.rooms.updateParticipant(channel.id, String(identity), {
-      permission: {
-        canSubscribe: true,
-        canPublish: allowed,
-        canPublishData: false,
-        canPublishSources: [
-          TrackSource.MICROPHONE,
-          ...(channel.screenshare ? [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO] : []),
-        ],
-      },
+      permission: { canSubscribe: true, ...permission(grant) },
     }).catch(() => undefined);
   }
 

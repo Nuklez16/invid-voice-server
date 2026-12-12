@@ -44,15 +44,46 @@ export interface Overview {
   online: Presence[];
   counts: { members: number; admins: number; channels: number; bans: number };
   initialKey: string;
+  /** Things the operator should act on, such as a certificate problem. */
+  warnings: string[];
 }
 
 export interface Channel {
   id: string;
   name: string;
+  /** Voice is joined to talk and has a chat; text is chat only. Fixed once made. */
+  kind: "voice" | "text";
   topic: string;
   bitrate: number;
   screenshare: boolean;
   isDefault: boolean;
+  /** Seconds between one person's messages; 0 is off. */
+  slowmode: number;
+}
+
+export interface Role {
+  id: string;
+  name: string;
+  colour: string | null;
+  /** Higher is higher: everyone is 0, Admin the top. */
+  position: number;
+  permissions: string[];
+  mentionable: boolean;
+  hoist: boolean;
+}
+
+/** The permission keys the server knows, by where they apply. */
+export interface PermissionKeys {
+  server: string[];
+  channel: string[];
+}
+
+export interface Override {
+  channelId: string;
+  /** "everyone" or a role id. */
+  target: string;
+  allow: string[];
+  deny: string[];
 }
 
 export interface Member {
@@ -63,6 +94,11 @@ export interface Member {
   admin: boolean;
   online: boolean;
   channelId: string | null;
+  /** Role ids, not counting everyone. */
+  roles: string[];
+  /** Devices connected now. */
+  devices: number;
+  timeoutUntil: number | null;
 }
 
 export interface Ban {
@@ -98,6 +134,23 @@ export interface Settings {
   rtcTcpPort: number;
   maxFileMb: number;
   filesQuotaMb: number;
+  maxImageMb: number;
+  maxVideoMb: number;
+  maxAudioMb: number;
+  /** The server holds a history device so newcomers read text history straight away. */
+  historyEscrow: boolean;
+  /** Anti-spam; 0 switches each off. */
+  spamMessages: number;
+  spamMentions: number;
+  spamAttachments: number;
+  spamNewMemberMinutes: number;
+}
+
+export interface Emoji {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
 }
 
 export interface LogLine {
