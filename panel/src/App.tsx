@@ -528,6 +528,17 @@ function SettingsTab({ onSignedOut }: TabProps) {
         {form.hasServerPassword && <button type="button" class="button button--sm" disabled={busy} onClick={() => void save({ serverPassword: null })}>Remove server password</button>}
       </Card>
 
+      <Card title="Channel files">
+        <div class="grid">
+          <Field label="Largest file (MB)" hint="People can keep files in each channel. 0 switches file transfer off.">
+            <input class="input" type="number" min={0} max={4096} required {...text("maxFileMb")} />
+          </Field>
+          <Field label="Storage for all files (MB)" hint="Uploads are refused once the server holds this much.">
+            <input class="input" type="number" min={1} required {...text("filesQuotaMb")} />
+          </Field>
+        </div>
+      </Card>
+
       <Card title="Network">
         <p class="muted">Changes here take effect after a restart. Open the app port (TCP) and both media ports in your firewall.</p>
         <div class="grid grid--3">

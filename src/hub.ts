@@ -3,10 +3,15 @@
 // a WebSocket (clientServer.ts) and the web panel calls the same methods
 // (panelServer.ts), so both follow one set of rules.
 
+import { once } from "node:events";
+import { createReadStream, createWriteStream, mkdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { can, checkPassword, randomToken, type Action, type Identity } from "./auth.ts";
 import { log } from "./log.ts";
 import type { Voice, VoiceState } from "./livekit.ts";
-import { ADMIN_ROLE, BITRATES, type Channel, type Member, type Store } from "./store.ts";
+import { ADMIN_ROLE, BITRATES, randomId, type Channel, type ChannelFile, type Member, type Store } from "./store.ts";
 
 export const PROTOCOL = 1;
 const SESSION_TTL_MS = 12 * 3600_000;
@@ -38,7 +43,31 @@ export interface Connection {
   muted: boolean;
   deafened: boolean;
   sent: number[];
+  connectedAt: number;
+  /** When the person last did something: spoke, typed, changed channel. */
+  activeAt: number;
+  /** Round trip to the app in milliseconds, once measured. */
+  ping: number | null;
+  /** What the app last reported about its own media connection. */
+  stats: MediaStats | null;
 }
+
+/** An app's own account of its voice connection. Reported, not measured here. */
+export interface MediaStats {
+  at: number;
+  bytesSent: number;
+  bytesReceived: number;
+  /** Bytes a second over the last interval. */
+  rateSent: number;
+  rateReceived: number;
+  /** Percent of packets lost in each direction over the last interval. */
+  lossSent: number;
+  lossReceived: number;
+  /** What the microphone is encoded at, in bits a second. */
+  voiceBitrate: number;
+}
+
+const FILE_NAME_MAX = 120;
 
 export interface Presence {
   id: number;
@@ -72,6 +101,21 @@ function text(value: unknown, max: number, what: string, required = true): strin
   return clean;
 }
 
+const count = (value: unknown, max: number): number => {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.min(Math.round(number), max) : 0;
+};
+
+/** A file name safe to show and to hand back as a download name. */
+function fileName(value: unknown): string {
+  const base = String(value ?? "").replace(/[\u0000-\u001f\u007f"<>|*?:]/g, "").split(/[\\/]/).pop()!.trim().replace(/^\.+/, "");
+  if (!base) refuse("invalid", "The file needs a name.");
+  if (base.length <= FILE_NAME_MAX) return base;
+  const dot = base.lastIndexOf(".");
+  const extension = dot > 0 && base.length - dot <= 12 ? base.slice(dot) : "";
+  return base.slice(0, FILE_NAME_MAX - extension.length) + extension;
+}
+
 function bitrate(value: unknown): number {
   const number = Math.round(Number(value));
   if (!Number.isFinite(number) || number < BITRATES.min || number > BITRATES.max) {
@@ -88,11 +132,17 @@ export class Hub {
   private readonly store: Store;
   private readonly voice: Voice;
   private readonly version: string;
+  /** Where channel files are kept; file transfer is off without it. */
+  private readonly filesDir: string | undefined;
+  /** Bytes of uploads in flight, counted against the quota. */
+  private incoming = 0;
 
-  constructor(store: Store, voice: Voice, version: string) {
+  constructor(store: Store, voice: Voice, version: string, filesDir?: string) {
     this.store = store;
     this.voice = voice;
     this.version = version;
+    this.filesDir = filesDir;
+    if (filesDir) mkdirSync(filesDir, { recursive: true });
   }
 
   // Views
@@ -209,7 +259,11 @@ export class Hub {
       previous.socket.close(4001, "Connected from somewhere else");
       if (previous.channelId) void this.voice.remove(previous.channelId, member.id);
     }
-    const connection: Connection = { member, socket, channelId: null, muted: false, deafened: false, sent: [] };
+    const now = Date.now();
+    const connection: Connection = {
+      member, socket, channelId: null, muted: false, deafened: false, sent: [],
+      connectedAt: now, activeAt: now, ping: null, stats: null,
+    };
     this.online.set(member.id, connection);
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
@@ -218,7 +272,7 @@ export class Hub {
       channels: this.store.channels(),
       members: this.presence(),
       voice: this.voice.state,
-      limits: { message: MESSAGE_MAX, bitrate: BITRATES },
+      limits: { message: MESSAGE_MAX, bitrate: BITRATES, file: this.fileLimit() },
     });
     this.broadcastPresence();
     log.info("hub", `${member.username} connected`);
@@ -282,7 +336,34 @@ export class Hub {
       memberId: connection.member.id,
       permissions: this.store.permissions(connection.member.id),
     };
+    // Anything the person does counts as activity, bar the app's own reports.
+    if (request.op !== "stats.report" && request.op !== "member.info" && request.op !== "files.list") connection.activeAt = Date.now();
     switch (request.op) {
+      case "activity":
+        return {};
+      case "stats.report": {
+        const percent = (value: unknown) => Math.min(Number(value) > 0 ? Number(value) : 0, 100);
+        connection.stats = {
+          at: Date.now(),
+          bytesSent: count(request.bytesSent, 1e13),
+          bytesReceived: count(request.bytesReceived, 1e13),
+          rateSent: count(request.rateSent, 1e9),
+          rateReceived: count(request.rateReceived, 1e9),
+          lossSent: percent(request.lossSent),
+          lossReceived: percent(request.lossReceived),
+          voiceBitrate: count(request.voiceBitrate, 1e7),
+        };
+        return {};
+      }
+      case "member.info":
+        return { info: this.memberInfo(request.userId) };
+      case "files.list": {
+        const channel = this.channelOr404(request.channelId);
+        return { files: this.store.files(channel.id), limit: this.fileLimit() };
+      }
+      case "file.delete":
+        this.deleteFile(actor, request.fileId);
+        return {};
       case "channel.join": {
         const channel = this.channelOr404(request.channelId);
         return { channelId: channel.id, token: await this.place(connection, channel) };
@@ -418,6 +499,7 @@ export class Hub {
     this.require(actor, "channel.manage");
     const channel = this.channelOr404(id);
     if (channel.isDefault) refuse("invalid", "The default channel can't be deleted. Make another channel the default first.");
+    for (const file of this.store.files(channel.id)) this.removeFile(file);
     this.store.deleteChannel(channel.id);
     this.store.audit(actor.name, "channel.delete", channel.name);
     for (const connection of this.online.values()) {
@@ -501,6 +583,124 @@ export class Hub {
     this.store.audit(actor.name, admin ? "role.grant" : "role.revoke", `${member.username}: admin`);
     this.refresh(member.id);
     this.broadcastPresence();
+  }
+
+  // Client info
+
+  /** What a person sees when they ask about someone on the server. */
+  memberInfo(userId: unknown) {
+    const member = this.memberOr404(userId);
+    const connection = this.online.get(member.id) ?? refuse("not_found", `${member.username} is not connected.`);
+    const now = Date.now();
+    // Figures older than this are from a media connection that has ended.
+    const stats = connection.stats && now - connection.stats.at < 15_000 && connection.channelId ? connection.stats : null;
+    return {
+      id: member.id,
+      username: member.username,
+      admin: member.admin,
+      channelId: connection.channelId,
+      connectedMs: now - connection.connectedAt,
+      idleMs: now - connection.activeAt,
+      ping: connection.ping,
+      stats,
+    };
+  }
+
+  /** The measured round trip of a connection's last ping. */
+  pinged(connection: Connection, milliseconds: number): void {
+    connection.ping = Math.max(0, Math.round(milliseconds));
+  }
+
+  // Channel files
+
+  private fileLimit(): { maxBytes: number; enabled: boolean } {
+    const maxBytes = Number(this.store.setting("maxFileMb")) * 1024 * 1024;
+    return { maxBytes, enabled: Boolean(this.filesDir) && maxBytes > 0 };
+  }
+
+  /** The connected person a session token belongs to. */
+  sessionConnection(token: unknown): Connection {
+    const session = typeof token === "string" ? this.sessions.get(token) : undefined;
+    const connection = session && session.expiresAt > Date.now() ? this.online.get(session.memberId) : undefined;
+    return connection ?? refuse("signed_out", "Connect to the server first.");
+  }
+
+  /** Stores an upload from `body`, which must deliver exactly `size` bytes. */
+  async addFile(connection: Connection, channelId: unknown, name: unknown, size: number, body: Readable): Promise<ChannelFile> {
+    const limit = this.fileLimit();
+    if (!limit.enabled || !this.filesDir) refuse("files_off", "File transfer is switched off on this server.");
+    const channel = this.channelOr404(channelId);
+    const clean = fileName(name);
+    if (!Number.isInteger(size) || size <= 0) refuse("invalid", "The file is empty.");
+    if (size > limit.maxBytes) refuse("too_large", `Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
+    const quota = Number(this.store.setting("filesQuotaMb")) * 1024 * 1024;
+    if (this.store.filesSize() + this.incoming + size > quota) refuse("full", "This server's file storage is full. Ask an admin to remove some files.");
+
+    const id = randomId(20);
+    const path = join(this.filesDir!, id);
+    this.incoming += size;
+    let received = 0;
+    const out = createWriteStream(path, { mode: 0o600 });
+    try {
+      await pipeline(body, async function* (source: AsyncIterable<Buffer>) {
+        for await (const chunk of source) {
+          received += chunk.length;
+          if (received > size) throw new Refusal("invalid", "The upload was larger than it said.");
+          yield chunk;
+        }
+      }, out);
+      if (received !== size) throw new Refusal("invalid", "The upload was cut short.");
+    } catch (failure) {
+      // The file may not have been opened yet; remove it only once it is closed,
+      // or it would be created after the removal and left behind.
+      if (!out.closed) await once(out, "close").catch(() => undefined);
+      rmSync(path, { force: true });
+      throw failure instanceof Refusal ? failure : new Refusal("invalid", "The upload was cut short.");
+    } finally {
+      this.incoming -= size;
+    }
+    // The channel may have been deleted while the bytes arrived.
+    if (!this.store.channel(channel.id)) {
+      rmSync(path, { force: true });
+      refuse("not_found", "That channel no longer exists.");
+    }
+    const file: ChannelFile = {
+      id, channelId: channel.id, name: clean, size,
+      uploader: { id: connection.member.id, username: connection.member.username },
+      createdAt: Date.now(),
+    };
+    this.store.addFile(file);
+    connection.activeAt = Date.now();
+    this.broadcast("files", { channelId: channel.id });
+    log.info("hub", `${connection.member.username} uploaded ${clean} (${size} bytes) to ${channel.name}`);
+    return file;
+  }
+
+  /** A stored file ready to send. */
+  openFile(fileId: unknown): { file: ChannelFile; stream: Readable } {
+    const file = (typeof fileId === "string" && this.filesDir ? this.store.file(fileId) : undefined) ?? refuse("not_found", "That file no longer exists.");
+    const path = join(this.filesDir!, file.id);
+    try {
+      if (statSync(path).size !== file.size) throw new Error("size");
+    } catch {
+      return refuse("not_found", "That file no longer exists.");
+    }
+    return { file, stream: createReadStream(path) };
+  }
+
+  deleteFile(actor: Actor, fileId: unknown): void {
+    const file = (typeof fileId === "string" ? this.store.file(fileId) : undefined) ?? refuse("not_found", "That file no longer exists.");
+    if (file.uploader.id !== actor.memberId) {
+      this.require(actor, "file.manage");
+      this.store.audit(actor.name, "file.delete", `${file.name} from ${file.uploader.username}`);
+    }
+    this.removeFile(file);
+    this.broadcast("files", { channelId: file.channelId });
+  }
+
+  private removeFile(file: ChannelFile): void {
+    this.store.deleteFile(file.id);
+    if (this.filesDir) rmSync(join(this.filesDir, file.id), { force: true });
   }
 
   /** The server's name changed in the panel. */

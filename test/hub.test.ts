@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as joinPath } from "node:path";
+import { Readable } from "node:stream";
 import { test } from "node:test";
 import { hashPassword } from "../src/auth.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
@@ -26,10 +30,10 @@ function fakeVoice() {
   return { voice: voice as unknown as Voice, calls, set: (state: VoiceState) => { voice.state = state; } };
 }
 
-function setup() {
+function setup(filesDir?: string) {
   const store = new Store(":memory:");
   const { voice, calls, set } = fakeVoice();
-  const hub = new Hub(store, voice, "test");
+  const hub = new Hub(store, voice, "test", filesDir);
   const join = (id: number, username: string) => {
     const frames: Frame[] = [];
     const closed: number[] = [];
@@ -239,4 +243,98 @@ test("a server password and the user limit gate new sessions; the panel acts as 
   assert.equal(again.events("channels").at(-1)!.channels.at(-1).id, channel.id);
   hub.setAdmin(PANEL, 1, true);
   assert.equal(again.events("me").at(-1)!.me.admin, true);
+});
+
+test("client info shows connection time, idle time, ping and the app's own media figures", async () => {
+  const { hub, join, refused } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const lobby = ana.events("hello")[0].channels[0].id;
+
+  let { info } = await ana.ask({ op: "member.info", userId: 2 }) as Frame;
+  assert.equal(info.username, "ben");
+  assert.equal(info.ping, null);
+  assert.equal(info.stats, null);
+  assert.equal(info.channelId, null);
+  assert.ok(info.connectedMs >= 0 && info.idleMs >= 0);
+
+  hub.pinged(ben.connection, 23.6);
+  await ben.ask({ op: "channel.join", channelId: lobby });
+  await ben.ask({ op: "stats.report", bytesSent: 5000, bytesReceived: 9000, rateSent: 800, rateReceived: 1200, lossSent: 0.5, lossReceived: 250, voiceBitrate: 96000 });
+  ({ info } = await ana.ask({ op: "member.info", userId: 2 }) as Frame);
+  assert.equal(info.ping, 24);
+  assert.equal(info.channelId, lobby);
+  assert.equal(info.stats.bytesSent, 5000);
+  assert.equal(info.stats.rateReceived, 1200);
+  assert.equal(info.stats.lossReceived, 100, "a loss is a percentage");
+  assert.equal(info.stats.voiceBitrate, 96000);
+
+  // Reports are the app's housekeeping; only what the person does resets idle.
+  ben.connection.activeAt -= 60_000;
+  await ben.ask({ op: "stats.report" });
+  assert.ok(((await ana.ask({ op: "member.info", userId: 2 })) as Frame).info.idleMs >= 60_000);
+  await ben.ask({ op: "activity" });
+  assert.ok(((await ana.ask({ op: "member.info", userId: 2 })) as Frame).info.idleMs < 5_000);
+
+  hub.detach(ben.connection);
+  await refused(ana.ask({ op: "member.info", userId: 2 }), "not_found");
+});
+
+test("channel files: upload, list, limits, and who may delete", async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-files-"));
+  try {
+    const { store, hub, join, refused } = setup(dir);
+    const ana = join(1, "ana");
+    const ben = join(2, "ben");
+    const lobby = ana.events("hello")[0].channels[0].id;
+    assert.equal(ana.events("hello")[0].limits.file.enabled, true);
+    const upload = (who: typeof ana, name: string, body: string, size = Buffer.byteLength(body), channelId: string = lobby) =>
+      hub.addFile(who.connection, channelId, name, size, Readable.from([Buffer.from(body)]));
+
+    const file = await upload(ana, "..\\..\\secret/../demo: round 14?.dem", "demo bytes");
+    assert.equal(file.name, "demo round 14.dem", "a name is only ever a name");
+    assert.equal(ben.events("files").at(-1)!.channelId, lobby);
+    const listed = await ben.ask({ op: "files.list", channelId: lobby }) as Frame;
+    assert.deepEqual(listed.files.map((item: Frame) => [item.name, item.size, item.uploader.username]), [["demo round 14.dem", 10, "ana"]]);
+    assert.deepEqual(readdirSync(dir), [file.id], "stored by id, not by name");
+
+    const opened = hub.openFile(file.id);
+    let read = "";
+    for await (const chunk of opened.stream) read += chunk;
+    assert.equal(read, "demo bytes");
+    assert.equal(hub.sessionConnection(ben.token), ben.connection);
+    assert.throws(() => hub.sessionConnection("nope"), (error) => error instanceof Refusal && error.code === "signed_out");
+    assert.throws(() => hub.openFile("../voice.db"), (error) => error instanceof Refusal && error.code === "not_found");
+
+    // A body that does not match its stated size leaves nothing behind.
+    await refused(upload(ben, "short.bin", "abc", 10), "invalid");
+    await refused(upload(ben, "long.bin", "abcdefghij", 3), "invalid");
+    await refused(upload(ben, "empty.bin", "", 0), "invalid");
+    await refused(upload(ben, "x.bin", "abc", 3, "nope"), "not_found");
+    assert.deepEqual(readdirSync(dir), [file.id]);
+
+    store.setSetting("maxFileMb", "1");
+    await refused(upload(ben, "big.bin", "abc", 2 * 1024 * 1024), "too_large");
+    store.setSetting("filesQuotaMb", "1");
+    await refused(upload(ben, "over.bin", "abc", 1024 * 1024), "full");
+
+    // Only the uploader or an admin deletes.
+    await refused(ben.ask({ op: "file.delete", fileId: file.id }), "forbidden");
+    hub.setAdmin(PANEL, 2, true);
+    await ben.ask({ op: "file.delete", fileId: file.id });
+    assert.deepEqual(readdirSync(dir), []);
+    assert.deepEqual((await ana.ask({ op: "files.list", channelId: lobby }) as Frame).files, []);
+
+    // A deleted channel takes its files with it.
+    const channel = hub.createChannel(PANEL, { name: "Demos" });
+    const kept = await upload(ana, "a.txt", "hello", 5, channel.id);
+    assert.ok(existsSync(joinPath(dir, kept.id)));
+    await hub.deleteChannel(PANEL, channel.id);
+    assert.deepEqual(readdirSync(dir), []);
+
+    store.setSetting("maxFileMb", "0");
+    await refused(upload(ana, "off.txt", "hello"), "files_off");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

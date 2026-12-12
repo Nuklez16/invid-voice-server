@@ -60,7 +60,7 @@ export class App {
       joined: (room, identity) => this.hub.mediaJoined(room, identity),
       state: (state) => this.hub.voiceChanged(state),
     });
-    this.hub = new Hub(store, this.voice, VERSION);
+    this.hub = new Hub(store, this.voice, VERSION, join(dataDir, "files"));
 
     await this.loadCertificate();
     this.client = await startClientServer({

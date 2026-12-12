@@ -62,6 +62,16 @@ export interface AuditEntry {
   detail: string;
 }
 
+/** A file kept in a channel for the people on the server. */
+export interface ChannelFile {
+  id: string;
+  channelId: string;
+  name: string;
+  size: number;
+  uploader: { id: number; username: string };
+  createdAt: number;
+}
+
 export const BITRATES = { min: 16_000, default: 64_000, max: 128_000 };
 export const ADMIN_ROLE = "admin";
 
@@ -89,6 +99,10 @@ export const DEFAULT_SETTINGS = {
   rtcTcpPort: "7881",
   /** Whether the voice service should be running; survives a restart. */
   voiceEnabled: "1",
+  /** The largest file a channel accepts, in MB; 0 turns file transfer off. */
+  maxFileMb: "100",
+  /** How much all channel files together may take, in MB. */
+  filesQuotaMb: "2048",
 };
 export type SettingKey = keyof typeof DEFAULT_SETTINGS;
 
@@ -156,6 +170,17 @@ const SCHEMA = [
      detail TEXT NOT NULL DEFAULT ''
    ) STRICT;
    INSERT INTO roles (id, name, permissions) VALUES ('admin', 'Admin', '["*"]');`,
+  // Channel files. The bytes are on disk under the data folder, by id.
+  `CREATE TABLE files (
+     id TEXT PRIMARY KEY,
+     channel_id TEXT NOT NULL,
+     name TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     uploader_id INTEGER NOT NULL,
+     uploader_name TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   ) STRICT;
+   CREATE INDEX files_channel ON files (channel_id, created_at);`,
 ];
 
 const ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -170,6 +195,17 @@ export function randomId(length: number): string {
 const hashKey = (key: string) => createHash("sha256").update(key.trim()).digest("hex");
 
 type Row = Record<string, unknown>;
+
+function toFile(row: Row): ChannelFile {
+  return {
+    id: String(row.id),
+    channelId: String(row.channel_id),
+    name: String(row.name),
+    size: Number(row.size),
+    uploader: { id: Number(row.uploader_id), username: String(row.uploader_name) },
+    createdAt: Number(row.created_at),
+  };
+}
 
 function toChannel(row: Row): Channel {
   return {
@@ -341,6 +377,33 @@ export class Store {
   /** Deletes a channel and its text. The default channel stays. */
   deleteChannel(id: string): boolean {
     return this.run("DELETE FROM channels WHERE id = ? AND is_default = 0", id).changes > 0;
+  }
+
+  // Channel files
+
+  files(channelId: string): ChannelFile[] {
+    return this.all("SELECT * FROM files WHERE channel_id = ? ORDER BY created_at DESC, id", channelId).map(toFile);
+  }
+
+  file(id: string): ChannelFile | undefined {
+    const row = this.one("SELECT * FROM files WHERE id = ?", id);
+    return row ? toFile(row) : undefined;
+  }
+
+  /** Bytes held across every channel. */
+  filesSize(): number {
+    return Number(this.one("SELECT COALESCE(SUM(size), 0) AS total FROM files")?.total ?? 0);
+  }
+
+  addFile(file: ChannelFile): void {
+    this.run(
+      "INSERT INTO files (id, channel_id, name, size, uploader_id, uploader_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      file.id, file.channelId, file.name, file.size, file.uploader.id, file.uploader.username, file.createdAt,
+    );
+  }
+
+  deleteFile(id: string): void {
+    this.run("DELETE FROM files WHERE id = ?", id);
   }
 
   /** `ids` in their new order; channels left out keep their place after them. */

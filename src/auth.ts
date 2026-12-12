@@ -179,7 +179,8 @@ export type Action =
   | "member.mute"
   | "member.ban"
   | "role.grant"
-  | "message.moderate";
+  | "message.moderate"
+  | "file.manage";
 
 export function can(permissions: string[], action: Action): boolean {
   return permissions.includes("*") || permissions.includes(action);

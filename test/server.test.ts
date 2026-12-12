@@ -79,7 +79,7 @@ async function connect(user: { id: number; name: string }) {
     return next((frame) => frame.re === id);
   };
   const hello = await next((frame) => frame.event === "hello");
-  return { socket, frames, next, ask, hello };
+  return { socket, frames, next, ask, hello, token: session.body.token as string };
 }
 
 before(async () => {
@@ -160,6 +160,52 @@ test("two people connect, join a channel, reach LiveKit through /rtc and chat", 
 
   const denied = await ben.ask({ op: "channel.create", name: "Mine" });
   assert.deepEqual([denied.ok, denied.error], [false, "forbidden"]);
+  ana.socket.close();
+  ben.socket.close();
+});
+
+test("a channel file uploads and downloads over HTTP with a session, and the ping is measured", { skip }, async () => {
+  const ana = await connect({ id: 1, name: "ana" });
+  const ben = await connect({ id: 2, name: "ben" });
+  const lobby = ana.hello.channels[0].id;
+  const bytes = Buffer.from("round 14 onwards is the bit to watch\n".repeat(2000));
+  const send = (token: string, body: Buffer, length = body.length) => request(
+    `${client}/api/files?token=${token}&channel=${lobby}&name=${encodeURIComponent("tuesday demo.txt")}`,
+    { method: "POST", body, headers: { "Content-Length": String(length), "Content-Type": "application/octet-stream" }, dispatcher: insecure },
+  );
+
+  const refusedUpload = await send("not-a-session", bytes);
+  assert.equal(refusedUpload.status, 401);
+  await refusedUpload.arrayBuffer();
+
+  const stored = await send(ana.token, bytes);
+  const answer = await stored.json() as Frame;
+  assert.equal(stored.status, 200, JSON.stringify(answer));
+  assert.equal(answer.file.size, bytes.length);
+  await ben.next((frame) => frame.event === "files" && frame.channelId === lobby);
+  const listed = await ben.ask({ op: "files.list", channelId: lobby });
+  assert.equal(listed.files[0].name, "tuesday demo.txt");
+
+  const download = await request(`${client}/api/files/${answer.file.id}?token=${ben.token}`, { dispatcher: insecure });
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-type"), "application/octet-stream");
+  assert.match(String(download.headers.get("content-disposition")), /^attachment; filename\*=UTF-8''tuesday%20demo\.txt$/);
+  assert.ok(Buffer.from(await download.arrayBuffer()).equals(bytes));
+
+  const noSession = await request(`${client}/api/files/${answer.file.id}`, { dispatcher: insecure });
+  assert.equal(noSession.status, 401);
+  await noSession.arrayBuffer();
+
+  // The WebSocket ping gives client info its ping.
+  let info: Frame = {};
+  for (let attempt = 0; attempt < 40 && typeof info.ping !== "number"; attempt += 1) {
+    await new Promise((done) => setTimeout(done, 50));
+    ({ info } = await ana.ask({ op: "member.info", userId: 2 }));
+  }
+  assert.equal(typeof info.ping, "number");
+  assert.equal(info.username, "ben");
+
+  assert.equal((await ana.ask({ op: "file.delete", fileId: answer.file.id })).ok, true);
   ana.socket.close();
   ben.socket.close();
 });
