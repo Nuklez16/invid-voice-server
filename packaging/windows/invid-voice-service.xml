@@ -1,0 +1,20 @@
+<!-- The Windows service, run by WinSW (invid-voice-service.exe beside this file). -->
+<service>
+  <id>InvidVoiceServer</id>
+  <name>Invid Voice Server</name>
+  <description>Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing.</description>
+  <executable>%BASE%\node.exe</executable>
+  <arguments>"%BASE%\app\src\main.ts"</arguments>
+  <workingdirectory>%BASE%</workingdirectory>
+  <env name="INVID_VOICE_DATA" value="%ProgramData%\InvidVoice" />
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <onfailure action="restart" delay="10 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>20 sec</stoptimeout>
+  <logpath>%ProgramData%\InvidVoice\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

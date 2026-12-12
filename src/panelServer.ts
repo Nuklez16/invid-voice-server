@@ -1,0 +1,401 @@
+// The web panel: first-run setup, then a signed-in operator can start and
+// stop voice, manage channels, people, bans, privilege keys and settings.
+// It listens on its own port: plain HTTP on the loopback, TLS when exposed.
+
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer as createHttp, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttps } from "node:https";
+import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
+import { extname, join, normalize, sep } from "node:path";
+import { Attempts, checkPassword, hashPassword, randomToken, sameText } from "./auth.ts";
+import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./http.ts";
+import { PANEL, type Hub } from "./hub.ts";
+import { log, recentLogs } from "./log.ts";
+import type { Voice } from "./livekit.ts";
+import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
+import type { Certificate } from "./tls.ts";
+
+const SESSION_TTL_MS = 12 * 3600_000;
+/** The label of the privilege key made on first start. */
+export const FIRST_KEY_LABEL = "First start";
+const COOKIE = "invid_voice_panel";
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+};
+const SECURITY_HEADERS = {
+  "Content-Security-Policy": "default-src 'self'; img-src 'self' data: https://invid.au; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
+export interface PanelContext {
+  store: Store;
+  hub: Hub;
+  voice: Voice;
+  version: string;
+  /** Built panel files (panel/dist). */
+  assets: string;
+  certificate: () => Certificate & { problem: string };
+  /** Restarts the whole server in place, to apply ports and certificates. */
+  restart: () => void;
+}
+
+export const isLoopback = (host: string) => host === "localhost" || host === "::1" || host.startsWith("127.");
+
+function addresses(): string[] {
+  const found: string[] = [];
+  for (const list of Object.values(networkInterfaces())) {
+    for (const address of list ?? []) {
+      if (!address.internal && address.family === "IPv4") found.push(address.address);
+    }
+  }
+  return found;
+}
+
+function port(value: unknown, what: string): string {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1 || number > 65535) throw new HttpError(400, "invalid", `${what} must be a port between 1 and 65535.`);
+  return String(number);
+}
+
+/** Settings the panel may read back. Password hashes never leave the server. */
+export function settingsView(store: Store) {
+  return {
+    serverName: store.setting("serverName"),
+    hasServerPassword: Boolean(store.setting("serverPassword")),
+    maxUsers: Number(store.setting("maxUsers")),
+    clientPort: Number(store.setting("clientPort")),
+    panelPort: Number(store.setting("panelPort")),
+    panelHost: store.setting("panelHost"),
+    tlsMode: store.setting("tlsMode"),
+    domain: store.setting("domain"),
+    acmeEmail: store.setting("acmeEmail"),
+    certFile: store.setting("certFile"),
+    keyFile: store.setting("keyFile"),
+    publicIp: store.setting("publicIp"),
+    rtcUdpPort: Number(store.setting("rtcUdpPort")),
+    rtcTcpPort: Number(store.setting("rtcTcpPort")),
+  };
+}
+
+/** Validates and saves settings. Returns which kind of restart they need. */
+export function saveSettings(store: Store, input: Record<string, unknown>): { restart: boolean; renamed: boolean } {
+  const next: Partial<Record<SettingKey, string>> = {};
+  const string = (key: SettingKey, max: number) => {
+    if (input[key] === undefined) return;
+    const value = String(input[key]).trim();
+    if (value.length > max) throw new HttpError(400, "invalid", `${key} is too long.`);
+    next[key] = value;
+  };
+  if (input.serverName !== undefined) {
+    const name = String(input.serverName).trim();
+    if (!name || name.length > 60) throw new HttpError(400, "invalid", "The server name must be 1 to 60 characters.");
+    next.serverName = name;
+  }
+  if (input.maxUsers !== undefined) {
+    const max = Number(input.maxUsers);
+    if (!Number.isInteger(max) || max < 1 || max > 1000) throw new HttpError(400, "invalid", "The user limit must be between 1 and 1000.");
+    next.maxUsers = String(max);
+  }
+  // null or "" removes the password; a string sets it; undefined leaves it.
+  if (input.serverPassword !== undefined) {
+    const password = input.serverPassword === null ? "" : String(input.serverPassword);
+    if (password.length > 128) throw new HttpError(400, "invalid", "That password is too long.");
+    next.serverPassword = password ? hashPassword(password) : "";
+  }
+  if (input.panelPassword !== undefined) {
+    const password = String(input.panelPassword);
+    if (password.length < 10 || password.length > 128) throw new HttpError(400, "invalid", "The panel password must be at least 10 characters.");
+    next.panelPassword = hashPassword(password);
+  }
+  for (const key of ["clientPort", "panelPort", "rtcUdpPort", "rtcTcpPort"] as const) {
+    if (input[key] !== undefined) next[key] = port(input[key], key);
+  }
+  if (input.panelHost !== undefined) {
+    const host = String(input.panelHost).trim();
+    if (!isIP(host)) throw new HttpError(400, "invalid", "The panel address must be an IP address, such as 127.0.0.1 or 0.0.0.0.");
+    next.panelHost = host;
+  }
+  if (input.tlsMode !== undefined) {
+    if (!["self-signed", "acme", "files"].includes(String(input.tlsMode))) throw new HttpError(400, "invalid", "Unknown certificate mode.");
+    next.tlsMode = String(input.tlsMode);
+  }
+  if (input.domain !== undefined) {
+    const domain = String(input.domain).trim().toLowerCase();
+    if (domain && !/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(domain)) throw new HttpError(400, "invalid", "That domain does not look right.");
+    next.domain = domain;
+  }
+  if (input.publicIp !== undefined) {
+    const ip = String(input.publicIp).trim();
+    if (ip && !isIP(ip)) throw new HttpError(400, "invalid", "The public address must be an IP address, or empty to detect it.");
+    next.publicIp = ip;
+  }
+  string("acmeEmail", 200);
+  string("certFile", 500);
+  string("keyFile", 500);
+  if ((next.tlsMode ?? store.setting("tlsMode")) === "acme" && !(next.domain ?? store.setting("domain"))) {
+    throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
+  }
+
+  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword"];
+  let restart = false;
+  for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
+    if (store.setting(key) === value) continue;
+    store.setSetting(key, value);
+    if (!live.includes(key)) restart = true;
+  }
+  return { restart, renamed: next.serverName !== undefined };
+}
+
+export interface PanelServer {
+  server: Server;
+  url: string;
+  close(): Promise<void>;
+}
+
+export function startPanelServer(context: PanelContext): Promise<PanelServer> {
+  const { store, hub, voice } = context;
+  const sessions = new Map<string, number>();
+  const attempts = new Attempts();
+  const host = store.setting("panelHost");
+  const secure = !isLoopback(host);
+
+  function signedIn(request: IncomingMessage): boolean {
+    const token = (request.headers.cookie ?? "").split(";").map((part) => part.trim().split("="))
+      .find(([name]) => name === COOKIE)?.[1];
+    const expiresAt = token ? sessions.get(token) : undefined;
+    return Boolean(expiresAt && expiresAt > Date.now());
+  }
+
+  function signIn(response: ServerResponse): void {
+    const token = randomToken();
+    sessions.set(token, Date.now() + SESSION_TTL_MS);
+    response.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${secure ? "; Secure" : ""}`);
+  }
+
+  /** A page on another site must not be able to drive the panel. */
+  function sameOrigin(request: IncomingMessage): boolean {
+    const origin = request.headers.origin;
+    if (!origin) return true;
+    try {
+      return new URL(origin).host === request.headers.host;
+    } catch {
+      return false;
+    }
+  }
+
+  function overview() {
+    const certificate = context.certificate();
+    const members = store.members();
+    return {
+      server: { id: store.serverId, name: store.setting("serverName"), version: context.version },
+      voice: { state: voice.state, startedAt: voice.startedAt, lastError: voice.lastError, enabled: store.setting("voiceEnabled") === "1" },
+      tls: { mode: certificate.mode, fingerprint: certificate.fingerprint, expiresAt: certificate.expiresAt, problem: certificate.problem },
+      connect: {
+        port: Number(store.setting("clientPort")),
+        domain: store.setting("tlsMode") === "self-signed" ? "" : store.setting("domain"),
+        addresses: [store.setting("publicIp"), ...addresses()].filter(Boolean),
+      },
+      online: hub.presence(),
+      counts: { members: members.length, admins: members.filter((member) => member.admin).length, channels: store.channels().length, bans: store.bans().length },
+      // Shown until someone redeems it.
+      initialKey: store.privilegeKeys().some((key) => key.label === FIRST_KEY_LABEL && !key.usedAt) ? store.secret("initialPrivilegeKey", () => "") : "",
+    };
+  }
+
+  async function api(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+    const method = request.method ?? "GET";
+    const who = remoteAddress(request);
+    const reads = method === "GET";
+    if (!reads && !sameOrigin(request)) throw new HttpError(403, "forbidden", "Cross-site request refused.");
+    const body = reads || method === "DELETE" ? {} : await readJson(request);
+    const needsSetup = !store.setting("panelPassword");
+
+    if (reads && path === "/state") return sendJson(response, 200, { setup: needsSetup, signedIn: !needsSetup && signedIn(request), version: context.version });
+
+    if (method === "POST" && path === "/setup") {
+      if (!needsSetup) throw new HttpError(409, "invalid", "This server is already set up.");
+      if (attempts.blocked(who)) throw new HttpError(429, "slow_down", "Too many failed attempts. Try again in a few minutes.");
+      const code = store.secret("setupCode", () => randomToken(9));
+      if (typeof body.code !== "string" || !sameText(body.code.trim(), code)) {
+        attempts.fail(who);
+        throw new HttpError(403, "forbidden", "That setup code is wrong. It is printed in the server's log on first start.");
+      }
+      if (typeof body.password !== "string") throw new HttpError(400, "invalid", "Choose a panel password.");
+      saveSettings(store, { panelPassword: body.password, ...(body.serverName ? { serverName: body.serverName } : {}) });
+      store.clearSecret("setupCode");
+      store.audit(PANEL.name, "panel.setup");
+      hub.renamed();
+      signIn(response);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    if (method === "POST" && path === "/login") {
+      if (attempts.blocked(who)) throw new HttpError(429, "slow_down", "Too many failed attempts. Try again in a few minutes.");
+      if (needsSetup || !checkPassword(body.password, store.setting("panelPassword"))) {
+        attempts.fail(who);
+        throw new HttpError(403, "forbidden", "That password is wrong.");
+      }
+      attempts.clear(who);
+      signIn(response);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    if (!signedIn(request)) throw new HttpError(401, "signed_out", "Sign in to the panel.");
+
+    if (method === "POST" && path === "/logout") {
+      sessions.clear();
+      response.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    if (reads && path === "/overview") return sendJson(response, 200, overview());
+
+    if (method === "POST" && path === "/voice") {
+      const action = body.action;
+      if (action !== "start" && action !== "stop" && action !== "restart") throw new HttpError(400, "invalid", "Unknown action.");
+      store.setSetting("voiceEnabled", action === "stop" ? "0" : "1");
+      store.audit(PANEL.name, `voice.${action}`);
+      log.info("panel", `Voice service: ${action}`);
+      await voice[action]();
+      return sendJson(response, 200, { ok: true, voice: { state: voice.state, lastError: voice.lastError } });
+    }
+
+    if (method === "POST" && path === "/restart") {
+      store.audit(PANEL.name, "server.restart");
+      sendJson(response, 200, { ok: true });
+      setTimeout(context.restart, 200);
+      return;
+    }
+
+    // Channels
+    if (reads && path === "/channels") return sendJson(response, 200, { channels: store.channels(), bitrates: BITRATES });
+    if (method === "POST" && path === "/channels") return sendJson(response, 200, { ok: true, channel: hub.createChannel(PANEL, body) });
+    if (method === "POST" && path === "/channels/order") {
+      hub.reorderChannels(PANEL, body.ids);
+      return sendJson(response, 200, { ok: true });
+    }
+    const channel = /^\/channels\/([\w-]+)$/.exec(path);
+    if (channel && method === "PATCH") return sendJson(response, 200, { ok: true, channel: await hub.updateChannel(PANEL, channel[1], body) });
+    if (channel && method === "DELETE") {
+      await hub.deleteChannel(PANEL, channel[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    // People
+    if (reads && path === "/members") {
+      const online = new Map(hub.presence().map((entry) => [entry.id, entry]));
+      return sendJson(response, 200, {
+        members: store.members().map((member) => ({ ...member, online: online.has(member.id), channelId: online.get(member.id)?.channelId ?? null })),
+      });
+    }
+    const member = /^\/members\/(\d+)\/(admin|kick|ban|mute|move)$/.exec(path);
+    if (member && method === "POST") {
+      const [, id, action] = member;
+      if (action === "admin") hub.setAdmin(PANEL, id, Boolean(body.admin));
+      if (action === "kick") hub.kick(PANEL, id, body.reason);
+      if (action === "ban") hub.ban(PANEL, id, body.reason);
+      if (action === "mute") await hub.serverMute(PANEL, id, Boolean(body.muted));
+      if (action === "move") await hub.move(PANEL, id, body.channelId);
+      return sendJson(response, 200, { ok: true });
+    }
+    if (reads && path === "/bans") return sendJson(response, 200, { bans: store.bans() });
+    const ban = /^\/bans\/(\d+)$/.exec(path);
+    if (ban && method === "DELETE") {
+      hub.unban(PANEL, ban[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    // Privilege keys
+    if (reads && path === "/keys") return sendJson(response, 200, { keys: store.privilegeKeys() });
+    if (method === "POST" && path === "/keys") {
+      const label = typeof body.label === "string" ? body.label.trim().slice(0, 60) : "";
+      const made = store.createPrivilegeKey(label);
+      store.audit(PANEL.name, "key.create", label);
+      return sendJson(response, 200, { ok: true, ...made });
+    }
+    const key = /^\/keys\/([\w-]+)$/.exec(path);
+    if (key && method === "DELETE") {
+      if (!store.revokePrivilegeKey(key[1])) throw new HttpError(404, "not_found", "That key was already used or removed.");
+      return sendJson(response, 200, { ok: true });
+    }
+
+    // Settings and logs
+    if (reads && path === "/settings") return sendJson(response, 200, { settings: settingsView(store), defaults: DEFAULT_SETTINGS });
+    if (method === "PUT" && path === "/settings") {
+      const result = saveSettings(store, body);
+      store.audit(PANEL.name, "settings.update", Object.keys(body).filter((name) => !/password/i.test(name)).join(", "));
+      if (result.renamed) hub.renamed();
+      return sendJson(response, 200, { ok: true, restartNeeded: result.restart, settings: settingsView(store) });
+    }
+    if (reads && path === "/logs") return sendJson(response, 200, { lines: recentLogs(300) });
+    if (reads && path === "/audit") return sendJson(response, 200, { entries: store.auditLog(200) });
+
+    throw new HttpError(404, "not_found", "Not found.");
+  }
+
+  function asset(request: IncomingMessage, response: ServerResponse, pathname: string): void {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.writeHead(405).end();
+      return;
+    }
+    const wanted = normalize(join(context.assets, decodeURIComponent(pathname)));
+    const inside = wanted === context.assets || wanted.startsWith(context.assets + sep);
+    const file = inside && existsSync(wanted) && statSync(wanted).isFile() ? wanted : join(context.assets, "index.html");
+    if (!existsSync(file)) {
+      response.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" }).end("The panel has not been built. Run: npm run build:panel\n");
+      return;
+    }
+    const hashed = /[\\/]assets[\\/]/.test(file);
+    response.writeHead(200, {
+      "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
+      "Cache-Control": hashed ? "public, max-age=31536000, immutable" : "no-cache",
+      ...SECURITY_HEADERS,
+    });
+    response.end(request.method === "HEAD" ? undefined : readFileSync(file));
+  }
+
+  const handler = (request: IncomingMessage, response: ServerResponse) => {
+    let pathname: string;
+    try {
+      pathname = new URL(request.url ?? "/", "http://panel").pathname;
+    } catch {
+      response.writeHead(400).end();
+      return;
+    }
+    if (pathname.startsWith("/api/")) {
+      api(request, response, pathname.slice(4)).catch((failure) => sendFailure(response, failure));
+    } else {
+      try {
+        asset(request, response, pathname);
+      } catch {
+        response.writeHead(400).end();
+      }
+    }
+  };
+
+  const certificate = context.certificate();
+  const server = secure ? createHttps({ cert: certificate.cert, key: certificate.key }, handler) : createHttp(handler);
+  const panelPort = Number(store.setting("panelPort"));
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(panelPort, host, () => {
+      server.off("error", reject);
+      resolve({
+        server,
+        url: `${secure ? "https" : "http"}://${isLoopback(host) ? "127.0.0.1" : addresses()[0] ?? host}:${panelPort}`,
+        close: () => new Promise((done) => {
+          server.close(() => done());
+          server.closeAllConnections();
+        }),
+      });
+    });
+  });
+}

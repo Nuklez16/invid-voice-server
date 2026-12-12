@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { hashPassword } from "../src/auth.ts";
+import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
+import type { Voice, VoiceState } from "../src/livekit.ts";
+import { silenceLogs } from "../src/log.ts";
+import { Store } from "../src/store.ts";
+
+silenceLogs(true);
+
+type Frame = Record<string, any>;
+
+/** The voice service, recording what the hub asks of it. */
+function fakeVoice() {
+  const calls: string[] = [];
+  const voice = {
+    state: "running" as VoiceState,
+    joinToken: async (channel: { id: string }, member: { id: number }) => {
+      calls.push(`token ${channel.id} ${member.id}`);
+      return `token-${channel.id}-${member.id}`;
+    },
+    remove: async (room: string, identity: number | string) => void calls.push(`remove ${room} ${identity}`),
+    setCanPublish: async (channel: { id: string }, identity: number, allowed: boolean) => void calls.push(`publish ${channel.id} ${identity} ${allowed}`),
+    closeRoom: async (room: string) => void calls.push(`close ${room}`),
+  };
+  return { voice: voice as unknown as Voice, calls, set: (state: VoiceState) => { voice.state = state; } };
+}
+
+function setup() {
+  const store = new Store(":memory:");
+  const { voice, calls, set } = fakeVoice();
+  const hub = new Hub(store, voice, "test");
+  const join = (id: number, username: string) => {
+    const frames: Frame[] = [];
+    const closed: number[] = [];
+    const socket: Socket = { send: (data) => frames.push(JSON.parse(data)), close: (code) => closed.push(code ?? 1000) };
+    const { token } = hub.createSession({ id, username, avatar: null }, undefined);
+    const connection = hub.attach(token, socket) as Connection;
+    assert.ok(connection, `${username} attached`);
+    const events = (name: string) => frames.filter((frame) => frame.event === name);
+    return { connection, frames, closed, events, token, ask: (request: Frame) => hub.handle(connection, request) };
+  }
+  const refused = (work: Promise<unknown>, code: string) =>
+    assert.rejects(work, (error) => error instanceof Refusal && error.code === code, `expected ${code}`);
+  return { store, hub, calls, setVoice: set, join, refused };
+}
+
+test("connecting gives the server's state and tells everyone who is online", () => {
+  const { store, hub, join } = setup();
+  const ana = join(1, "ana");
+  const hello = ana.events("hello")[0];
+  assert.equal(hello.server.id, store.serverId);
+  assert.deepEqual(hello.channels.map((channel: Frame) => channel.name), ["Lobby", "Gaming"]);
+  assert.equal(hello.channels[0].isDefault, true);
+  assert.equal(hello.me.admin, false);
+  assert.equal(hello.voice, "running");
+
+  join(2, "ben");
+  assert.deepEqual(ana.events("presence").at(-1)!.members.map((member: Frame) => member.username), ["ana", "ben"]);
+  assert.equal(hub.info().online, 2);
+  assert.equal(hub.attach("not-a-session", { send() {}, close() {} }), null);
+});
+
+test("joining a channel returns a media token and shows where people are", async () => {
+  const { store, hub, calls, join, refused, setVoice } = setup();
+  const [lobby, gaming] = store.channels();
+  const ana = join(1, "ana");
+
+  assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { channelId: lobby.id, token: `token-${lobby.id}-1` });
+  assert.equal(ana.events("presence").at(-1)!.members[0].channelId, lobby.id);
+
+  // Switching drops the old room's media connection.
+  await ana.ask({ op: "channel.join", channelId: gaming.id });
+  assert.ok(calls.includes(`remove ${lobby.id} 1`));
+
+  // Media that turns up where we did not place someone is removed.
+  hub.mediaJoined(gaming.id, "1");
+  assert.ok(!calls.includes(`remove ${gaming.id} 1`));
+  hub.mediaJoined(lobby.id, "1");
+  hub.mediaJoined(lobby.id, "99");
+  assert.ok(calls.includes(`remove ${lobby.id} 99`));
+
+  await ana.ask({ op: "voice.state", muted: true, deafened: false });
+  assert.equal(ana.events("presence").at(-1)!.members[0].muted, true);
+
+  await refused(ana.ask({ op: "channel.join", channelId: "ch_missing" }), "not_found");
+  setVoice("stopped");
+  hub.voiceChanged("stopped");
+  assert.equal(ana.connection.channelId, null);
+  assert.equal(ana.events("voice").at(-1)!.voice, "stopped");
+  await refused(ana.ask({ op: "channel.join", channelId: lobby.id }), "voice_offline");
+});
+
+test("text is stored per channel, paged, and only the author edits it", async () => {
+  const { store, join, refused } = setup();
+  const [lobby, gaming] = store.channels();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+
+  const { message } = await ana.ask({ op: "text.send", channelId: lobby.id, body: "  hello there  " }) as Frame;
+  assert.equal(message.body, "hello there");
+  assert.equal(ben.events("message")[0].message.author.username, "ana");
+
+  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "   " }), "invalid");
+  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "x".repeat(2001) }), "invalid");
+  await refused(ben.ask({ op: "text.edit", messageId: message.id, body: "mine now" }), "forbidden");
+  await refused(ben.ask({ op: "text.delete", messageId: message.id }), "forbidden");
+
+  await ana.ask({ op: "text.edit", messageId: message.id, body: "hello again" });
+  assert.equal(ben.events("message.updated")[0].message.body, "hello again");
+  assert.ok(ben.events("message.updated")[0].message.editedAt);
+
+  for (let index = 0; index < 60; index += 1) store.addMessage(gaming.id, 1, `line ${index}`);
+  const page = await ben.ask({ op: "text.history", channelId: gaming.id }) as Frame;
+  assert.equal(page.messages.length, 50);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.messages.at(-1).body, "line 59");
+  const older = await ben.ask({ op: "text.history", channelId: gaming.id, before: page.messages[0].id }) as Frame;
+  assert.equal(older.messages.length, 10);
+  assert.equal(older.hasMore, false);
+  assert.equal((await ben.ask({ op: "text.history", channelId: lobby.id }) as Frame).messages.length, 1);
+
+  await ana.ask({ op: "text.delete", messageId: message.id });
+  const gone = ben.events("message.updated").at(-1)!.message;
+  assert.equal(gone.deleted, true);
+  assert.equal(gone.body, "");
+
+  // Flooding is refused.
+  for (let index = 0; index < 7; index += 1) await ana.ask({ op: "text.send", channelId: lobby.id, body: `spam ${index}` });
+  await refused(ana.ask({ op: "text.send", channelId: lobby.id, body: "one more" }), "slow_down");
+});
+
+test("only an admin manages channels; a privilege key makes one, once", async () => {
+  const { store, join, refused } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const [lobby] = store.channels();
+
+  await refused(ana.ask({ op: "channel.create", name: "Raid" }), "forbidden");
+  await refused(ana.ask({ op: "member.kick", userId: 2 }), "forbidden");
+  await refused(ana.ask({ op: "member.admin", userId: 1, admin: true }), "forbidden");
+  await refused(ana.ask({ op: "bans.list" }), "forbidden");
+
+  const { key } = store.createPrivilegeKey("test");
+  await refused(ana.ask({ op: "key.redeem", key: "AAAAA-BBBBB-CCCCC-DDDDD" }), "invalid_key");
+  await ana.ask({ op: "key.redeem", key });
+  assert.equal(ana.events("me").at(-1)!.me.admin, true);
+  await refused(ben.ask({ op: "key.redeem", key }), "invalid_key");
+
+  const { channel } = await ana.ask({ op: "channel.create", name: "Raid", topic: "Tuesdays", bitrate: 96000, screenshare: false }) as Frame;
+  assert.equal(channel.bitrate, 96000);
+  assert.equal(channel.screenshare, false);
+  assert.deepEqual(ben.events("channels").at(-1)!.channels.map((row: Frame) => row.name), ["Lobby", "Gaming", "Raid"]);
+  await refused(ana.ask({ op: "channel.create", name: "Loud", bitrate: 999_000 }), "invalid");
+  await refused(ana.ask({ op: "channel.create", name: "" }), "invalid");
+
+  await ana.ask({ op: "channel.update", channelId: channel.id, name: "Raid night" });
+  await ana.ask({ op: "channel.reorder", ids: [channel.id, lobby.id] });
+  assert.deepEqual(store.channels().map((row) => row.name), ["Raid night", "Lobby", "Gaming"]);
+
+  await refused(ana.ask({ op: "channel.delete", channelId: lobby.id }), "invalid");
+  await ben.ask({ op: "channel.join", channelId: channel.id });
+  await store.addMessage(channel.id, 2, "bye");
+  await ana.ask({ op: "channel.delete", channelId: channel.id });
+  assert.equal(ben.connection.channelId, null);
+  assert.equal(ben.events("moved").at(-1)!.channelId, null);
+  assert.equal(store.history(channel.id, null, 10).messages.length, 0);
+
+  // An admin removes another person's message; the author is told nothing else.
+  const { message } = await ben.ask({ op: "text.send", channelId: lobby.id, body: "rude" }) as Frame;
+  await ana.ask({ op: "text.delete", messageId: message.id });
+  assert.equal(store.message(message.id)!.deleted, true);
+});
+
+test("kick, move, server mute, ban and unban", async () => {
+  const { store, hub, calls, join, refused } = setup();
+  const [lobby, gaming] = store.channels();
+  const ana = join(1, "ana");
+  store.grantRole(1, "admin", "test");
+  let ben = join(2, "ben");
+  await ben.ask({ op: "channel.join", channelId: lobby.id });
+
+  await ana.ask({ op: "member.move", userId: 2, channelId: gaming.id });
+  assert.deepEqual(ben.events("moved").at(-1), { event: "moved", channelId: gaming.id, token: `token-${gaming.id}-2`, reason: "ana moved you to Gaming." });
+  assert.equal(ben.connection.channelId, gaming.id);
+
+  await ana.ask({ op: "member.mute", userId: 2, muted: true });
+  assert.equal(ben.events("me").at(-1)!.me.serverMuted, true);
+  assert.ok(calls.includes(`publish ${gaming.id} 2 false`));
+  assert.equal(ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 2).serverMuted, true);
+
+  await ana.ask({ op: "member.kick", userId: 2, reason: "afk" });
+  assert.equal(ben.events("kicked")[0].reason, "afk");
+  assert.deepEqual(ben.closed, [4002]);
+  assert.equal(hub.online.has(2), false);
+  // A kick ends the session; the old token no longer attaches.
+  assert.equal(hub.attach(ben.token, { send() {}, close() {} }), null);
+
+  ben = join(2, "ben");
+  await refused(ana.ask({ op: "member.ban", userId: 1 }), "invalid");
+  await ana.ask({ op: "member.ban", userId: 2, reason: "cheating" });
+  assert.equal(ben.events("banned")[0].reason, "cheating");
+  assert.throws(() => hub.createSession({ id: 2, username: "ben", avatar: null }, undefined), (error) => error instanceof Refusal && error.code === "banned");
+  assert.equal((await ana.ask({ op: "bans.list" }) as Frame).bans[0].username, "ben");
+
+  await ana.ask({ op: "member.unban", userId: 2 });
+  join(2, "ben");
+  assert.deepEqual(store.auditLog().map((entry) => entry.action).reverse(), ["member.move", "member.mute", "member.kick", "member.ban", "member.unban"]);
+});
+
+test("a server password and the user limit gate new sessions; the panel acts as admin", async () => {
+  const { store, hub, join } = setup();
+  const code = (work: () => unknown) => {
+    try {
+      work();
+    } catch (error) {
+      return (error as Refusal).code;
+    }
+    return "ok";
+  };
+  store.setSetting("serverPassword", hashPassword("letmein"));
+  assert.equal(hub.info().passwordRequired, true);
+  assert.equal(code(() => hub.createSession({ id: 1, username: "ana", avatar: null }, undefined)), "password_required");
+  assert.equal(code(() => hub.createSession({ id: 1, username: "ana", avatar: null }, "nope")), "wrong_password");
+  assert.equal(code(() => hub.createSession({ id: 1, username: "ana", avatar: null }, "letmein")), "ok");
+
+  store.setSetting("serverPassword", "");
+  store.setSetting("maxUsers", "1");
+  const ana = join(1, "ana");
+  assert.equal(code(() => hub.createSession({ id: 2, username: "ben", avatar: null }, undefined)), "full");
+  // Reconnecting does not count against the limit, and replaces the old connection.
+  const again = join(1, "ana");
+  assert.deepEqual(ana.closed, [4001]);
+  assert.equal(hub.online.get(1), again.connection);
+  hub.detach(ana.connection);
+  assert.equal(hub.online.size, 1, "the replaced connection closing later changes nothing");
+
+  const channel = hub.createChannel(PANEL, { name: "From the panel" });
+  assert.equal(again.events("channels").at(-1)!.channels.at(-1).id, channel.id);
+  hub.setAdmin(PANEL, 1, true);
+  assert.equal(again.events("me").at(-1)!.me.admin, true);
+});
