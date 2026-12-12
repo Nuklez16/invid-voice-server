@@ -23,9 +23,11 @@ const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
   "Access-Control-Max-Age": "600",
 };
-const PING_MS = 30_000;
+/** Also how fresh the ping shown in client info is. */
+const PING_MS = 10_000;
 const MAX_FRAME = 64 * 1024;
 
 export interface ClientServer {
@@ -46,6 +48,8 @@ export function startClientServer(options: {
   const attempts = new Attempts();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME });
   const alive = new WeakSet<WebSocket>();
+  /** When each socket's outstanding ping was sent. */
+  const pinged = new WeakMap<WebSocket, number>();
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const { pathname } = new URL(request.url ?? "/", "https://server");
@@ -67,6 +71,38 @@ export function startClientServer(options: {
         if (failure instanceof PassError || (failure instanceof Refusal && failure.code === "wrong_password")) attempts.fail(who);
         throw failure;
       }
+    }
+    // Channel files. The session token rides in the query, as on the WebSocket,
+    // so a plain link can download.
+    if (pathname === "/api/files" && request.method === "POST") {
+      const url = new URL(request.url ?? "/", "https://server");
+      const connection = hub.sessionConnection(url.searchParams.get("token"));
+      const size = Number(request.headers["content-length"]);
+      try {
+        const file = await hub.addFile(connection, url.searchParams.get("channel"), url.searchParams.get("name"), size, request);
+        return sendJson(response, 200, { ok: true, file }, CORS);
+      } catch (failure) {
+        // Refused before the body was read: stop the upload rather than swallow it.
+        if (!request.complete) response.setHeader("Connection", "close");
+        throw failure;
+      }
+    }
+    if (pathname.startsWith("/api/files/") && request.method === "GET") {
+      const url = new URL(request.url ?? "/", "https://server");
+      hub.sessionConnection(url.searchParams.get("token"));
+      const { file, stream } = hub.openFile(decodeURIComponent(pathname.slice("/api/files/".length)));
+      response.writeHead(200, {
+        ...CORS,
+        // Never rendered by the app or a browser: always saved.
+        "Content-Type": "application/octet-stream",
+        "Content-Length": file.size,
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      });
+      stream.on("error", () => response.destroy());
+      stream.pipe(response);
+      return;
     }
     throw new HttpError(404, "not_found", "Not found.");
   }
@@ -125,7 +161,14 @@ export function startClientServer(options: {
       return;
     }
     alive.add(socket);
-    socket.on("pong", () => alive.add(socket));
+    socket.on("pong", () => {
+      alive.add(socket);
+      const sent = pinged.get(socket);
+      if (sent !== undefined) hub.pinged(connection, performance.now() - sent);
+    });
+    // A first measurement straight away, for client info.
+    pinged.set(socket, performance.now());
+    socket.ping();
     socket.on("close", () => hub.detach(connection));
     socket.on("error", () => socket.terminate());
     socket.on("message", (data, binary) => {
@@ -171,6 +214,7 @@ export function startClientServer(options: {
         continue;
       }
       alive.delete(socket);
+      pinged.set(socket, performance.now());
       socket.ping();
     }
   }, PING_MS);

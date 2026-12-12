@@ -64,10 +64,28 @@ Shapes: a **channel** is `{ id, name, topic, position, parentId, codec, bitrate,
 | `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` |
 | `member.admin` | `userId`, `admin` | | `role.grant` |
 | `bans.list` | | `bans` | `member.ban` |
+| `member.info` | `userId` | `info` | Anyone |
+| `activity` | | | Anyone; sent while the person talks, so they do not read as idle |
+| `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
+| `files.list` | `channelId` | `files` (newest first), `limit` | Anyone |
+| `file.delete` | `fileId` | | The uploader, or `file.manage` |
 
-Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `unknown_op`, `server_error`.
+Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `too_large`, `full`, `files_off`, `signed_out`, `unknown_op`, `server_error`.
+
+`info` is `{ id, username, admin, channelId, connectedMs, idleMs, ping, stats }`. `ping` is the server's measured round trip to that app in milliseconds (null until measured). `idleMs` is the time since the person last did anything or spoke. `stats` is what that person's app last sent in `stats.report` plus `at`, or null when they are not in a channel: rates are bytes a second, losses are percentages, and none of it is measured by the server.
 
 The only role today is **admin**, which holds every permission (`"*"`). Permissions are named so later roles can hold some of them.
+
+## Channel files
+
+Each channel holds files for everyone on the server. A **file** is `{ id, channelId, name, size, uploader: { id, username }, createdAt }`, and `limit` is `{ maxBytes, enabled }` (also in `hello` as `limits.file`). The `files` event (`channelId`) says a channel's list changed.
+
+| Request | Does |
+| --- | --- |
+| `POST /api/files?token=&channel=&name=` | Stores the request body as a file. `Content-Length` is required and must be exact. Replies `{ ok, file }` |
+| `GET /api/files/{id}?token=` | Sends the file as `application/octet-stream` with `Content-Disposition: attachment` |
+
+`token` is the session token of a connected app, as on the WebSocket. Names are cleaned of path separators and control characters. Files are never served for display, only for saving. Deleting a channel deletes its files.
 
 ## Voice
 

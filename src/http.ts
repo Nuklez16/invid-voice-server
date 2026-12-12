@@ -25,6 +25,9 @@ const STATUS: Record<string, number> = {
   full: 503,
   voice_offline: 503,
   slow_down: 429,
+  signed_out: 401,
+  too_large: 413,
+  files_off: 403,
 };
 
 export function sendJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

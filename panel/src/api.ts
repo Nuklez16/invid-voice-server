@@ -96,6 +96,8 @@ export interface Settings {
   publicIp: string;
   rtcUdpPort: number;
   rtcTcpPort: number;
+  maxFileMb: number;
+  filesQuotaMb: number;
 }
 
 export interface LogLine {
