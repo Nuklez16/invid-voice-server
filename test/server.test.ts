@@ -206,6 +206,27 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
   assert.equal(info.username, "ben");
 
   assert.equal((await ana.ask({ op: "file.delete", fileId: answer.file.id })).ok, true);
+
+  // A chat image uploads, then is served as the type its bytes proved, in ranges.
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.alloc(2000, 7)]);
+  const sent = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}&name=shot.png`, {
+    method: "POST", body: png, headers: { "Content-Type": "image/png", "Content-Length": String(png.length) }, dispatcher: insecure,
+  });
+  const attachment = (await sent.json() as Frame).attachment;
+  assert.equal(sent.status, 200);
+  const posted = await ana.ask({ op: "text.send", channelId: lobby, body: "look", attachmentIds: [attachment.id] });
+  assert.equal(posted.message.attachments[0].id, attachment.id);
+  const shown = await request(`${client}/api/attachments/${attachment.id}?token=${ben.token}`, { dispatcher: insecure, headers: { Range: "bytes=0-7" } });
+  assert.equal(shown.status, 206);
+  assert.equal(shown.headers.get("content-type"), "image/png");
+  assert.equal(shown.headers.get("content-range"), `bytes 0-7/${png.length}`);
+  assert.match(String(shown.headers.get("content-security-policy")), /sandbox/);
+  assert.ok(Buffer.from(await shown.arrayBuffer()).equals(png.subarray(0, 8)));
+  const lie = await request(`${client}/api/attachments?token=${ana.token}&channel=${lobby}&name=x.png`, {
+    method: "POST", body: Buffer.from("<svg onload=alert(1)>"), headers: { "Content-Type": "image/png" }, dispatcher: insecure,
+  });
+  assert.equal(lie.status, 400);
+  await lie.arrayBuffer();
   ana.socket.close();
   ben.socket.close();
 });

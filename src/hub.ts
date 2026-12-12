@@ -4,14 +4,15 @@
 // (panelServer.ts), so both follow one set of rules.
 
 import { once } from "node:events";
-import { createReadStream, createWriteStream, mkdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { can, checkPassword, randomToken, type Action, type Identity } from "./auth.ts";
 import { log } from "./log.ts";
 import type { Voice, VoiceState } from "./livekit.ts";
-import { ADMIN_ROLE, BITRATES, randomId, type Channel, type ChannelFile, type Member, type Store } from "./store.ts";
+import { EMOJI_MAX_BYTES, EMOJI_NAME, EMOJI_TYPES, kindOf, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
+import { ADMIN_ROLE, BITRATES, randomId, type Attachment, type Channel, type ChannelFile, type Emoji, type Member, type Store } from "./store.ts";
 
 export const PROTOCOL = 1;
 const SESSION_TTL_MS = 12 * 3600_000;
@@ -20,6 +21,15 @@ const HISTORY_PAGE = 50;
 /** Text flood guard: this many messages per window, per connection. */
 const TEXT_BURST = 8;
 const TEXT_WINDOW_MS = 10_000;
+/** The most attachments one message carries. */
+const ATTACHMENTS_MAX = 4;
+/** Attachments uploaded but never sent are cleared after this long. */
+const UNSENT_MS = 60 * 60_000;
+/** A typing notice is passed on at most this often per person. */
+const TYPING_MS = 2_000;
+/** How often everyone is told how good each other's connection is. */
+const QUALITY_MS = 5_000;
+const AWAY_MESSAGE_MAX = 80;
 
 /** What the hub needs from a WebSocket; tests pass a plain object. */
 export interface Socket {
@@ -50,6 +60,9 @@ export interface Connection {
   ping: number | null;
   /** What the app last reported about its own media connection. */
   stats: MediaStats | null;
+  away: boolean;
+  awayMessage: string;
+  typedAt: number;
 }
 
 /** An app's own account of its voice connection. Reported, not measured here. */
@@ -78,6 +91,16 @@ export interface Presence {
   deafened: boolean;
   serverMuted: boolean;
   admin: boolean;
+  away: boolean;
+  awayMessage: string;
+}
+
+/** How good a person's connection is, for the signal beside their name. */
+export interface Quality {
+  id: number;
+  ping: number | null;
+  /** The worse of their packet loss either way, in percent; null when not in a channel. */
+  loss: number | null;
 }
 
 /** A refusal the person should see. `code` is stable; `message` is for people. */
@@ -143,6 +166,9 @@ export class Hub {
     this.version = version;
     this.filesDir = filesDir;
     if (filesDir) mkdirSync(filesDir, { recursive: true });
+    // Housekeeping that must not keep the process alive on its own.
+    setInterval(() => this.broadcastQuality(), QUALITY_MS).unref();
+    setInterval(() => this.clearUnsent(), 10 * 60_000).unref();
   }
 
   // Views
@@ -160,7 +186,7 @@ export class Hub {
   }
 
   presence(): Presence[] {
-    return [...this.online.values()].map(({ member, channelId, muted, deafened }) => ({
+    return [...this.online.values()].map(({ member, channelId, muted, deafened, away, awayMessage }) => ({
       id: member.id,
       username: member.username,
       avatar: member.avatar,
@@ -169,7 +195,28 @@ export class Hub {
       deafened,
       serverMuted: member.serverMuted,
       admin: member.admin,
+      away,
+      awayMessage,
     }));
+  }
+
+  quality(): Quality[] {
+    const now = Date.now();
+    return [...this.online.values()].map(({ member, ping, stats, channelId }) => ({
+      id: member.id,
+      ping,
+      loss: stats && channelId && now - stats.at < 15_000 ? Math.round(Math.max(stats.lossSent, stats.lossReceived) * 10) / 10 : null,
+    }));
+  }
+
+  private lastQuality = "";
+
+  private broadcastQuality(): void {
+    const members = this.quality();
+    const key = JSON.stringify(members);
+    if (key === this.lastQuality) return;
+    this.lastQuality = key;
+    this.broadcast("quality", { members });
   }
 
   private broadcast(event: string, data: Payload): void {
@@ -262,7 +309,7 @@ export class Hub {
     const now = Date.now();
     const connection: Connection = {
       member, socket, channelId: null, muted: false, deafened: false, sent: [],
-      connectedAt: now, activeAt: now, ping: null, stats: null,
+      connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0,
     };
     this.online.set(member.id, connection);
     this.tell(connection, "hello", {
@@ -272,8 +319,10 @@ export class Hub {
       channels: this.store.channels(),
       members: this.presence(),
       voice: this.voice.state,
-      limits: { message: MESSAGE_MAX, bitrate: BITRATES, file: this.fileLimit() },
+      limits: { message: MESSAGE_MAX, bitrate: BITRATES, file: this.fileLimit(), attachments: this.attachmentLimits() },
+      emojis: this.emojiList(),
     });
+    this.tell(connection, "quality", { members: this.quality() });
     this.broadcastPresence();
     log.info("hub", `${member.username} connected`);
     return connection;
@@ -337,7 +386,7 @@ export class Hub {
       permissions: this.store.permissions(connection.member.id),
     };
     // Anything the person does counts as activity, bar the app's own reports.
-    if (request.op !== "stats.report" && request.op !== "member.info" && request.op !== "files.list") connection.activeAt = Date.now();
+    if (!["stats.report", "member.info", "files.list", "voice.state"].includes(String(request.op))) connection.activeAt = Date.now();
     switch (request.op) {
       case "activity":
         return {};
@@ -378,8 +427,22 @@ export class Hub {
       case "voice.state":
         connection.muted = Boolean(request.muted);
         connection.deafened = Boolean(request.deafened);
+        if (request.away !== undefined) {
+          connection.away = Boolean(request.away);
+          connection.awayMessage = connection.away ? text(request.awayMessage, AWAY_MESSAGE_MAX, "An away message", false) : "";
+        }
         this.broadcastPresence();
         return {};
+      case "typing": {
+        const channel = this.channelOr404(request.channelId);
+        const now = Date.now();
+        if (now - connection.typedAt >= TYPING_MS) {
+          connection.typedAt = now;
+          const frame = JSON.stringify({ event: "typing", channelId: channel.id, userId: connection.member.id });
+          for (const other of this.online.values()) if (other !== connection) other.socket.send(frame);
+        }
+        return {};
+      }
       case "text.history": {
         const channel = this.channelOr404(request.channelId);
         const before = Number.isSafeInteger(request.before) ? Number(request.before) : null;
@@ -387,12 +450,14 @@ export class Hub {
       }
       case "text.send": {
         const channel = this.channelOr404(request.channelId);
-        const body = text(request.body, MESSAGE_MAX, "A message");
+        const attachments = this.unsent(connection, channel.id, request.attachmentIds);
+        const body = text(request.body, MESSAGE_MAX, "A message", attachments.length === 0);
         const now = Date.now();
         connection.sent = connection.sent.filter((at) => now - at < TEXT_WINDOW_MS);
         if (connection.sent.length >= TEXT_BURST) refuse("slow_down", "You're sending messages too quickly.");
         connection.sent.push(now);
-        const message = this.store.addMessage(channel.id, connection.member.id, body);
+        connection.typedAt = 0;
+        const message = this.store.addMessage(channel.id, connection.member.id, body, attachments);
         this.broadcast("message", { message });
         return { message };
       }
@@ -400,7 +465,7 @@ export class Hub {
         const current = this.store.message(Number(request.messageId));
         if (!current || current.deleted) return refuse("not_found", "That message no longer exists.");
         if (current.author.id !== connection.member.id) refuse("forbidden", "You can only edit your own messages.");
-        const message = this.store.editMessage(current.id, text(request.body, MESSAGE_MAX, "A message"))!;
+        const message = this.store.editMessage(current.id, text(request.body, MESSAGE_MAX, "A message", current.attachments.length === 0))!;
         this.broadcast("message.updated", { message });
         return { message };
       }
@@ -409,6 +474,7 @@ export class Hub {
         if (!current || current.deleted) return refuse("not_found", "That message no longer exists.");
         if (current.author.id !== connection.member.id) this.require(actor, "message.moderate");
         const message = this.store.deleteMessage(current.id)!;
+        for (const id of this.store.attachmentIds({ messageId: current.id })) this.removeAttachment(id);
         if (current.author.id !== connection.member.id) this.store.audit(actor.name, "message.delete", `${current.author.username} in ${current.channelId}`);
         this.broadcast("message.updated", { message });
         return {};
@@ -500,6 +566,7 @@ export class Hub {
     const channel = this.channelOr404(id);
     if (channel.isDefault) refuse("invalid", "The default channel can't be deleted. Make another channel the default first.");
     for (const file of this.store.files(channel.id)) this.removeFile(file);
+    for (const attachment of this.store.attachmentIds({ channelId: channel.id })) this.removeAttachment(attachment);
     this.store.deleteChannel(channel.id);
     this.store.audit(actor.name, "channel.delete", channel.name);
     for (const connection of this.online.values()) {
@@ -633,11 +700,30 @@ export class Hub {
     const clean = fileName(name);
     if (!Number.isInteger(size) || size <= 0) refuse("invalid", "The file is empty.");
     if (size > limit.maxBytes) refuse("too_large", `Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
+    const id = randomId(20);
+    await this.receive(join(this.filesDir!, id), size, body);
+    // The channel may have been deleted while the bytes arrived.
+    if (!this.store.channel(channel.id)) {
+      rmSync(join(this.filesDir!, id), { force: true });
+      refuse("not_found", "That channel no longer exists.");
+    }
+    const file: ChannelFile = {
+      id, channelId: channel.id, name: clean, size,
+      uploader: { id: connection.member.id, username: connection.member.username },
+      createdAt: Date.now(),
+    };
+    this.store.addFile(file);
+    connection.activeAt = Date.now();
+    this.broadcast("files", { channelId: channel.id });
+    log.info("hub", `${connection.member.username} uploaded ${clean} (${size} bytes) to ${channel.name}`);
+    return file;
+  }
+
+  /** Writes exactly `size` bytes from `body` to `path`, within the storage limit. Leaves nothing behind on failure. */
+  private async receive(path: string, size: number, body: Readable): Promise<void> {
     const quota = Number(this.store.setting("filesQuotaMb")) * 1024 * 1024;
     if (this.store.filesSize() + this.incoming + size > quota) refuse("full", "This server's file storage is full. Ask an admin to remove some files.");
 
-    const id = randomId(20);
-    const path = join(this.filesDir!, id);
     this.incoming += size;
     let received = 0;
     const out = createWriteStream(path, { mode: 0o600 });
@@ -659,21 +745,122 @@ export class Hub {
     } finally {
       this.incoming -= size;
     }
-    // The channel may have been deleted while the bytes arrived.
+  }
+
+  // Chat attachments
+
+  attachmentLimits(): Record<MediaKind, number> {
+    const mb = (key: "maxImageMb" | "maxVideoMb" | "maxAudioMb") => this.filesDir ? Number(this.store.setting(key)) * 1024 * 1024 : 0;
+    return { image: mb("maxImageMb"), video: mb("maxVideoMb"), audio: mb("maxAudioMb") };
+  }
+
+  /**
+   * Stores an image, video or sound for a message `connection` is about to
+   * send. It is checked to be what it claims from its first bytes.
+   */
+  async addAttachment(connection: Connection, channelId: unknown, name: unknown, claimed: string, size: number, body: Readable): Promise<Attachment> {
+    const channel = this.channelOr404(channelId);
+    const kind = kindOf(claimed) ?? refuse("invalid", "Only images (PNG, JPEG, GIF, WebP), video (MP4, WebM) and sound (MP3, Ogg, WAV, WebM, M4A) can be sent in chat.");
+    const limit = this.attachmentLimits()[kind];
+    if (!limit) refuse("files_off", `This server does not take ${kind === "audio" ? "sound" : kind} uploads.`);
+    if (!Number.isInteger(size) || size <= 0) refuse("invalid", "The file is empty.");
+    if (size > limit) refuse("too_large", `${kind === "image" ? "Images" : kind === "video" ? "Videos" : "Sounds"} can be up to ${Math.floor(limit / 1048576)} MB on this server.`);
+    const id = randomId(20);
+    const path = join(this.filesDir!, id);
+    await this.receive(path, size, body);
+    const head = Buffer.alloc(SNIFF_BYTES);
+    const handle = openSync(path, "r");
+    try {
+      readSync(handle, head, 0, SNIFF_BYTES, 0);
+    } finally {
+      closeSync(handle);
+    }
+    const type = sniff(head, claimed);
+    if (!type || kindOf(type) !== kind) {
+      rmSync(path, { force: true });
+      refuse("invalid", "That file is not the kind it says it is.");
+    }
     if (!this.store.channel(channel.id)) {
       rmSync(path, { force: true });
       refuse("not_found", "That channel no longer exists.");
     }
-    const file: ChannelFile = {
-      id, channelId: channel.id, name: clean, size,
-      uploader: { id: connection.member.id, username: connection.member.username },
-      createdAt: Date.now(),
-    };
-    this.store.addFile(file);
-    connection.activeAt = Date.now();
-    this.broadcast("files", { channelId: channel.id });
-    log.info("hub", `${connection.member.username} uploaded ${clean} (${size} bytes) to ${channel.name}`);
-    return file;
+    const attachment: Attachment = { id, kind, type: type!, name: fileName(name), size };
+    this.store.addAttachment(attachment, channel.id, connection.member.id);
+    return attachment;
+  }
+
+  /** The ids of attachments `connection` uploaded to `channelId` and has not sent yet. */
+  private unsent(connection: Connection, channelId: string, ids: unknown): string[] {
+    if (ids === undefined || ids === null) return [];
+    if (!Array.isArray(ids) || ids.length > ATTACHMENTS_MAX) refuse("invalid", `A message can carry up to ${ATTACHMENTS_MAX} attachments.`);
+    const list = ids as unknown[];
+    for (const id of list) {
+      const found = typeof id === "string" ? this.store.attachment(id) : undefined;
+      if (!found || found.uploaderId !== connection.member.id || found.messageId !== null || found.channelId !== channelId) {
+        refuse("invalid", "An attachment is missing. Attach it again.");
+      }
+    }
+    return [...new Set(list as string[])];
+  }
+
+  /** A sent attachment ready to serve, by the type its bytes proved. */
+  openAttachment(id: unknown): { attachment: Attachment; path: string } {
+    const found = (typeof id === "string" && this.filesDir ? this.store.attachment(id) : undefined) ?? refuse("not_found", "That attachment no longer exists.");
+    const path = join(this.filesDir!, found.id);
+    try {
+      if (statSync(path).size !== found.size) throw new Error("size");
+    } catch {
+      return refuse("not_found", "That attachment no longer exists.");
+    }
+    return { attachment: found, path };
+  }
+
+  private removeAttachment(id: string): void {
+    this.store.deleteAttachment(id);
+    if (this.filesDir) rmSync(join(this.filesDir, id), { force: true });
+  }
+
+  private clearUnsent(): void {
+    for (const id of this.store.attachmentIds({ unsentBefore: Date.now() - UNSENT_MS })) this.removeAttachment(id);
+  }
+
+  // Emoji
+
+  emojiList(): { id: string; name: string }[] {
+    return this.store.emojis().map(({ id, name }) => ({ id, name }));
+  }
+
+  /** Adds a server emoji, from the panel. `data` is the image. */
+  addEmoji(actor: Actor, name: unknown, data: Buffer): Emoji {
+    this.require(actor, "channel.manage");
+    if (!this.filesDir) refuse("files_off", "This server has nowhere to keep emoji.");
+    const clean = typeof name === "string" ? name.trim().toLowerCase().replace(/^:|:$/g, "") : "";
+    if (!EMOJI_NAME.test(clean)) refuse("invalid", "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ.");
+    if (this.store.emojis().some((emoji) => emoji.name === clean)) refuse("invalid", `There is already an emoji called :${clean}:.`);
+    if (data.length === 0) refuse("invalid", "Choose an image.");
+    if (data.length > EMOJI_MAX_BYTES) refuse("too_large", `An emoji can be up to ${EMOJI_MAX_BYTES / 1024} KB.`);
+    const type = sniff(data.subarray(0, SNIFF_BYTES), "image/");
+    if (!type || !EMOJI_TYPES.includes(type)) refuse("invalid", "An emoji is a PNG, GIF, WebP or JPEG image.");
+    const emoji: Emoji = { id: randomId(16), name: clean, type: type!, size: data.length };
+    writeFileSync(join(this.filesDir!, emoji.id), data, { mode: 0o600 });
+    this.store.addEmoji(emoji);
+    this.store.audit(actor.name, "emoji.add", `:${clean}:`);
+    this.broadcast("emojis", { emojis: this.emojiList() });
+    return emoji;
+  }
+
+  deleteEmoji(actor: Actor, id: unknown): void {
+    this.require(actor, "channel.manage");
+    const emoji = (typeof id === "string" ? this.store.emoji(id) : undefined) ?? refuse("not_found", "That emoji no longer exists.");
+    this.store.deleteEmoji(emoji.id);
+    if (this.filesDir) rmSync(join(this.filesDir, emoji.id), { force: true });
+    this.store.audit(actor.name, "emoji.delete", `:${emoji.name}:`);
+    this.broadcast("emojis", { emojis: this.emojiList() });
+  }
+
+  openEmoji(id: unknown): { emoji: Emoji; path: string } {
+    const emoji = (typeof id === "string" && this.filesDir ? this.store.emoji(id) : undefined) ?? refuse("not_found", "That emoji no longer exists.");
+    return { emoji, path: join(this.filesDir!, emoji.id) };
   }
 
   /** A stored file ready to send. */

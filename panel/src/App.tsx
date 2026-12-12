@@ -6,6 +6,7 @@ import {
   type AuditEntry,
   type Ban,
   type Channel,
+  type Emoji,
   type LogLine,
   type Member,
   type Overview,
@@ -15,7 +16,7 @@ import {
 import logo from "./logo.svg";
 
 const POLL_MS = 4000;
-const TABS = ["Overview", "Channels", "People", "Privilege keys", "Settings", "Logs"] as const;
+const TABS = ["Overview", "Channels", "People", "Emoji", "Privilege keys", "Settings", "Logs"] as const;
 type Tab = (typeof TABS)[number];
 
 const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -179,6 +180,7 @@ function Dashboard({ version, onSignedOut }: { version: string; onSignedOut: () 
         {tab === "Overview" && <OverviewTab onSignedOut={onSignedOut} />}
         {tab === "Channels" && <ChannelsTab onSignedOut={onSignedOut} />}
         {tab === "People" && <PeopleTab onSignedOut={onSignedOut} />}
+        {tab === "Emoji" && <EmojiTab onSignedOut={onSignedOut} />}
         {tab === "Privilege keys" && <KeysTab onSignedOut={onSignedOut} />}
         {tab === "Settings" && <SettingsTab onSignedOut={onSignedOut} />}
         {tab === "Logs" && <LogsTab onSignedOut={onSignedOut} />}
@@ -417,6 +419,77 @@ function PeopleTab({ onSignedOut }: TabProps) {
   );
 }
 
+const EMOJI_NAME = /^[a-z0-9_]{2,32}$/;
+
+function EmojiTab({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ emojis: Emoji[] }>("/emojis"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  const [name, setName] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  if (!data) return <Notice>{loadError}</Notice>;
+
+  async function add() {
+    if (!file) throw new Error("Choose an image.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    await api("/emojis", { body: { name, data: btoa(binary) } });
+    setName("");
+    setFile(null);
+    if (picker.current) picker.current.value = "";
+  }
+
+  const clean = name.trim().toLowerCase().replace(/^:|:$/g, "");
+  return (
+    <>
+      <Notice>{loadError || error}</Notice>
+      <Card title="Custom emoji">
+        <p class="muted">Everyone on the server can use these in chat by typing the shortcut between colons, such as <code>:gg:</code>, or from the app's emoji picker. Images up to 256 KB; square ones look best.</p>
+        <form class="row" onSubmit={(event) => { event.preventDefault(); void act(add); }}>
+          <input
+            class="input"
+            placeholder="Shortcut, such as gg"
+            aria-label="Shortcut"
+            maxLength={34}
+            value={name}
+            onInput={(event) => setName(event.currentTarget.value)}
+          />
+          <input
+            ref={picker}
+            class="input"
+            type="file"
+            accept="image/png,image/gif,image/webp,image/jpeg"
+            aria-label="Emoji image"
+            onChange={(event) => {
+              const chosen = event.currentTarget.files?.[0] ?? null;
+              setFile(chosen);
+              if (chosen && !name) setName(chosen.name.replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").slice(0, 32));
+            }}
+          />
+          <button class="button button--primary" disabled={busy || !file || !EMOJI_NAME.test(clean)}>Add emoji</button>
+        </form>
+        {clean && !EMOJI_NAME.test(clean) && <p class="muted">A shortcut is 2 to 32 lowercase letters, numbers or underscores.</p>}
+        {data.emojis.length === 0 ? <p class="muted">No custom emoji yet.</p> : (
+          <table class="table">
+            <thead><tr><th>Emoji</th><th>Shortcut</th><th>Size</th><th /></tr></thead>
+            <tbody>
+              {data.emojis.map((emoji) => (
+                <tr key={emoji.id}>
+                  <td><img class="emoji-preview" src={`/api/emojis/${emoji.id}`} alt={`:${emoji.name}:`} width="32" height="32" /></td>
+                  <td><code>:{emoji.name}:</code></td>
+                  <td class="muted">{Math.ceil(emoji.size / 1024)} KB</td>
+                  <td class="table__actions"><button class="button button--sm is-danger" disabled={busy} onClick={() => void act(() => api(`/emojis/${emoji.id}`, { method: "DELETE" }))}>Remove</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </>
+  );
+}
+
 function KeysTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ keys: PrivilegeKey[] }>("/keys"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
@@ -526,6 +599,21 @@ function SettingsTab({ onSignedOut }: TabProps) {
           </Field>
         </div>
         {form.hasServerPassword && <button type="button" class="button button--sm" disabled={busy} onClick={() => void save({ serverPassword: null })}>Remove server password</button>}
+      </Card>
+
+      <Card title="Chat uploads">
+        <p class="muted">The largest image, video and sound people can send in a channel's chat. 0 refuses that kind. They count towards the storage limit below.</p>
+        <div class="grid">
+          <Field label="Images (MB)" hint="PNG, JPEG, GIF and WebP.">
+            <input class="input" type="number" min={0} max={4096} required {...text("maxImageMb")} />
+          </Field>
+          <Field label="Video (MB)" hint="MP4 and WebM.">
+            <input class="input" type="number" min={0} max={4096} required {...text("maxVideoMb")} />
+          </Field>
+          <Field label="Sound (MB)" hint="MP3, Ogg, WAV, WebM and M4A.">
+            <input class="input" type="number" min={0} max={4096} required {...text("maxAudioMb")} />
+          </Field>
+        </div>
       </Card>
 
       <Card title="Channel files">

@@ -36,6 +36,25 @@ export interface Message {
   createdAt: number;
   editedAt: number | null;
   deleted: boolean;
+  attachments: Attachment[];
+}
+
+/** An image, video or sound sent with a message. The bytes are on disk by id. */
+export interface Attachment {
+  id: string;
+  kind: "image" | "video" | "audio";
+  /** The type its bytes proved, not the one it was sent as. */
+  type: string;
+  name: string;
+  size: number;
+}
+
+export interface Emoji {
+  id: string;
+  /** Typed between colons: `:gg:`. */
+  name: string;
+  type: string;
+  size: number;
 }
 
 export interface Ban {
@@ -101,8 +120,12 @@ export const DEFAULT_SETTINGS = {
   voiceEnabled: "1",
   /** The largest file a channel accepts, in MB; 0 turns file transfer off. */
   maxFileMb: "100",
-  /** How much all channel files together may take, in MB. */
+  /** How much all channel files and chat attachments together may take, in MB. */
   filesQuotaMb: "2048",
+  /** The largest image, video and sound people can send in chat, in MB; 0 refuses that kind. */
+  maxImageMb: "10",
+  maxVideoMb: "50",
+  maxAudioMb: "20",
 };
 export type SettingKey = keyof typeof DEFAULT_SETTINGS;
 
@@ -181,6 +204,27 @@ const SCHEMA = [
      created_at INTEGER NOT NULL
    ) STRICT;
    CREATE INDEX files_channel ON files (channel_id, created_at);`,
+  // Chat attachments, held unsent (message_id null) until a message takes them,
+  // and the server's own emoji.
+  `CREATE TABLE attachments (
+     id TEXT PRIMARY KEY,
+     channel_id TEXT NOT NULL,
+     message_id INTEGER,
+     uploader_id INTEGER NOT NULL,
+     kind TEXT NOT NULL,
+     type TEXT NOT NULL,
+     name TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   ) STRICT;
+   CREATE INDEX attachments_message ON attachments (message_id);
+   CREATE TABLE emojis (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL UNIQUE,
+     type TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   ) STRICT;`,
 ];
 
 const ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -243,7 +287,12 @@ function toMessage(row: Row): Message {
     createdAt: Number(row.created_at),
     editedAt: row.edited_at === null ? null : Number(row.edited_at),
     deleted,
+    attachments: [],
   };
+}
+
+function toAttachment(row: Row): Attachment {
+  return { id: String(row.id), kind: String(row.kind) as Attachment["kind"], type: String(row.type), name: String(row.name), size: Number(row.size) };
 }
 
 const MEMBER_SELECT = `SELECT m.*, EXISTS (
@@ -391,8 +440,70 @@ export class Store {
   }
 
   /** Bytes held across every channel. */
+  /** Bytes held on disk: channel files, chat attachments and emoji. */
   filesSize(): number {
-    return Number(this.one("SELECT COALESCE(SUM(size), 0) AS total FROM files")?.total ?? 0);
+    return Number(this.one(`SELECT (SELECT COALESCE(SUM(size), 0) FROM files)
+      + (SELECT COALESCE(SUM(size), 0) FROM attachments)
+      + (SELECT COALESCE(SUM(size), 0) FROM emojis) AS total`)?.total ?? 0);
+  }
+
+  // Chat attachments
+
+  addAttachment(attachment: Attachment, channelId: string, uploaderId: number): void {
+    this.run(
+      "INSERT INTO attachments (id, channel_id, message_id, uploader_id, kind, type, name, size, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+      attachment.id, channelId, uploaderId, attachment.kind, attachment.type, attachment.name, attachment.size, Date.now(),
+    );
+  }
+
+  attachment(id: string): (Attachment & { channelId: string; messageId: number | null; uploaderId: number }) | undefined {
+    const row = this.one("SELECT * FROM attachments WHERE id = ?", id);
+    return row && {
+      ...toAttachment(row),
+      channelId: String(row.channel_id),
+      messageId: row.message_id === null ? null : Number(row.message_id),
+      uploaderId: Number(row.uploader_id),
+    };
+  }
+
+  /** Attachments of a channel, or ones never sent and older than `before`, for clearing away. */
+  attachmentIds(where: { channelId: string } | { messageId: number } | { unsentBefore: number }): string[] {
+    const rows = "channelId" in where
+      ? this.all("SELECT id FROM attachments WHERE channel_id = ?", where.channelId)
+      : "messageId" in where
+        ? this.all("SELECT id FROM attachments WHERE message_id = ?", where.messageId)
+        : this.all("SELECT id FROM attachments WHERE message_id IS NULL AND created_at < ?", where.unsentBefore);
+    return rows.map((row) => String(row.id));
+  }
+
+  deleteAttachment(id: string): void {
+    this.run("DELETE FROM attachments WHERE id = ?", id);
+  }
+
+  private withAttachments(messages: Message[]): Message[] {
+    const ids = messages.filter((message) => !message.deleted).map((message) => message.id);
+    if (ids.length === 0) return messages;
+    const rows = this.all(`SELECT * FROM attachments WHERE message_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at, id`, ...ids);
+    for (const message of messages) message.attachments = rows.filter((row) => Number(row.message_id) === message.id).map(toAttachment);
+    return messages;
+  }
+
+  // Emoji
+
+  emojis(): Emoji[] {
+    return this.all("SELECT * FROM emojis ORDER BY name").map((row) => ({ id: String(row.id), name: String(row.name), type: String(row.type), size: Number(row.size) }));
+  }
+
+  emoji(id: string): Emoji | undefined {
+    return this.emojis().find((emoji) => emoji.id === id);
+  }
+
+  addEmoji(emoji: Emoji): void {
+    this.run("INSERT INTO emojis (id, name, type, size, created_at) VALUES (?, ?, ?, ?, ?)", emoji.id, emoji.name, emoji.type, emoji.size, Date.now());
+  }
+
+  deleteEmoji(id: string): void {
+    this.run("DELETE FROM emojis WHERE id = ?", id);
   }
 
   addFile(file: ChannelFile): void {
@@ -533,17 +644,23 @@ export class Store {
 
   // Text
 
-  addMessage(channelId: string, authorId: number, body: string): Message {
-    const { lastInsertRowid } = this.run(
-      "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
-      channelId, authorId, body, Date.now(),
-    );
-    return this.message(Number(lastInsertRowid))!;
+  /** Stores a message with the unsent attachments `attachmentIds`, together. */
+  addMessage(channelId: string, authorId: number, body: string, attachmentIds: string[] = []): Message {
+    let id = 0;
+    this.transaction(() => {
+      const { lastInsertRowid } = this.run(
+        "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+        channelId, authorId, body, Date.now(),
+      );
+      id = Number(lastInsertRowid);
+      for (const attachment of attachmentIds) this.run("UPDATE attachments SET message_id = ? WHERE id = ? AND message_id IS NULL", id, attachment);
+    });
+    return this.message(id)!;
   }
 
   message(id: number): Message | undefined {
     const row = this.one(`${MESSAGE_SELECT} WHERE g.id = ?`, id);
-    return row && toMessage(row);
+    return row && this.withAttachments([toMessage(row)])[0];
   }
 
   /** A page of history, oldest first, ending before message `before`. */
@@ -552,7 +669,7 @@ export class Store {
       `${MESSAGE_SELECT} WHERE g.channel_id = ? AND g.id < ? ORDER BY g.id DESC LIMIT ?`,
       channelId, before ?? Number.MAX_SAFE_INTEGER, limit + 1,
     );
-    return { messages: rows.slice(0, limit).reverse().map(toMessage), hasMore: rows.length > limit };
+    return { messages: this.withAttachments(rows.slice(0, limit).reverse().map(toMessage)), hasMore: rows.length > limit };
   }
 
   editMessage(id: number, body: string): Message | undefined {

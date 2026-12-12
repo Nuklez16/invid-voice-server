@@ -84,6 +84,9 @@ export function settingsView(store: Store) {
     rtcUdpPort: Number(store.setting("rtcUdpPort")),
     rtcTcpPort: Number(store.setting("rtcTcpPort")),
     maxFileMb: Number(store.setting("maxFileMb")),
+    maxImageMb: Number(store.setting("maxImageMb")),
+    maxVideoMb: Number(store.setting("maxVideoMb")),
+    maxAudioMb: Number(store.setting("maxAudioMb")),
     filesQuotaMb: Number(store.setting("filesQuotaMb")),
   };
 }
@@ -123,6 +126,12 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", "The file size limit must be between 0 (off) and 4096 MB.");
     next.maxFileMb = String(mb);
   }
+  for (const [key, label] of [["maxImageMb", "image"], ["maxVideoMb", "video"], ["maxAudioMb", "sound"]] as const) {
+    if (input[key] === undefined) continue;
+    const mb = Number(input[key]);
+    if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", `The ${label} size limit must be between 0 (off) and 4096 MB.`);
+    next[key] = String(mb);
+  }
   if (input.filesQuotaMb !== undefined) {
     const mb = Number(input.filesQuotaMb);
     if (!Number.isInteger(mb) || mb < 1 || mb > 1_000_000) throw new HttpError(400, "invalid", "The file storage limit must be at least 1 MB.");
@@ -157,7 +166,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb"];
+  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb"];
   let restart = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
     if (store.setting(key) === value) continue;
@@ -228,7 +237,8 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     const who = remoteAddress(request);
     const reads = method === "GET";
     if (!reads && !sameOrigin(request)) throw new HttpError(403, "forbidden", "Cross-site request refused.");
-    const body = reads || method === "DELETE" ? {} : await readJson(request);
+    // An emoji arrives as base64 in JSON, so its route takes a larger body.
+    const body = reads || method === "DELETE" ? {} : await readJson(request, path === "/emojis" ? 512 * 1024 : undefined);
     const needsSetup = !store.setting("panelPassword");
 
     if (reads && path === "/state") return sendJson(response, 200, { setup: needsSetup, signedIn: !needsSetup && signedIn(request), version: context.version });
@@ -337,6 +347,28 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     const key = /^\/keys\/([\w-]+)$/.exec(path);
     if (key && method === "DELETE") {
       if (!store.revokePrivilegeKey(key[1])) throw new HttpError(404, "not_found", "That key was already used or removed.");
+      return sendJson(response, 200, { ok: true });
+    }
+
+    // Emoji
+    if (reads && path === "/emojis") return sendJson(response, 200, { emojis: store.emojis() });
+    if (method === "POST" && path === "/emojis") {
+      const data = typeof body.data === "string" ? Buffer.from(body.data, "base64") : Buffer.alloc(0);
+      return sendJson(response, 200, { ok: true, emoji: hub.addEmoji(PANEL, body.name, data) });
+    }
+    const emoji = /^\/emojis\/([\w-]+)$/.exec(path);
+    if (emoji && method === "GET") {
+      const { emoji: found, path: file } = hub.openEmoji(emoji[1]);
+      response.writeHead(200, {
+        "Content-Type": found.type,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=86400",
+      });
+      return void response.end(readFileSync(file));
+    }
+    if (emoji && method === "DELETE") {
+      hub.deleteEmoji(PANEL, emoji[1]);
       return sendJson(response, 200, { ok: true });
     }
 

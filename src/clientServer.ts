@@ -4,6 +4,7 @@
 //   WS   /api/ws        live state and requests (docs/protocol.md)
 //   /rtc…               LiveKit signalling, passed through to the voice service
 
+import { createReadStream } from "node:fs";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import { connect } from "node:net";
@@ -21,9 +22,9 @@ import type { Certificate } from "./tls.ts";
 // Nothing here relies on cookies.
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Range",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
+  "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
   "Access-Control-Max-Age": "600",
 };
 /** Also how fresh the ping shown in client info is. */
@@ -86,6 +87,29 @@ export function startClientServer(options: {
         if (!request.complete) response.setHeader("Connection", "close");
         throw failure;
       }
+    }
+    // Chat attachments: uploaded before the message that carries them is sent.
+    if (pathname === "/api/attachments" && request.method === "POST") {
+      const url = new URL(request.url ?? "/", "https://server");
+      const connection = hub.sessionConnection(url.searchParams.get("token"));
+      const size = Number(request.headers["content-length"]);
+      const claimed = String(request.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+      try {
+        const attachment = await hub.addAttachment(connection, url.searchParams.get("channel"), url.searchParams.get("name"), claimed, size, request);
+        return sendJson(response, 200, { ok: true, attachment }, CORS);
+      } catch (failure) {
+        if (!request.complete) response.setHeader("Connection", "close");
+        throw failure;
+      }
+    }
+    const media = /^\/api\/(attachments|emojis)\/([\w-]+)$/.exec(pathname);
+    if (media && (request.method === "GET" || request.method === "HEAD")) {
+      const url = new URL(request.url ?? "/", "https://server");
+      hub.sessionConnection(url.searchParams.get("token"));
+      const found = media[1] === "emojis"
+        ? (({ emoji, path }) => ({ path, type: emoji.type, size: emoji.size, name: `${emoji.name}` }))(hub.openEmoji(media[2]))
+        : (({ attachment, path }) => ({ path, type: attachment.type, size: attachment.size, name: attachment.name }))(hub.openAttachment(media[2]));
+      return sendMedia(request, response, found);
     }
     if (pathname.startsWith("/api/files/") && request.method === "GET") {
       const url = new URL(request.url ?? "/", "https://server");
@@ -235,4 +259,43 @@ export function startClientServer(options: {
       });
     });
   });
+}
+
+/**
+ * Sends an attachment or emoji as the type its bytes proved, for the app to
+ * show: never as anything a browser would run, and in ranges so a video or
+ * sound can be scrubbed.
+ */
+function sendMedia(request: IncomingMessage, response: ServerResponse, file: { path: string; type: string; size: number; name: string }): void {
+  const headers: Record<string, string | number> = {
+    ...CORS,
+    "Content-Type": file.type,
+    "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "private, max-age=86400, immutable",
+    "Accept-Ranges": "bytes",
+  };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(request.headers.range ?? ""));
+  let start = 0;
+  let end = file.size - 1;
+  if (range && (range[1] || range[2])) {
+    if (range[1]) {
+      start = Number(range[1]);
+      if (range[2]) end = Math.min(Number(range[2]), end);
+    } else {
+      start = Math.max(0, file.size - Number(range[2]));
+    }
+    if (start > end || start >= file.size) {
+      response.writeHead(416, { ...headers, "Content-Range": `bytes */${file.size}` }).end();
+      return;
+    }
+    response.writeHead(206, { ...headers, "Content-Range": `bytes ${start}-${end}/${file.size}`, "Content-Length": end - start + 1 });
+  } else {
+    response.writeHead(200, { ...headers, "Content-Length": file.size });
+  }
+  if (request.method === "HEAD") return void response.end();
+  const stream = createReadStream(file.path, { start, end });
+  stream.on("error", () => response.destroy());
+  stream.pipe(response);
 }

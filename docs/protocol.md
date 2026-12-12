@@ -27,9 +27,12 @@ Frames are JSON text. The app sends requests `{ id, op, … }` and gets `{ re: i
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `protocol`, `server`, `me`, `channels`, `members`, `voice`, `limits` | Full state on connect |
+| `hello` | `protocol`, `server`, `me`, `channels`, `members`, `voice`, `limits`, `emojis` | Full state on connect. `limits` is `{ message, bitrate, file, attachments: { image, video, audio } }` (bytes; 0 refuses that kind) |
 | `channels` | `channels` | The channel list changed (always the whole list) |
-| `presence` | `members` | Who is online and where (always the whole list) |
+| `presence` | `members` | Who is online and where (always the whole list). Each is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin, away, awayMessage }` |
+| `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
+| `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent back to the typist. Show it for about 6 seconds, or until their message arrives |
+| `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
 | `me` | `me` | Your role or server mute changed |
 | `message` | `message` | New text message |
 | `message.updated` | `message` | A message was edited or deleted (`deleted: true`, empty `body`) |
@@ -48,9 +51,10 @@ Shapes: a **channel** is `{ id, name, topic, position, parentId, codec, bitrate,
 | --- | --- | --- | --- |
 | `channel.join` | `channelId` | `channelId`, `token` | Anyone |
 | `channel.leave` | | | Anyone |
-| `voice.state` | `muted`, `deafened` | | Anyone |
+| `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
+| `typing` | `channelId` | | Anyone; passed on at most every 2 seconds per person, and again at once after they send |
 | `text.history` | `channelId`, `before?` | `messages` (oldest first, up to 50), `hasMore` | Anyone |
-| `text.send` | `channelId`, `body` | `message` | Anyone |
+| `text.send` | `channelId`, `body`, `attachmentIds?` (up to 4) | `message` | Anyone; `body` may be empty when there are attachments |
 | `text.edit` | `messageId`, `body` | `message` | The author |
 | `text.delete` | `messageId` | | The author, or `message.moderate` |
 | `key.redeem` | `key` | | Anyone; grants admin once |
@@ -86,6 +90,20 @@ Each channel holds files for everyone on the server. A **file** is `{ id, channe
 | `GET /api/files/{id}?token=` | Sends the file as `application/octet-stream` with `Content-Disposition: attachment` |
 
 `token` is the session token of a connected app, as on the WebSocket. Names are cleaned of path separators and control characters. Files are never served for display, only for saving. Deleting a channel deletes its files.
+
+## Chat attachments and emoji
+
+Images, video and sound can be sent in a channel's chat. Upload each first, then send its id with the message in `text.send`. An **attachment** is `{ id, kind, type, name, size }` with `kind` one of `image`, `video`, `audio`; every message carries `attachments` (often empty).
+
+| Request | Does |
+| --- | --- |
+| `POST /api/attachments?token=&channel=&name=` | Stores the body for a message about to be sent. `Content-Type` must be one of `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `video/mp4`, `video/webm`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `audio/webm`, `audio/mp4`, and the file's first bytes must agree with it. Replies `{ ok, attachment }` |
+| `GET /api/attachments/{id}?token=` | Sends it as the type its bytes proved, inline, with `nosniff` and a sandboxing `Content-Security-Policy`. Supports `Range` so video and sound can seek |
+| `GET /api/emojis/{id}?token=` | Sends a custom emoji's image the same way |
+
+The largest image, video and sound are set in the panel (**Chat uploads**) and count towards the file storage limit. An attachment can be sent once, by its uploader, in the channel it was uploaded to; one never sent is removed after an hour. Deleting a message or channel deletes its attachments.
+
+**Custom emoji** are added and removed in the panel. Each has a shortcut name of 2 to 32 lowercase letters, numbers and underscores, typed in messages as `:name:`; the server stores the text and apps draw the picture. Images are PNG, GIF, WebP or JPEG, up to 256 KB.
 
 ## Voice
 

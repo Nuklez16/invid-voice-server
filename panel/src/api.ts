@@ -98,6 +98,16 @@ export interface Settings {
   rtcTcpPort: number;
   maxFileMb: number;
   filesQuotaMb: number;
+  maxImageMb: number;
+  maxVideoMb: number;
+  maxAudioMb: number;
+}
+
+export interface Emoji {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
 }
 
 export interface LogLine {

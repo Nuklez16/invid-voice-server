@@ -493,3 +493,10 @@ input[type="checkbox"] {
     overflow-x: auto;
   }
 }
+
+.emoji-preview {
+  display: block;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+}

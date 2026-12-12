@@ -338,3 +338,122 @@ test("channel files: upload, list, limits, and who may delete", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("away, typing and connection quality reach the others", async () => {
+  const { hub, join, refused } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const lobby = ana.events("hello")[0].channels[0].id;
+  assert.deepEqual(ana.events("quality").at(-1)!.members.map((entry: Frame) => entry.id).sort(), [1]);
+
+  await ben.ask({ op: "voice.state", muted: false, deafened: false, away: true, awayMessage: "  making dinner  " });
+  const bens = ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 2);
+  assert.equal(bens.away, true);
+  assert.equal(bens.awayMessage, "making dinner");
+  // Saying you are away is not activity.
+  ben.connection.activeAt -= 60_000;
+  await ben.ask({ op: "voice.state", muted: false, deafened: false, away: true, awayMessage: "" });
+  assert.ok(hub.memberInfo(2).idleMs >= 60_000);
+  await ben.ask({ op: "voice.state", muted: false, deafened: false, away: false, awayMessage: "ignored" });
+  assert.equal(ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 2).awayMessage, "");
+
+  // Typing reaches everyone else, not the typist, and at most every two seconds.
+  await ben.ask({ op: "typing", channelId: lobby });
+  await ben.ask({ op: "typing", channelId: lobby });
+  assert.deepEqual(ana.events("typing").map((frame) => [frame.channelId, frame.userId]), [[lobby, 2]]);
+  assert.equal(ben.events("typing").length, 0);
+  // Sending a message ends it, so the next keystroke is passed on at once.
+  await ben.ask({ op: "text.send", channelId: lobby, body: "back" });
+  await ben.ask({ op: "typing", channelId: lobby });
+  assert.equal(ana.events("typing").length, 2);
+  await refused(ben.ask({ op: "typing", channelId: "nope" }), "not_found");
+
+  hub.pinged(ben.connection, 31);
+  await ben.ask({ op: "channel.join", channelId: lobby });
+  await ben.ask({ op: "stats.report", lossSent: 1.24, lossReceived: 4.56 });
+  assert.deepEqual(hub.quality().find((entry) => entry.id === 2), { id: 2, ping: 31, loss: 4.6 });
+  assert.equal(hub.quality().find((entry) => entry.id === 1)!.loss, null);
+});
+
+const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+
+test("chat attachments are checked by their bytes, sent with a message, and cleared with it", async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-attach-"));
+  try {
+    const { store, hub, join, refused } = setup(dir);
+    const ana = join(1, "ana");
+    const ben = join(2, "ben");
+    const lobby = ana.events("hello")[0].channels[0].id;
+    assert.deepEqual(ana.events("hello")[0].limits.attachments, { image: 10 * 1048576, video: 50 * 1048576, audio: 20 * 1048576 });
+    const upload = (who: typeof ana, name: string, type: string, bytes: Buffer, channelId: string = lobby) =>
+      hub.addAttachment(who.connection, channelId, name, type, bytes.length, Readable.from([bytes]));
+
+    const image = await upload(ana, "clutch.png", "image/png", Buffer.concat([PNG, Buffer.alloc(100)]));
+    assert.equal(image.kind, "image");
+    assert.equal(image.type, "image/png");
+    // A file that claims to be an image but is not is refused and not kept.
+    await refused(upload(ana, "evil.png", "image/png", Buffer.from("<script>alert(1)</script>")), "invalid");
+    await refused(upload(ana, "page.html", "text/html", Buffer.from("<html>")), "invalid");
+    const sound = await upload(ana, "call.ogg", "audio/ogg", Buffer.from("OggS\0\x02rest of the file"));
+    assert.equal(sound.type, "audio/ogg");
+    const video = await upload(ana, "round.webm", "video/webm", Buffer.from("1a45dfa3000000000000000000000000", "hex"));
+    assert.equal(video.type, "video/webm");
+    assert.equal(readdirSync(dir).length, 3);
+
+    // Someone else's attachment cannot be sent, nor one meant for another channel.
+    await refused(ben.ask({ op: "text.send", channelId: lobby, body: "mine now", attachmentIds: [image.id] }), "invalid");
+    const { message } = await ana.ask({ op: "text.send", channelId: lobby, body: "", attachmentIds: [image.id, sound.id] }) as Frame;
+    assert.equal(message.body, "");
+    assert.deepEqual(message.attachments.map((item: Frame) => item.name), ["clutch.png", "call.ogg"]);
+    assert.deepEqual(ben.events("message").at(-1)!.message.attachments.map((item: Frame) => item.kind), ["image", "audio"]);
+    assert.deepEqual((await ben.ask({ op: "text.history", channelId: lobby }) as Frame).messages.at(-1).attachments.length, 2);
+    // Sent once only.
+    await refused(ana.ask({ op: "text.send", channelId: lobby, body: "again", attachmentIds: [image.id] }), "invalid");
+    await refused(ana.ask({ op: "text.send", channelId: lobby, body: "" }), "invalid");
+    assert.equal(hub.openAttachment(image.id).attachment.type, "image/png");
+
+    // Limits come from the panel's settings; 0 refuses that kind.
+    store.setSetting("maxVideoMb", "0");
+    await refused(upload(ana, "b.webm", "video/webm", Buffer.from("1a45dfa3", "hex")), "files_off");
+    store.setSetting("maxImageMb", "1");
+    await refused(hub.addAttachment(ana.connection, lobby, "big.png", "image/png", 2 * 1048576, Readable.from([PNG])), "too_large");
+
+    // Deleting the message deletes what it carried.
+    await ana.ask({ op: "text.delete", messageId: message.id });
+    assert.deepEqual(readdirSync(dir), [video.id], "only the unsent video is left");
+    assert.throws(() => hub.openAttachment(image.id), (error) => error instanceof Refusal && error.code === "not_found");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom emoji are added and removed from the panel and announced", () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "invid-voice-emoji-"));
+  try {
+    const { hub, join } = setup(dir);
+    const ana = join(1, "ana");
+    const code = (work: () => unknown) => {
+      try {
+        work();
+      } catch (error) {
+        return (error as Refusal).code;
+      }
+      return "ok";
+    };
+    const emoji = hub.addEmoji(PANEL, ":GG:", PNG);
+    assert.equal(emoji.name, "gg");
+    assert.deepEqual(ana.events("emojis").at(-1)!.emojis, [{ id: emoji.id, name: "gg" }]);
+    assert.deepEqual(join(2, "ben").events("hello")[0].emojis, [{ id: emoji.id, name: "gg" }]);
+    assert.equal(code(() => hub.addEmoji(PANEL, "gg", PNG)), "invalid", "names are unique");
+    assert.equal(code(() => hub.addEmoji(PANEL, "bad name!", PNG)), "invalid");
+    assert.equal(code(() => hub.addEmoji(PANEL, "text", Buffer.from("not an image"))), "invalid");
+    assert.equal(code(() => hub.addEmoji(PANEL, "huge", Buffer.concat([PNG, Buffer.alloc(300 * 1024)]))), "too_large");
+    assert.equal(code(() => hub.addEmoji({ name: "ana", permissions: [], memberId: 1 }, "mine", PNG)), "forbidden");
+    assert.equal(hub.openEmoji(emoji.id).emoji.type, "image/png");
+    hub.deleteEmoji(PANEL, emoji.id);
+    assert.deepEqual(ana.events("emojis").at(-1)!.emojis, []);
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
