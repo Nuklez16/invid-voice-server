@@ -1,0 +1,43 @@
+:root {
+  color-scheme: dark;
+  --ui-canvas: #0b0b0c;
+  --ui-sunken: #0f0f10;
+  --ui-surface: #141415;
+  --ui-raised: #1b1b1d;
+  --ui-overlay: #232325;
+  --ui-muted-fill: #26262a;
+  --ui-text: #f4f4f5;
+  --ui-text-2: #d4d4d8;
+  --ui-text-3: #8b8b91;
+  --ui-disabled: #5e5e64;
+  --ui-accent: #f22043;
+  --ui-accent-hover: #d01a3a;
+  --ui-accent-text: #ff5c78;
+  --ui-accent-tint: rgb(242 32 67 / 12%);
+  --ui-accent-line: rgb(242 32 67 / 45%);
+  --ui-danger-text: #ff8a9e;
+  --ui-info: #7fb0f0;
+  --ui-info-tint: rgb(59 125 216 / 12%);
+  --ui-info-line: rgb(59 125 216 / 45%);
+  --ui-warn: #fbbf24;
+  --ui-warn-tint: rgb(251 191 36 / 12%);
+  --ui-online: #4ade80;
+  --ui-online-tint: rgb(74 222 128 / 12%);
+  --ui-border: #232325;
+  --ui-control-border: #2e2e31;
+  --ui-control-hover: #45454a;
+  --ui-focus-ring: 0 0 0 3px rgb(242 32 67 / 25%);
+  --ui-shadow-pop: 0 8px 24px rgb(0 0 0 / 50%);
+  --ui-shadow-dialog: 0 24px 64px rgb(0 0 0 / 60%);
+
+  --ui-font-ui: "Inter Variable", system-ui, sans-serif;
+  --ui-font-display: "Saira Condensed", "Arial Narrow", sans-serif;
+  --ui-font-brand: "Causten", var(--ui-font-display);
+  --ui-font-mono: ui-monospace, Menlo, Consolas, monospace;
+
+  --ui-radius-control: 4px;
+  --ui-radius-panel: 6px;
+  --ui-radius-pill: 999px;
+  --ui-nav-height: 64px;
+  --ui-pane-head: 72px;
+}
