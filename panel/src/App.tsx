@@ -1091,6 +1091,14 @@ function SettingsTab({ onSignedOut }: TabProps) {
           <Field label="Server name"><input class="input" required maxLength={60} {...text("serverName")} /></Field>
           <Field label="User limit"><input class="input" type="number" min={1} max={1000} required {...text("maxUsers")} /></Field>
         </div>
+        <div class="field" role="group" aria-labelledby="name-colour-label">
+          <span id="name-colour-label">Default name colour</span>
+          <div class="row">
+            <label class="check"><input type="checkbox" checked={Boolean(form.nameColour)} onChange={(event) => setForm({ ...form, nameColour: event.currentTarget.checked ? "#99aab5" : "" })} /> Colour</label>
+            <input type="color" aria-label="Default name colour" disabled={!form.nameColour} value={form.nameColour || "#99aab5"} onInput={(event) => setForm({ ...form, nameColour: event.currentTarget.value })} />
+          </div>
+          <small>For people whose roles have no colour, such as guests. Off uses the app's normal text colour.</small>
+        </div>
         <div class="grid">
           <Field label="Server password" hint={form.hasServerPassword ? "A password is set. Type a new one to change it." : "Leave empty to let any Invid account connect."}>
             <input class="input" type="password" autoComplete="new-password" maxLength={128} value={serverPassword} onInput={(event) => setServerPassword(event.currentTarget.value)} />

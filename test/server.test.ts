@@ -478,6 +478,12 @@ test("the panel needs the setup code, then starts and stops voice and manages th
 
   const saved = await call(`${panel}/api/settings`, { method: "PUT", body: { maxUsers: 10, serverPassword: "hunter22" }, cookie });
   assert.deepEqual([saved.body.restartNeeded, saved.body.settings.maxUsers, saved.body.settings.hasServerPassword], [false, 10, true]);
+  const coloured = await call(`${panel}/api/settings`, { method: "PUT", body: { nameColour: "#3E63DD" }, cookie });
+  assert.deepEqual([coloured.body.restartNeeded, coloured.body.settings.nameColour], [false, "#3e63dd"]);
+  const badColour = await call(`${panel}/api/settings`, { method: "PUT", body: { nameColour: "red; background: url(x)" }, cookie });
+  assert.equal(badColour.status, 400);
+  const plain = await call(`${panel}/api/settings`, { method: "PUT", body: { nameColour: null }, cookie });
+  assert.equal(plain.body.settings.nameColour, "");
   assert.equal(JSON.stringify(saved.body).includes("scrypt"), false, "hashes never leave the server");
   const locked = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(3).deviceId, pass: issuer.pass(serverId, { id: 3, name: "cy" }) } });
   assert.deepEqual([locked.status, locked.body.error], [403, "password_required"]);

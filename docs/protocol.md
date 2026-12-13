@@ -80,7 +80,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
 | `moved` | `channelId`, `reason` | Leave the old media group. A null channel removes you from voice. |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
-| `server` | `server` | The server was renamed |
+| `server` | `server` | The server was renamed, or its default name colour changed. `server` is `{ id, name, version, nameColour }`, as in `hello`; `nameColour` is `#rrggbb` for people whose roles have no colour, or `null` for the app's own text colour |
 | `kicked`, `banned` | `reason` | You were removed; the connection closes with code 4002 |
 | `left` | `reason` (empty) | Your `member.leave` went through; the connection closes with code 4002. Don't reconnect |
 | `replaced` | | You connected from somewhere else |
