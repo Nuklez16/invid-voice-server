@@ -1,7 +1,7 @@
 {
   "name": "invid-voice-server",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing over QUIC.",
   "type": "module",
   "license": "UNLICENSED",
@@ -17,7 +17,8 @@
     "pretest": "cargo build --locked --manifest-path native/Cargo.toml --target-dir native/target --example peer",
     "test": "node --test --test-force-exit 'test/*.test.ts'",
     "build:relay": "node packaging/relay.ts",
-    "package": "npm run build:panel && node packaging/build.ts"
+    "package": "npm run build:panel && node packaging/build.ts",
+    "publish:update": "node packaging/publish.ts"
   },
   "dependencies": {
     "@peculiar/x509": "^1.14.0",

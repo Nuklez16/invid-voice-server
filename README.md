@@ -52,6 +52,27 @@ npm run package              # dist/*.tar.gz and dist/*.zip
 
 `npm run dev:panel` serves the panel with hot reload on port 1430 against a running server.
 
+## Releasing
+
+Releases are built and published from a release machine, not GitHub Actions. Building the Windows package on Linux needs `gcc-mingw-w64-x86-64`, `nasm` and Rust's `x86_64-pc-windows-gnu` target. Publishing needs the AWS CLI and a release env file, by default `/root/.config/invid/release.env` (set `INVID_RELEASE_ENV` to use another), readable only by its owner:
+
+| Name | Value |
+| --- | --- |
+| `R2_ACCOUNT_ID` | Cloudflare account of the `invid-desktop-updates` bucket |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | The Access Key ID and Secret Access Key of an R2 API token with Object Read & Write on that bucket. R2 takes the S3 protocol, so uploads go through the AWS CLI pointed at R2; nothing goes to Amazon. |
+| `INVID_SERVER_UPDATE_KEY` | The update signing key: Ed25519, PKCS#8 PEM, base64 on one line |
+
+Keep a backup of the signing key. Installed servers accept only updates it signs, and its public half is `UPDATE_PUBLIC_KEY` in `src/updater.ts`.
+
+```sh
+# after bumping the version and tagging v<version>
+npm ci && npm run typecheck && npm test
+npm run package
+npm run publish:update -- --github --notes notes.md   # R2 feed, then the GitHub release
+```
+
+`publish:update` uploads both packages to `voice-server/<version>/` and reads them back, then signs and replaces `voice-server/latest.json`, which servers check every 6 hours (see [Automatic updates](docs/operating.md#automatic-updates)). It refuses a version that isn't newer than the published one. `release.yml` still builds the same packages when Actions can run.
+
 To connect without Invid.au, point the server at a key you control: `node src/main.ts --data ./.data --keys ./my-keys.json`, where the file is a JWKS like the one `test/helpers.ts` writes.
 
 ## Layout

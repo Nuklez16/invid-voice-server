@@ -8,8 +8,10 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+systemctl disable -q --now invid-voice-update.timer invid-voice-update.path 2>/dev/null || true
 systemctl disable -q --now invid-voice 2>/dev/null || true
 rm -f /etc/systemd/system/invid-voice.service /etc/sysctl.d/60-invid-voice.conf /usr/local/bin/invid-voice
+rm -f /etc/systemd/system/invid-voice-update.service /etc/systemd/system/invid-voice-update.timer /etc/systemd/system/invid-voice-update.path
 systemctl daemon-reload
 rm -rf /opt/invid-voice
 

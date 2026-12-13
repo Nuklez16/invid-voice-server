@@ -301,6 +301,8 @@ export const DEFAULT_SETTINGS = {
   maxAudioMb: "20",
   /** "1" gives the server a history device so newcomers read text history at once (docs/e2ee.md). */
   historyEscrow: "0",
+  /** "1" installs signed updates as soon as they are published (src/updater.ts). */
+  autoUpdate: "1",
   /** Anti-spam: messages one person may send in 10 seconds. */
   spamMessages: "8",
   /** Anti-spam: the most people and roles one message may mention. */

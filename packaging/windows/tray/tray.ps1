@@ -21,6 +21,8 @@ $panelUrl = 'http://127.0.0.1:9988'
 $panelPort = 9988
 $modeFile = Join-Path $prefix 'run-mode.json'
 $switchFile = Join-Path $prefix 'state\switch.json'
+$updateFile = Join-Path $prefix 'state\update.json'
+$updateScript = Join-Path $prefix 'update.ps1'
 $prefsKey = 'HKCU:\Software\Invid\Voice Server'
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
@@ -80,6 +82,8 @@ $script:crashes = New-Object System.Collections.ArrayList
 $script:restartAt = [DateTime]::MinValue
 $script:status = 'stopped'
 $script:lastSwitchAt = 0
+$script:lastUpdateAt = -1
+$script:update = $null
 
 function Test-Owner {
   return (-not $script:mode.userSid) -or ($script:mode.userSid -eq $me)
@@ -222,6 +226,8 @@ $startItem = $menu.Items.Add('Start')
 $stopItem = $menu.Items.Add('Stop')
 $restartItem = $menu.Items.Add('Restart')
 $menu.Items.Add('-') | Out-Null
+$updateItem = $menu.Items.Add('Check for updates...')
+$updateItem.Visible = (Test-Path -LiteralPath $updateScript)
 $signInItem = $menu.Items.Add('Start when I sign in')
 $signInItem.CheckOnClick = $true
 $signInItem.Checked = ((Get-Pref 'StartAtSignIn' 1) -ne 0)
@@ -277,6 +283,58 @@ function Update-Status {
   $startItem.Enabled = $controls -and ($script:status -eq 'stopped')
   $stopItem.Enabled = $controls -and ($script:status -eq 'running' -or $script:status -eq 'starting')
   $restartItem.Enabled = $controls -and ($script:status -eq 'running')
+}
+
+# --- Updates -------------------------------------------------------------------
+# update.ps1 runs as SYSTEM every 6 hours (a scheduled task) and writes what it
+# found or did to state\update.json; this shows it and offers to run it now.
+function Read-Update {
+  try { return (Get-Content -LiteralPath $updateFile -Raw -Encoding UTF8) | ConvertFrom-Json } catch { return $null }
+}
+
+function Update-UpdateItem {
+  $u = $script:update
+  $updateItem.Enabled = $true
+  $updateItem.Text = 'Check for updates...'
+  if (-not $u) { return }
+  $fresh = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [double]$u.at) -lt 3600000
+  if (($u.state -eq 'downloading' -or $u.state -eq 'installing' -or $u.state -eq 'checking') -and $fresh) {
+    $updateItem.Enabled = $false
+    if ($u.state -eq 'checking') { $updateItem.Text = 'Checking for updates...' } else { $updateItem.Text = "Updating to $($u.target)..." }
+  } elseif ($u.state -eq 'available' -and $u.latest) {
+    $updateItem.Text = "Install update $($u.latest)..."
+  }
+}
+
+function Invoke-UpdateTick {
+  $u = Read-Update
+  $script:update = $u
+  Update-UpdateItem
+  if (-not $u) { if ($script:lastUpdateAt -lt 0) { $script:lastUpdateAt = 0 }; return }
+  $at = [double]$u.at
+  $first = $script:lastUpdateAt -lt 0
+  if ($at -eq $script:lastUpdateAt) { return }
+  $script:lastUpdateAt = $at
+  $recent = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $at) -lt 600000
+  # At start only an update that just finished: installing restarts this tray.
+  if ($first -and -not ($u.state -eq 'done' -and $recent)) { return }
+  if ($u.state -eq 'done') { Show-Balloon "Updated to version $($u.target)." ([System.Windows.Forms.ToolTipIcon]::Info) }
+  elseif ($u.state -eq 'failed' -and $u.message) { Show-Balloon ([string]$u.message) ([System.Windows.Forms.ToolTipIcon]::Warning) }
+  elseif ($u.state -eq 'available') { Show-Balloon "Version $($u.latest) is available. Install it from this menu or the web panel." ([System.Windows.Forms.ToolTipIcon]::Info) }
+}
+
+function Invoke-UpdateNow {
+  $text = 'Check for updates now? If there is a newer version it installs straight away: the server restarts and everyone connected drops for a moment. Windows asks for administrator rights.'
+  $answer = [System.Windows.Forms.MessageBox]::Show($text, 'Invid Voice Server', [System.Windows.Forms.MessageBoxButtons]::OKCancel, [System.Windows.Forms.MessageBoxIcon]::Question)
+  if ($answer -ne [System.Windows.Forms.DialogResult]::OK) { return }
+  $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $updateScript + '" -Install'
+  try {
+    Start-Process -FilePath $powershell -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -WorkingDirectory (Join-Path $env:SystemRoot 'System32') | Out-Null
+    Show-Balloon 'Checking for updates. This menu shows what happens.' ([System.Windows.Forms.ToolTipIcon]::Info)
+  } catch {
+    # Cancelled at the UAC prompt.
+  }
 }
 
 function Invoke-Action([string]$action) {
@@ -341,6 +399,7 @@ function Invoke-Tick {
   } catch {
     if ($script:lastSwitchAt -eq 0) { $script:lastSwitchAt = 1 }
   }
+  Invoke-UpdateTick
   Update-Status
 }
 
@@ -360,6 +419,7 @@ $stopItem.add_Click({
   }
 })
 $restartItem.add_Click({ Invoke-Safely { Invoke-Action 'restart' } })
+$updateItem.add_Click({ Invoke-Safely { Invoke-UpdateNow } })
 $signInItem.add_Click({
   Invoke-Safely {
     if (-not (Test-Path -LiteralPath $prefsKey)) { New-Item -Path $prefsKey -Force | Out-Null }

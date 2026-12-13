@@ -45,7 +45,7 @@ Get-NetFirewallRule -DisplayName 'Invid Voice Server (*' -ErrorAction SilentlyCo
 
 # This script lives in the folder it removes, so step out of it first.
 Set-Location -LiteralPath $env:TEMP
-foreach ($folder in $prefix, "$prefix.new", "$prefix.old") {
+foreach ($folder in $prefix, "$prefix.new", "$prefix.old", "$prefix.update") {
   if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

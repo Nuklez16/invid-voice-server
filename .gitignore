@@ -7,3 +7,10 @@ panel/dist/
 *.log
 
 /native/target/
+
+# Local environment, and release credentials (release.env holds the R2 keys
+# and the update signing key: keep it outside the repo, in ~/.config/invid/)
+.env
+.env.*
+*.env
+!.env.example

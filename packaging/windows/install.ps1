@@ -30,7 +30,7 @@ $here = $PSScriptRoot
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $runValue = 'InvidVoiceServerTray'
 $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Invid Voice Server.lnk'
-$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'uninstall.ps1', 'VERSION')
+$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'uninstall.ps1', 'update.ps1', 'VERSION')
 
 # --- Checks, before anything is stopped ---------------------------------------
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This package is for 64-bit Windows.' }
