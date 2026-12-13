@@ -35,6 +35,10 @@ function loadEnv(path: string): Record<string, string> {
     const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
     if (match && !line.trimStart().startsWith("#")) values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, "$2");
   }
+  // The GitHub secrets' names (UPDATE_R2_*) work too.
+  values.R2_ACCOUNT_ID ||= values.UPDATE_R2_ACCOUNT_ID ?? "";
+  values.AWS_ACCESS_KEY_ID ||= values.UPDATE_R2_ACCESS_KEY_ID ?? "";
+  values.AWS_SECRET_ACCESS_KEY ||= values.UPDATE_R2_SECRET_ACCESS_KEY ?? "";
   for (const name of ["R2_ACCOUNT_ID", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "INVID_SERVER_UPDATE_KEY"]) {
     if (!values[name]) throw new Error(`${name} is empty in ${path}.`);
   }
