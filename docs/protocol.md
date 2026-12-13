@@ -38,6 +38,7 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `channel.description` | A channel's `description` |
 | `channel.limit` | A voice channel's `userLimit`, enforced on `channel.join` |
 | `members.list` | The `member.list` request and the `member.known`, `member.refresh` and `member.forgotten` events: everyone the server knows, connected or not |
+| `member.leave` | The `member.leave` request: leave the server of your own accord |
 | `category.image` | A category's `image`, a custom icon uploaded in the panel |
 
 ## Live connection
@@ -70,7 +71,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
 | `member.known` | `member` | Someone was first seen (their first sign-in), their name changed (names come from Invid.au at sign-in), their roles changed, or they were unbanned. `member` is one entry as in `member.list`; replace the entry with that `userId`. To everyone. Never sent of a banned person. When one change (a role edited or deleted) alters the roles of more than 20 people, `member.refresh` is sent instead |
 | `member.refresh` | (none) | Many people's entries changed at once (a role held by more than 20 people was changed or deleted). Fetch `member.list` again from the start and replace yours. To everyone. Sent instead of a `member.known` for each of them |
-| `member.forgotten` | `userId` | Someone left the server's roster (they were banned): drop them from your `member.list`. To everyone still connected |
+| `member.forgotten` | `userId` | Someone left the server's roster (they were banned, or left with `member.leave`): drop them from your `member.list`. To everyone still connected |
 | `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
 | `message.updated` | `message`, `edited?` | An edit requires `edited: true` and fresh MLS content. Metadata changes preserve content. A message can also be deleted (`deleted: true`, empty `body`, `sealed: null`) |
@@ -81,6 +82,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
 | `server` | `server` | The server was renamed |
 | `kicked`, `banned` | `reason` | You were removed; the connection closes with code 4002 |
+| `left` | `reason` (empty) | Your `member.leave` went through; the connection closes with code 4002. Don't reconnect |
 | `replaced` | | You connected from somewhere else |
 | `closing` | `reason` | The server is shutting down or restarting |
 
@@ -132,13 +134,14 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `member.admin` | `userId`, `admin` | | A shortcut for adding or removing the Admin role through `member.roles` (so only Admins, and the panel) |
 | `member.poke` | `userId`, `sealed?` | | `member.poke`; no rank rule. The person must be connected (`not_found`), not you (`invalid`), and you not timed out (`timed_out`). At most 5 pokes in 30 seconds (`slow_down` with `retryAfter`). `sealed` is checked outside only: addressed from you to them, sealed by a device of yours, `sentAt` within 5 minutes, wrapped only for their devices, at most 32 KB (`invalid`, `too_large`) |
 | `member.kick` | `userId`, `reason?` | | `member.kick` + rank |
+| `member.leave` | | | Anyone, for themselves. Leaves voice, removes all their roles and registered devices (new text keys are no longer wrapped for them; text epochs they could read are rotated), takes them out of `member.list` (everyone gets `member.forgotten`) and writes an audit entry. After the reply, every connection of theirs gets `left` and closes. Bans, time-outs, messages and files stay. Signing in again makes them a member with no roles, listed again (`member.known`); older encrypted history is readable only once someone online shares keys. Allowed even for the last person with the Admin role: the panel can still administer the server |
 | `member.move` | `userId`, `channelId` (null to remove from voice) | | `member.move` + rank; refused (`invalid`) into a text channel, and (`forbidden`) into one the person can't view or join |
 | `member.mute` | `userId`, `muted` | | `member.mute` + rank |
 | `member.timeout` | `userId`, `minutes` (0 to 10080; 0 lifts it) | | `member.mute` + rank. Sends `me` to them and `presence` |
 | `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` (+ rank for a ban). Sends `bans` |
 | `bans.list` | | `bans` | `member.ban` |
 | `member.info` | `userId` | `info` | Anyone |
-| `member.list` | `after?` (a user id) | `members`, `more` | Anyone connected, whatever their roles: the server's whole roster is visible to every member, by design (the app's user list shows everyone the server knows). Everyone the server knows (who has ever signed in), banned people left out, by `userId`, at most 1000 a reply: while `more` is true, ask again with `after` set to the last `userId` you got. Each is `{ userId, name, roleIds, lastSeen }`: `roleIds` their roles, not counting everyone, as in `presence`; `lastSeen` when their last connection closed (a hang-up, a dropped connection, a kick, a ban or the server shutting down; not while another of their connections is still open), in ms, or null if that has never happened. There is no presence here: who is online is `presence`. `member.known`, `member.refresh` and `member.forgotten` keep the list current. Not counted as activity |
+| `member.list` | `after?` (a user id) | `members`, `more` | Anyone connected, whatever their roles: the server's whole roster is visible to every member, by design (the app's user list shows everyone the server knows). Everyone the server knows (who has ever signed in), banned people and people who left with `member.leave` (until they sign in again) left out, by `userId`, at most 1000 a reply: while `more` is true, ask again with `after` set to the last `userId` you got. Each is `{ userId, name, roleIds, lastSeen }`: `roleIds` their roles, not counting everyone, as in `presence`; `lastSeen` when their last connection closed (a hang-up, a dropped connection, a kick, a ban or the server shutting down; not while another of their connections is still open), in ms, or null if that has never happened. There is no presence here: who is online is `presence`. `member.known`, `member.refresh` and `member.forgotten` keep the list current. Not counted as activity |
 | `activity` | | | Anyone; sent while the person talks, so they do not read as idle |
 | `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
 | `files.list` | `channelId` | `files` (newest first), `limit` | Anyone who can view it |
@@ -164,7 +167,7 @@ Two roles are built in: **everyone** (id `everyone`, position 0, held by everybo
 
 **Rank.** You can only create, edit, give, take or reorder roles below your highest role, and only grant permissions you hold. Nobody can kick, ban, mute, move, time out or change the roles of someone whose highest role is at or above their own. Admins (and the panel) are exempt.
 
-**Voice.** The relay checks microphone and sharing permissions separately for every datagram. The hub updates grants on role, channel and mute changes.
+**Voice.** The relay checks microphone and sharing permissions separately for every datagram. The hub updates grants on role, channel and mute changes. When a voice roster changes, someone who stays in the channel keeps the previous generation's grant (and gets no revocation) until the next generation is confirmed, for at most 20 seconds; then a `voice.grant` for the new `room` replaces it. An app may keep sending and playing the previous generation until that grant arrives. Someone who leaves gets a `voice.grant` with epoch 0 and `expired` naming the held generation, then one naming the generation being negotiated (docs/native-communications.md).
 
 Servers from before roles keep their admins in Admin; permission names they stored (`role.grant`, `message.moderate`, `file.manage`) read as `role.manage`, `text.manage` and `text.manage`.
 

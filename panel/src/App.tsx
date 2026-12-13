@@ -840,6 +840,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
           </table>
         )}
       </Card>
+      <PruneInactive busy={busy} act={act} />
       {editing && roles && (
         <MemberRoles
           member={editing}
@@ -867,6 +868,58 @@ function PeopleTab({ onSignedOut }: TabProps) {
         )}
       </Card>
     </>
+  );
+}
+
+/**
+ * Removing members who haven't been seen for a while: the count for a
+ * threshold first, then a confirmation. Each loses their roles and devices
+ * and leaves the member list until they connect again. Bans stay.
+ */
+function PruneInactive({ busy, act }: { busy: boolean; act: (work: () => Promise<unknown>) => Promise<boolean> }) {
+  const [days, setDays] = useState(90);
+  const [count, setCount] = useState<number | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [problem, setProblem] = useState("");
+  const valid = Number.isInteger(days) && days >= 7 && days <= 3650;
+  async function preview() {
+    setChecking(true);
+    setProblem("");
+    try {
+      setCount((await api<{ count: number }>(`/members/inactive/${days}`)).count);
+    } catch (failure) {
+      setProblem(failure instanceof Error ? failure.message : "Couldn't count inactive members.");
+    } finally {
+      setChecking(false);
+    }
+  }
+  async function remove() {
+    if (!count || !confirm(`Remove ${count} member${count === 1 ? "" : "s"} not seen for ${days} days or more? They lose their roles and devices and leave the member list until they connect again. Bans stay.`)) return;
+    if (await act(() => api("/members/prune", { body: { days } }))) setCount(null);
+  }
+  return (
+    <Card title="Remove inactive members">
+      <p class="muted">People not connected now and not seen for this many days lose their roles and devices, and leave the member list. If they connect again they come back as new members. Banned people stay banned.</p>
+      <Notice>{problem}</Notice>
+      <Field label="Not seen for (days)" hint="At least 7.">
+        <input
+          class="input"
+          type="number"
+          min={7}
+          max={3650}
+          value={days}
+          onInput={(event) => { setDays(Number(event.currentTarget.value)); setCount(null); }}
+        />
+      </Field>
+      <div class="table__actions">
+        <button class="button button--sm" disabled={!valid || checking || busy} onClick={() => void preview()}>Check how many</button>
+        {count !== null && (
+          count === 0
+            ? <span class="muted">Nobody matches.</span>
+            : <button class="button button--sm is-danger" disabled={busy} onClick={() => void remove()}>Remove {count} member{count === 1 ? "" : "s"}</button>
+        )}
+      </div>
+    </Card>
   );
 }
 

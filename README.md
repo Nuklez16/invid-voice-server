@@ -1,6 +1,6 @@
 # Invid Voice Server
 
-A self-hosted voice server for [Invid Desktop](https://invid.au). Node manages channels, encrypted history, permissions and the web panel. A Rust relay handles QUIC streams and encrypted media. Protocol 2 requires a coordinated desktop upgrade. Development only until the hybrid MLS implementation has passed independent review.
+A self-hosted voice server for [Invid Desktop](https://invid.au). Node manages channels, encrypted history, permissions and the web panel. A Rust relay handles QUIC streams and encrypted media. Protocol 2 requires Invid Desktop 0.6.0 or later; older apps cannot connect, and Invid Desktop 0.6.0 cannot connect to older servers. The hybrid post-quantum MLS suite comes from pinned release-candidate libraries and has not yet had an independent cryptographic audit.
 
 People connect from Invid Desktop under **Connections**, then **Connect**. They appear under their Invid account name: the app shows the server a short-lived pass signed by Invid.au, so nobody can pose as someone else and your server never sees their Invid session.
 

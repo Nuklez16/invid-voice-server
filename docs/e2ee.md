@@ -14,6 +14,10 @@ Invid E2EE v1 supplies durable archive and file keys. Protocol 2 uses MLS for li
 | Signatures | Ed25519, one key per device |
 | Libraries | WebCrypto for AES-GCM, HKDF, SHA; `@noble/curves` (X25519, Ed25519) and `@noble/post-quantum` (ML-KEM-768) |
 
+## Trust model
+
+Who can join a server is decided by the server: its password, if it has one, and its bans. Encryption devices are trusted on first use. A new device for anyone, yourself included, joins voice and text groups straight away, with a "security keys changed" notice; people who want certainty compare security codes. There is no step where someone approves a new device. That is a deliberate choice, to keep joining and adding a computer easy; the cost is that a server that adds a device for someone is only caught by comparing codes. The server enforces the rest: it refuses a changed key for a registered device, a device registered for someone else, and devices of banned people.
+
 ## Encoding
 
 Binary values in JSON are base64url without padding (`b64`). `bytes(text)` is UTF-8. `‖` is concatenation. Labels are ASCII; numbers in labels are plain decimal. JSON arrays used as signed input are serialised with `JSON.stringify` exactly as written (no spaces), so both sides produce identical bytes. Device ids are sorted by plain code-unit order of their b64 strings.
@@ -80,6 +84,7 @@ Apps accept a commit only if the signature verifies against a pinned device of s
 - **Text.** A new epoch is made when someone is banned or kicked or a device is removed, and for one channel when who can view it changes (a role, a channel override or a role being deleted) (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned who can view the channel (`channel.view`), plus the history device. Older epochs stay readable: history persists.
 - **Threads.** A thread has its own text epochs, with the thread's id as `channelId`, and the same recipients as its channel.
 - **Kicked people.** A kick's rekey leaves out the kicked person's devices, and until they reconnect the server keeps no new wraps for them (it drops any a commit carries). Once back, they ask with `e2ee.keys` and members share what they missed, as for newcomers.
+- **Leaving the server.** `member.leave` removes all of the leaver's devices as below (their wraps go and every channel with a text epoch is rekeyed without them), along with their roles. If they come back they register a new device and, like any newcomer, read older history only once a member shares keys.
 - **Removed devices.** A person may remove their own devices other than the one in use, and an admin (`member.ban`) any device that is not connected; the server also removes devices unseen for 90 days. A removed device's bundle and wraps are deleted and every channel with a text epoch is rekeyed, so it gets no later keys. It can register again later as a fresh device.
 - **Unresponsive devices.** A device asked with `e2ee.rekey` that is still connected but has not committed the epoch within 10 seconds (voice) or 30 seconds (text) is passed over: the server asks the next candidate, and after every one has been tried, starts over. A late commit from a device passed over is still taken for text (the first commit of an epoch wins) and refused as `stale` for voice.
 - **Newcomers to text.** A device with no wrap for some epochs asks with `e2ee.keys`; the server sends `e2ee.need` to online devices holding those epochs, and the first to answer shares them (commit with the same `epoch`, one wrap). Until then the app shows "Waiting for a member to share the keys".

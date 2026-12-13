@@ -8,6 +8,7 @@ import { after as cleanUp, mock, test } from "node:test";
 import { commitPairs, commitSignedBytes, parseBundle } from "../src/e2ee.ts";
 import { unwrapSecret, wrapSecret } from "../src/history.ts";
 import { hashPassword } from "../src/auth.ts";
+import { NativeRelay } from "../src/nativeRelay.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
@@ -51,7 +52,37 @@ function setup(filesDir?: string) {
 }
 
 
-test("connecting gives the server's state and tells everyone who is online", () => {
+test("changes in one turn send one presence frame and one native roster pass", async () => {
+  const { hub, join } = setup();
+  const ana = join(1, "ana");
+  await Promise.resolve();
+  let refreshes = 0;
+  // Stands in for the relay: only its roster refresh is called here.
+  (hub as unknown as { native: { refresh(): void } }).native = { refresh: () => { refreshes++; } };
+  const before = ana.events("presence").length;
+  join(2, "ben");
+  join(3, "cy");
+  join(4, "dee");
+  await Promise.resolve();
+  const sent = ana.events("presence").slice(before);
+  assert.equal(sent.length, 1, "one presence frame for the whole burst");
+  assert.deepEqual(sent[0].members.map((member: Frame) => member.username), ["ana", "ben", "cy", "dee"]);
+  assert.ok(refreshes >= 1);
+  (hub as unknown as { native: undefined }).native = undefined;
+
+  // The relay itself runs one roster pass per turn however often it is asked.
+  let passes = 0;
+  const relay = { refreshQueued: false, refreshNow: () => { passes++; } };
+  for (let i = 0; i < 10; i++) NativeRelay.prototype.refresh.call(relay as unknown as NativeRelay);
+  assert.equal(passes, 0);
+  await Promise.resolve();
+  assert.equal(passes, 1);
+  NativeRelay.prototype.refresh.call(relay as unknown as NativeRelay);
+  await Promise.resolve();
+  assert.equal(passes, 2);
+});
+
+test("connecting gives the server's state and tells everyone who is online", async () => {
   const { store, hub, join } = setup();
   const ana = join(1, "ana");
   const hello = ana.events("hello")[0];
@@ -62,6 +93,8 @@ test("connecting gives the server's state and tells everyone who is online", () 
   assert.equal(hello.voice, "running");
 
   join(2, "ben");
+  // Presence goes out once at the end of the turn.
+  await Promise.resolve();
   assert.deepEqual(ana.events("presence").at(-1)!.members.map((member: Frame) => member.username), ["ana", "ben"]);
   assert.equal(hub.info().online, 2);
   assert.equal(hub.attach("not-a-session", { send() {}, close() {} }), null);

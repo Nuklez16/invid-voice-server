@@ -43,6 +43,12 @@ async fn main() -> Result<()> {
     let conn = ep
         .connect(format!("127.0.0.1:{}", init["port"]).parse()?, "localhost")?
         .await?;
+    // Hold an unauthenticated connection open (no ticket) until stdin closes.
+    if init["hold"] == true {
+        println!("{{\"held\":true}}");
+        while lines.next_line().await?.is_some() {}
+        return Ok(());
+    }
     let (mut control, mut a) = conn.open_bi().await?;
     control
         .write_all(init["ticket"].as_str().unwrap().as_bytes())

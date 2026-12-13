@@ -28,10 +28,21 @@ interface Room {
   failed?: boolean;
 }
 
+/**
+ * How long people who stay in a voice channel keep the previous
+ * generation's media while the next one is negotiated: two stages and slack.
+ */
+export const HOLD_MS = 20_000;
+
+const same = (a: Participant, b: Participant) =>
+  a.session === b.session && a.signingKey === b.signingKey && a.user === b.user && a.sender === b.sender && a.device === b.device;
+
 export class NativeRooms {
   private readonly scope: "voice" | "text";
   private readonly rooms = new Map<string, Room>();
   private readonly grants = new Map<string, string>();
+  /** Voice grants of the previous generation kept for people who stayed, until each deadline. */
+  private readonly held = new Map<string, { deadline: number; generation: string }>();
   private readonly publish: (grant: object) => void;
   private readonly tell: (session: string, data: Record<string, unknown>) => void;
   /** The leader named a member whose key package failed validation. */
@@ -64,6 +75,7 @@ export class NativeRooms {
     const grant = { session, device, user, sender, room: ready ? room.generation : "", epoch: ready ? 1 : 0,
       microphone: !!ready && microphone, screenshare: !!ready && screenshare, bitrate, frameMs };
     const key = JSON.stringify(grant);
+    if (ready) this.held.delete(session);
     if (this.grants.get(session) === key) return;
     this.grants.set(session, key);
     this.publish(grant);
@@ -74,6 +86,7 @@ export class NativeRooms {
   // Members of a group that failed confirmation are added to `unattributed`
   // as well: a mismatch cannot say who was at fault.
   maintain(now = performance.now(), unattributed?: Set<string>): string[] {
+    for (const [session, { deadline }] of this.held) if (deadline <= now) this.release(session);
     const stalled = new Set<string>();
     const renew = new Map<string, boolean>();
     for (const [id, room] of this.rooms) {
@@ -121,15 +134,28 @@ export class NativeRooms {
         m.session === room.members[i].session && m.signingKey === room.members[i].signingKey &&
         m.user === room.members[i].user && m.sender === room.members[i].sender && m.device === room.members[i].device)) {
         room.members = next;
-        for (const member of next) this.grant(member, room);
+        for (const member of next) {
+          // A held grant takes permission changes during negotiation too.
+          if (this.held.has(member.session)) this.hold(member);
+          this.grant(member, room);
+        }
         channels.delete(id);
         continue;
       }
       for (const member of room.members) {
+        const stays = next?.find((m) => same(m, member));
+        if (this.scope === "voice" && stays && this.hold(stays)) continue;
+        // Leaving with a held grant: name the generation whose media stops,
+        // then the one being negotiated (which a 0.6.0 app is waiting on).
+        if (this.held.has(member.session)) this.release(member.session, room.generation);
         this.grant(member, undefined, room.generation);
         this.grants.delete(member.session);
       }
       this.rooms.delete(id);
+    }
+    // Anyone held who is no longer in that channel loses the old media now.
+    for (const session of [...this.held.keys()]) {
+      if (!members.some((m) => m.session === session)) this.release(session);
     }
     for (const [channelId, list] of channels) {
       const generation = randomBytes(32).toString("base64url");
@@ -140,6 +166,44 @@ export class NativeRooms {
         this.tell(member.session, { event: this.scope + ".roster", channelId, generation, roster });
       }
     }
+  }
+
+  /**
+   * Make-before-break: someone staying in a voice channel keeps forwarding
+   * the previous generation with the others who stayed until the next one is
+   * confirmed or the hold ends. Anyone who left is revoked at once, and
+   * joiners get nothing before confirmation. Permissions are applied now.
+   * Returns false when there is no current grant to keep.
+   */
+  private hold(member: Participant): boolean {
+    const key = this.grants.get(member.session);
+    const current = key ? JSON.parse(key) as Record<string, unknown> : undefined;
+    if (!current || current.epoch !== 1) return false;
+    const held = this.held.get(member.session);
+    if (!held) this.held.set(member.session, { deadline: performance.now() + HOLD_MS, generation: String(current.room) });
+    const grant = { ...current, microphone: member.microphone, screenshare: member.screenshare,
+      bitrate: member.bitrate, frameMs: member.frameMs };
+    const next = JSON.stringify(grant);
+    if (next !== key) {
+      this.grants.set(member.session, next);
+      this.publish(grant);
+    }
+    return true;
+  }
+
+  /** Ends a held grant of the previous generation; `also` names a newer one to expire too. */
+  private release(session: string, also?: string): void {
+    const held = this.held.get(session);
+    this.held.delete(session);
+    const key = this.grants.get(session);
+    if (!held || !key) return;
+    const current = JSON.parse(key) as Record<string, unknown>;
+    if (current.room !== held.generation) return;
+    const grant = { ...current, room: "", epoch: 0, microphone: false, screenshare: false };
+    this.grants.set(session, JSON.stringify(grant));
+    this.publish(grant);
+    this.tell(session, { event: "voice.grant", expired: held.generation, ...grant, session: undefined });
+    if (also && also !== held.generation) this.tell(session, { event: "voice.grant", expired: also, ...grant, session: undefined });
   }
 
   current(channelId: string, session: string) {
