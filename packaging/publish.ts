@@ -13,7 +13,7 @@
 // under a version already published. Servers check the signature against the
 // public key in src/updater.ts, so this refuses a key that does not match it.
 // --github also creates the GitHub release v<version> with the packages and
-// SHA256SUMS (with gh, not Actions).
+// SHA256SUMS (with gh, not Actions); --notes <file> gives it its notes.
 
 import { execFileSync } from "node:child_process";
 import { createHash, createPrivateKey } from "node:crypto";
@@ -127,7 +127,12 @@ try {
       exists = false;
     }
     if (exists) execFileSync("gh", ["release", "upload", tag, ...Object.values(files), sumsFile, "--clobber"], { cwd: root, stdio: "inherit" });
-    else execFileSync("gh", ["release", "create", tag, ...Object.values(files), sumsFile, "--verify-tag", "--title", `Invid Voice Server ${version}`, "--generate-notes"], { cwd: root, stdio: "inherit" });
+    else {
+      // --notes <file> gives the release its notes; otherwise GitHub writes them.
+      const at = process.argv.indexOf("--notes");
+      const notes = at > 0 && process.argv[at + 1] ? ["--notes-file", process.argv[at + 1]] : ["--generate-notes"];
+      execFileSync("gh", ["release", "create", tag, ...Object.values(files), sumsFile, "--verify-tag", "--latest", "--title", `Invid Voice Server ${version}`, ...notes], { cwd: root, stdio: "inherit" });
+    }
     console.log(`GitHub release ${tag} has the packages and SHA256SUMS.`);
   }
 } finally {

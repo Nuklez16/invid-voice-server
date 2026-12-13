@@ -68,7 +68,7 @@ Keep a backup of the signing key. Installed servers accept only updates it signs
 # after bumping the version and tagging v<version>
 npm ci && npm run typecheck && npm test
 npm run package
-npm run publish:update -- --github   # R2 feed, then the GitHub release with SHA256SUMS
+npm run publish:update -- --github --notes notes.md   # R2 feed, then the GitHub release
 ```
 
 `publish:update` uploads both packages to `voice-server/<version>/` and reads them back, then signs and replaces `voice-server/latest.json`, which servers check every 6 hours (see [Automatic updates](docs/operating.md#automatic-updates)). It refuses a version that isn't newer than the published one. `release.yml` still builds the same packages when Actions can run.
