@@ -2,7 +2,7 @@
 
 ## What runs
 
-One server process. It keeps `livekit-server` running as a child process, serves the app on one TLS port and the web panel on another. On Linux systemd runs it as the unit `invid-voice`; on Windows it runs as a service or from the tray (see [Windows: service or tray](#windows-service-or-tray)).
+One server process. It keeps `invid-relay` running as a child process, serves the app on one TLS port and the web panel on another. On Linux systemd runs it as the unit `invid-voice`; on Windows it runs as a service or from the tray (see [Windows: service or tray](#windows-service-or-tray)).
 
 | | Linux | Windows |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ One server process. It keeps `livekit-server` running as a child process, serves
 | Logs | `journalctl -u invid-voice` | `C:\ProgramData\InvidVoice\logs` |
 | Command | `invid-voice` | `invid-voice.cmd` in the program folder |
 
-The data folder holds `voice.db` (channels, text, people, settings), the certificate in `tls/` and the generated `livekit.yaml`. Back up the whole folder.
+Back up the entire data folder including voice.db, files, configuration and certificates. Upgrade both binaries together only after the independent cryptography review.
 
 Messages, attachments and channel files are encrypted end to end by the apps, so `voice.db` and `files/` hold ciphertext, public keys and wrapped keys, not anything readable (messages from before encryption excepted). The database runs with `secure_delete`, so deleted messages, keys and secrets are overwritten rather than left in free space in the file. The panel's setup code and the first privilege key are removed from it once setup is done (the key is shown on the Overview until it is used or the server restarts) or once any privilege key is redeemed. The panel password is an scrypt hash (N=2^17); older hashes keep working.
 
@@ -53,7 +53,7 @@ If a certificate cannot be loaded the server falls back to the self-signed one, 
 
 The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au) use Node's defaults.
 
-If the server is behind NAT, forward 9987/tcp, 7882/udp and 7881/tcp. LiveKit finds the public address by itself; when people connect but hear nothing, set **Public IP address** under Settings and restart.
+Forward TCP and UDP on the same app port (default 9987). HTTPS handles bootstrap and files. Control, text and media require UDP. A successful HTTPS probe alone does not prove UDP connectivity.
 
 ## Admins
 
@@ -90,8 +90,8 @@ Both modes use the same data folder, `C:\ProgramData\InvidVoice`, so switching k
 
 ## Updating and removing
 
-Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `livekit-server.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights and the panel's switch task only warn if they fail. To remove: `sudo /opt/invid-voice/uninstall.sh`, or on Windows `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks), the firewall rules and the program files. Add `--purge` (`-Purge` on Windows) to delete the data too.
+Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights and the panel's switch task only warn if they fail. To remove: `sudo /opt/invid-voice/uninstall.sh`, or on Windows `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks), the firewall rules and the program files. Add `--purge` (`-Purge` on Windows) to delete the data too.
 
 ## Capacity
 
-Voice at 64 kbps costs roughly 64 kbps up per speaker and 64 kbps down per listener per speaker. A 1080p screen share is up to about 4 Mbps per viewer. LiveKit forwards streams rather than mixing them, so CPU use is low; bandwidth is the limit to plan for.
+Voice at 64 kbps costs roughly 64 kbps up per speaker and 64 kbps down per listener per speaker. A 1080p screen share is up to about 4 Mbps per viewer. The relay forwards encrypted streams. Account for packet overhead and the number of viewers.

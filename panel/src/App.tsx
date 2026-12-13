@@ -1102,13 +1102,17 @@ function SettingsTab({ onSignedOut }: TabProps) {
       </Card>
 
       <Card title="Network">
-        <p class="muted">Changes here take effect after a restart. Open the app port (TCP) and both media ports in your firewall.</p>
+        <p class="muted">Changes here take effect after a restart. Open the app port for TCP and UDP in your firewall.</p>
         <div class="grid grid--3">
-          <Field label="App port (TCP)"><input class="input" type="number" min={1} max={65535} required {...text("clientPort")} /></Field>
-          <Field label="Media port (UDP)"><input class="input" type="number" min={1} max={65535} required {...text("rtcUdpPort")} /></Field>
-          <Field label="Media fallback port (TCP)"><input class="input" type="number" min={1} max={65535} required {...text("rtcTcpPort")} /></Field>
+          <Field label="Opus voice frames" hint="5 ms sends twice as many packets.">
+            <select class="input" value={form.voiceFrameMs} onChange={(event) => setForm({ ...form, voiceFrameMs: Number(event.currentTarget.value) })}>
+              <option value={10}>10 ms</option>
+              <option value={5}>5 ms</option>
+            </select>
+          </Field>
+          <Field label="App port (TCP and UDP)"><input class="input" type="number" min={1} max={65535} required {...text("clientPort")} /></Field>
         </div>
-        <Field label="Public IP address" hint="The address media is sent to. Leave empty to detect it; set it if people can connect but hear nothing.">
+        <Field label="Public IP address" hint="Optional address for the server certificate and connection details.">
           <input class="input" placeholder="Detected automatically" {...text("publicIp")} />
         </Field>
       </Card>

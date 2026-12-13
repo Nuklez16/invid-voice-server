@@ -1,38 +1,9 @@
-// Just enough ZIP to unpack LiveKit's Windows download and write the Windows
-// package, so a build needs nothing but Node. Stored or deflated entries, no
-// ZIP64 (everything here is far below 4 GB).
-
-import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
+// ZIP writer for the Windows package.
+import { crc32, deflateRawSync } from "node:zlib";
 
 export interface Entry {
   name: string;
   data: Buffer;
-}
-
-export function unzip(archive: Buffer): Entry[] {
-  let end = archive.length - 22;
-  while (end >= 0 && archive.readUInt32LE(end) !== 0x06054b50) end -= 1;
-  if (end < 0) throw new Error("Not a zip file");
-  const count = archive.readUInt16LE(end + 10);
-  let at = archive.readUInt32LE(end + 16);
-  const entries: Entry[] = [];
-  for (let index = 0; index < count; index += 1) {
-    if (archive.readUInt32LE(at) !== 0x02014b50) throw new Error("Bad zip directory");
-    const method = archive.readUInt16LE(at + 10);
-    const packed = archive.readUInt32LE(at + 20);
-    const nameLength = archive.readUInt16LE(at + 28);
-    const skip = archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
-    const local = archive.readUInt32LE(at + 42);
-    const name = archive.subarray(at + 46, at + 46 + nameLength).toString("utf8");
-    const start = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28);
-    const raw = archive.subarray(start, start + packed);
-    if (!name.endsWith("/")) {
-      if (method !== 0 && method !== 8) throw new Error(`Unsupported zip compression in ${name}`);
-      entries.push({ name, data: method === 8 ? inflateRawSync(raw) : Buffer.from(raw) });
-    }
-    at += 46 + nameLength + skip;
-  }
-  return entries;
 }
 
 export function zip(entries: Entry[]): Buffer {

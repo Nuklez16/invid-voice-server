@@ -153,8 +153,7 @@ try {
   Invoke-Optional 'Adding the firewall rules' {
     $rules = @(
       @{ Name = 'Invid Voice Server (app, TCP 9987)'; Protocol = 'TCP'; Port = 9987 },
-      @{ Name = 'Invid Voice Server (media, UDP 7882)'; Protocol = 'UDP'; Port = 7882 },
-      @{ Name = 'Invid Voice Server (media fallback, TCP 7881)'; Protocol = 'TCP'; Port = 7881 }
+      @{ Name = 'Invid Voice Server (app, UDP 9987)'; Protocol = 'UDP'; Port = 9987 }
     )
     foreach ($rule in $rules) {
       if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
@@ -165,7 +164,7 @@ try {
   Invoke-Optional 'Adding the firewall program rules' {
     $programs = @(
       @{ Name = 'Invid Voice Server (program, node.exe)'; Path = (Join-Path $prefix 'node.exe') },
-      @{ Name = 'Invid Voice Server (program, livekit-server.exe)'; Path = (Join-Path $prefix 'app\bin\livekit-server.exe') }
+      @{ Name = 'Invid Voice Server (program, invid-relay.exe)'; Path = (Join-Path $prefix 'app\bin\invid-relay.exe') }
     )
     foreach ($program in $programs) {
       Get-NetFirewallRule -DisplayName $program.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -247,7 +246,7 @@ if (-not $updating) {
   Write-Host '  Web panel:   http://127.0.0.1:9988  (this machine only)'
   Write-Host ''
   Write-Host 'Open the panel in a browser on this machine and finish setup with the code above.'
-  Write-Host 'Windows Firewall now allows 9987/tcp, 7882/udp and 7881/tcp. Open the same'
+  Write-Host 'Windows Firewall now allows 9987/tcp and 9987/udp. Open the same'
   Write-Host 'ports on your router or cloud firewall.'
 }
 if ($Mode -eq 'Tray') { Write-Host 'The server runs while its account is signed in; the tray icon starts and stops it.' }

@@ -9,7 +9,6 @@ import { commitPairs, commitSignedBytes, parseBundle } from "../src/e2ee.ts";
 import { unwrapSecret, wrapSecret } from "../src/history.ts";
 import { hashPassword } from "../src/auth.ts";
 import { Hub, PANEL, Refusal, type Connection, type Socket } from "../src/hub.ts";
-import type { Grant, Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
 import { makeCommit, makeDevice, makeSealed, type TestDevice } from "./helpers.ts";
@@ -19,27 +18,10 @@ silenceLogs(true);
 type Frame = Record<string, any>;
 
 /** The voice service, recording what the hub asks of it. */
-function fakeVoice() {
-  const calls: string[] = [];
-  const voice = {
-    state: "running" as VoiceState,
-    joinToken: async (channel: { id: string }, member: { id: number }, grant: Grant) => {
-      calls.push(`token ${channel.id} ${member.id}`, `grant ${channel.id} ${member.id} mic=${grant.microphone} screen=${grant.screenshare}`);
-      return `token-${channel.id}-${member.id}`;
-    },
-    remove: async (room: string, identity: number | string) => void calls.push(`remove ${room} ${identity}`),
-    setCanPublish: async (channel: { id: string }, identity: number, grant: Grant) => {
-      calls.push(`publish ${channel.id} ${identity} ${grant.microphone}`, `grant ${channel.id} ${identity} mic=${grant.microphone} screen=${grant.screenshare}`);
-    },
-    closeRoom: async (room: string) => void calls.push(`close ${room}`),
-  };
-  return { voice: voice as unknown as Voice, calls, set: (state: VoiceState) => { voice.state = state; } };
-}
-
 function setup(filesDir?: string) {
   const store = new Store(":memory:");
-  const { voice, calls, set } = fakeVoice();
-  const hub = new Hub(store, voice, "test", filesDir);
+  const hub = new Hub(store, "test", filesDir);
+  hub.voiceChanged("running");
   /** Each person's app keeps its device across reconnects. */
   const devices = new Map<number, TestDevice>();
   /** Connects someone; their app registers its device first, as a real one does, unless `device` is false. */
@@ -65,10 +47,9 @@ function setup(filesDir?: string) {
   };
   const refused = (work: Promise<unknown>, code: string) =>
     assert.rejects(work, (error) => error instanceof Refusal && error.code === code, `expected ${code}`);
-  return { store, hub, calls, setVoice: set, join, refused };
+  return { store, hub, join, refused };
 }
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 test("connecting gives the server's state and tells everyone who is online", () => {
   const { store, hub, join } = setup();
@@ -86,30 +67,22 @@ test("connecting gives the server's state and tells everyone who is online", () 
   assert.equal(hub.attach("not-a-session", { send() {}, close() {} }), null);
 });
 
-test("joining a channel returns a media token and shows where people are", async () => {
-  const { store, hub, calls, join, refused, setVoice } = setup();
+test("joining a channel authorises media and shows where people are", async () => {
+  const { store, hub, join, refused } = setup();
   const [lobby, gaming] = store.channels();
   const ana = join(1, "ana");
 
-  assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { channelId: lobby.id, token: `token-${lobby.id}-1` });
+  assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { channelId: lobby.id });
   assert.equal(ana.events("presence").at(-1)!.members[0].channelId, lobby.id);
 
   // Switching drops the old room's media connection.
   await ana.ask({ op: "channel.join", channelId: gaming.id });
-  assert.ok(calls.includes(`remove ${lobby.id} 1`));
-
-  // Media that turns up where we did not place someone is removed.
-  hub.mediaJoined(gaming.id, "1");
-  assert.ok(!calls.includes(`remove ${gaming.id} 1`));
-  hub.mediaJoined(lobby.id, "1");
-  hub.mediaJoined(lobby.id, "99");
-  assert.ok(calls.includes(`remove ${lobby.id} 99`));
+  assert.equal(hub.nativeParticipant(ana.connection)?.channelId, gaming.id);
 
   await ana.ask({ op: "voice.state", muted: true, deafened: false });
   assert.equal(ana.events("presence").at(-1)!.members[0].muted, true);
 
   await refused(ana.ask({ op: "channel.join", channelId: "ch_missing" }), "not_found");
-  setVoice("stopped");
   hub.voiceChanged("stopped");
   assert.equal(ana.connection.channelId, null);
   assert.equal(ana.events("voice").at(-1)!.voice, "stopped");
@@ -201,7 +174,7 @@ test("only an admin manages channels; a privilege key makes one, once", async ()
 });
 
 test("kick, move, server mute, ban and unban", async () => {
-  const { store, hub, calls, join, refused } = setup();
+  const { store, hub, join, refused } = setup();
   const [lobby, gaming] = store.channels();
   const ana = join(1, "ana");
   store.grantRole(1, "admin", "test");
@@ -209,12 +182,12 @@ test("kick, move, server mute, ban and unban", async () => {
   await ben.ask({ op: "channel.join", channelId: lobby.id });
 
   await ana.ask({ op: "member.move", userId: 2, channelId: gaming.id });
-  assert.deepEqual(ben.events("moved").at(-1), { event: "moved", channelId: gaming.id, token: `token-${gaming.id}-2`, reason: "ana moved you to Gaming." });
+  assert.deepEqual(ben.events("moved").at(-1), { event: "moved", channelId: gaming.id, reason: "ana moved you to Gaming." });
   assert.equal(ben.connection.channelId, gaming.id);
 
   await ana.ask({ op: "member.mute", userId: 2, muted: true });
   assert.equal(ben.events("me").at(-1)!.me.serverMuted, true);
-  assert.ok(calls.includes(`publish ${gaming.id} 2 false`));
+  assert.equal(hub.nativeParticipant(ben.connection)?.microphone, false);
   assert.equal(ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 2).serverMuted, true);
 
   await ana.ask({ op: "member.kick", userId: 2, reason: "afk" });
@@ -735,56 +708,12 @@ test("e2ee.keys returns the epochs a device holds and asks online holders to sha
   await refused(nobody.ask({ op: "e2ee.keys", channelId: lobby }), "invalid");
 });
 
-test("voice keys: the longest-present device is asked after changes settle, only it may commit, and only to people inside", async () => {
-  const { store, hub, join, refused } = setup();
-  hub.voiceRekeyMs = 20;
-  const [lobby, gaming] = store.channels();
+test("legacy voice epoch commits are refused", async () => {
+  const { store, join, refused } = setup();
   const ana = join(1, "ana");
-  const ben = join(2, "ben");
-  const cy = join(3, "cy");
-  const dan = join(4, "dan");
-  const rekeys = (who: typeof ana) => who.events("e2ee.rekey");
-  const voice = (who: typeof ana, epoch: number, people: (typeof ana)[]) =>
-    who.ask({ op: "e2ee.commit", commit: makeCommit(who.device, "voice", lobby.id, epoch, people.map((person) => person.device.deviceId)) });
-
-  await ana.ask({ op: "channel.join", channelId: lobby.id });
-  await sleep(60);
-  assert.deepEqual(rekeys(ana), [{ event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 1, devices: [ana.device.deviceId] }]);
-
-  // A burst of joins is one rekey, still to ana, the longest present.
-  await ben.ask({ op: "channel.join", channelId: lobby.id });
-  await cy.ask({ op: "channel.join", channelId: lobby.id });
-  await sleep(60);
-  assert.equal(rekeys(ana).length, 2);
-  assert.deepEqual(rekeys(ana).at(-1)!.devices, [ana, ben, cy].map((person) => person.device.deviceId));
-  assert.equal(rekeys(ben).length + rekeys(cy).length, 0);
-
-  await refused(voice(ben, 1, [ana, ben, cy]), "stale");
-  await refused(voice(ana, 1, [ana, dan]), "invalid");
-  await refused(voice(ana, 2, [ana, ben, cy]), "stale");
-  await voice(ana, 1, [ana, ben, cy]);
-  assert.deepEqual(ben.events("e2ee.commit").at(-1)!.commit.wraps.map((wrap: Frame) => wrap.device), [ben.device.deviceId]);
-  assert.equal(ben.events("e2ee.commit").at(-1)!.commit.scope, "voice");
-  assert.equal(dan.events("e2ee.commit").length, 0);
-  await refused(dan.ask({ op: "e2ee.commit", commit: makeCommit(dan.device, "voice", lobby.id, 2, [dan.device.deviceId]) }), "invalid");
-  await refused(dan.ask({ op: "e2ee.commit", commit: makeCommit(dan.device, "voice", "ch_nope", 1, [dan.device.deviceId]) }), "not_found");
-
-  // Ana leaves: ben, next longest present, is asked for epoch 2 for those left.
-  await ana.ask({ op: "channel.leave" });
-  await sleep(60);
-  assert.deepEqual(rekeys(ben).at(-1), { event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 2, devices: [ben, cy].map((person) => person.device.deviceId) });
-  // Ben moves away before answering: cy is asked instead; gaming asks ben for its own epoch 1.
-  await ben.ask({ op: "channel.join", channelId: gaming.id });
-  await sleep(60);
-  assert.deepEqual([rekeys(cy).at(-1)!.epoch, rekeys(cy).at(-1)!.devices], [2, [cy.device.deviceId]]);
-  assert.deepEqual([rekeys(ben).at(-1)!.channelId, rekeys(ben).at(-1)!.epoch], [gaming.id, 1]);
-
-  // A disconnect counts, and an empty channel forgets its voice key.
-  hub.detach(cy.connection, 1006);
-  await sleep(60);
-  await dan.ask({ op: "channel.join", channelId: lobby.id });
-  await sleep(60);
-  assert.deepEqual([rekeys(dan).at(-1)!.epoch, rekeys(dan).at(-1)!.devices], [1, [dan.device.deviceId]]);
+  const channel = store.channels()[0].id;
+  await ana.ask({ op: "channel.join", channelId: channel });
+  await refused(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "voice", channel, 1, [ana.device.deviceId]) }), "invalid");
 });
 
 test("a ban asks the longest-connected device for a new text epoch without the banned person, and asks the next if it leaves", async () => {
@@ -919,12 +848,11 @@ test("devices unseen for 90 days are removed, with their wraps; connected ones c
   }
 });
 
-test("an asked device that stays silent is passed over: after 30 s for text, 10 s for voice, and round again once all were tried", async () => {
-  const { store, hub, join } = setup();
+test("an asked device that stays silent is passed over: after 30 s for text, and round again once all were tried", async () => {
+  const { store, join } = setup();
   const [lobby] = store.channels();
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
-    hub.voiceRekeyMs = 300;
     const ana = join(1, "ana");
     store.grantRole(1, "admin", "test");
     mock.timers.tick(1);
@@ -953,25 +881,6 @@ test("an asked device that stays silent is passed over: after 30 s for text, 10 
     mock.timers.tick(120_000);
     assert.deepEqual(asked(ana, ben, cy), [2, 1, 1], "done: nobody else is asked");
 
-    // Voice: ana is there longest; ben is asked 10 s later if she stays silent, then cy.
-    const voiceAsked = (...people: (typeof ana)[]) => people.map((person) => person.events("e2ee.rekey").filter((frame) => frame.scope === "voice").length);
-    for (const person of [ana, ben, cy]) {
-      await person.ask({ op: "channel.join", channelId: lobby.id });
-      mock.timers.tick(1);
-    }
-    mock.timers.tick(300);
-    assert.deepEqual(voiceAsked(ana, ben, cy), [1, 0, 0]);
-    mock.timers.tick(10_000);
-    assert.deepEqual(voiceAsked(ana, ben, cy), [1, 1, 0]);
-    assert.deepEqual(ben.events("e2ee.rekey").at(-1), { event: "e2ee.rekey", scope: "voice", channelId: lobby.id, epoch: 1, devices: all.slice(0, 3) });
-    // Only the device asked now may commit.
-    await assert.rejects(ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "voice", lobby.id, 1, all.slice(0, 3)) }), (error) => error instanceof Refusal && error.code === "stale");
-    mock.timers.tick(10_000);
-    mock.timers.tick(10_000);
-    assert.deepEqual(voiceAsked(ana, ben, cy), [2, 1, 1]);
-    await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "voice", lobby.id, 1, all.slice(0, 3)) });
-    mock.timers.tick(60_000);
-    assert.deepEqual(voiceAsked(ana, ben, cy), [2, 1, 1], "committed: nobody else is asked");
   } finally {
     mock.timers.reset();
   }

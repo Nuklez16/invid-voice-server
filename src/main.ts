@@ -32,8 +32,7 @@ const { values, positionals } = parseArgs({
   options: {
     data: { type: "string" },
     keys: { type: "string" },
-    livekit: { type: "string" },
-    "livekit-port": { type: "string" },
+    "native-relay": { type: "string" },
     json: { type: "boolean" },
     mode: { type: "string" },
     user: { type: "string" },
@@ -55,7 +54,7 @@ if (values.help) {
     "",
     "  --data <dir>           where the database, certificate and config live",
     "  --keys <url|file>      Invid's voice pass keys (default: invid.au)",
-    "  --livekit <path>       livekit-server binary (default: bin/ beside the package)",
+    "  --native-relay <path>  Override the bundled QUIC relay executable",
     "",
     "  setup-code             print the first-run setup code",
     "  privilege-key [label]  make a privilege key that grants admin once",
@@ -127,8 +126,7 @@ if (command === "service") {
   const app = new App({
     dataDir,
     keysSource: values.keys ?? process.env.INVID_VOICE_KEYS,
-    livekitBinary: values.livekit,
-    livekitPort: values["livekit-port"] ? Number(values["livekit-port"]) : undefined,
+    nativeBinary: values["native-relay"],
   });
   let stopping = false;
   const stop = () => {

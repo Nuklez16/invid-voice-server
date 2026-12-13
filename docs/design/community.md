@@ -14,7 +14,7 @@ Everything stays end-to-end encrypted. Where the server needs to know something 
 | --- | --- | --- |
 | `channel.view` | channel | See the channel, its history, typing and files. Without it the channel does not exist for you. |
 | `voice.connect` | channel | Join the voice channel |
-| `voice.speak` | channel | Publish audio (the LiveKit token has no audio publish without it) |
+| `voice.speak` | channel | Publish audio (the relay requires a microphone grant) |
 | `voice.screenshare` | channel | Share a screen (also needs the channel's own `screenshare` switch) |
 | `text.send` | channel | Post messages |
 | `text.attach` | channel | Attach files and use channel files |
@@ -51,7 +51,7 @@ Threads use their parent channel's permissions.
 
 - A channel you can't view is left out of `channels` and every event about it (messages, typing, reactions, presence of who is in it is still shown in the member list as "in a channel you can't see" when it is a voice channel).
 - **Encryption:** a text epoch's recipients are the devices of people who can view the channel (plus the history device). When who can view a channel changes (role change, override change, role deleted), the server asks for a text rekey of that channel, as after a ban.
-- Voice: joining without `voice.connect` is refused; without `voice.speak` the LiveKit grant has `canPublishSources` without microphone; losing `channel.view` or `voice.connect` while in the channel removes you from it.
+- Voice: joining without `voice.connect` is refused; without `voice.speak` the microphone grant is disabled; losing `channel.view` or `voice.connect` while in the channel removes you from it.
 - `me.permissions` becomes the server permissions; `hello.channelPermissions` and a `permissions` event give your effective permissions per channel `{ [channelId]: string[] }`, re-sent when anything that affects them changes.
 
 ### Ops
@@ -75,7 +75,7 @@ Uses the existing `bans.list` and `member.unban`. A `bans` event `{ bans }` goes
 
 - One person may have up to **5** live connections, one per device (`device.register` ties a connection to its device). A sixth is refused with `too_many_devices`. A connection from a device that already has one replaces only that one (`replaced`, as today).
 - Presence lists the person once; `member.devices` is how many are connected.
-- **Voice is on one device at a time.** Joining voice from another device takes it over: the device that had it gets a `voice.elsewhere` event, its LiveKit session ends and its state shows "Voice is on your other device" with a button to take it back.
+- **Voice is on one device at a time.** Joining voice from another device takes it over: the device that had it gets a `voice.elsewhere` event, its media grant ends and its state shows "Voice is on your other device" with a button to take it back.
 - Every connection of a person gets the same text events, reactions, read markers and notifications state.
 - Typing, away and mute are per connection; the member shows typing if any connection types, away only if all are away, muted/deafened as the voice connection reports.
 

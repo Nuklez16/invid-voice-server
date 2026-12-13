@@ -1,7 +1,8 @@
+import { relayBinary } from "./relay.ts";
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
 //   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
-// Each holds the Node runtime, livekit-server, this app with its production
+// Each holds the Node runtime, invid-relay, this app with its production
 // dependencies and the built panel, and an installer script.
 //
 //   npm run package            both
@@ -10,7 +11,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { download, fromTar, livekitBinary, NODE_VERSION, root } from "./fetch.ts";
+import { download, fromTar, NODE_VERSION, root } from "./fetch.ts";
 import { writeTrayIcons } from "./icons.ts";
 import { zip, type Entry } from "./zip.ts";
 
@@ -67,7 +68,7 @@ if (targets.includes("linux")) {
   const stage = join(dist, "stage", name);
   cpSync(app, join(stage, "app"), { recursive: true });
   mkdirSync(join(stage, "app", "bin"), { recursive: true });
-  writeFileSync(join(stage, "app", "bin", "livekit-server"), await livekitBinary("linux"), { mode: 0o755 });
+  writeFileSync(join(stage, "app", "bin", "invid-relay"), relayBinary("linux"), { mode: 0o755 });
   mkdirSync(join(stage, "node", "bin"), { recursive: true });
   writeFileSync(join(stage, "node", "bin", "node"), await fromTar("node-linux-x64", `node-v${NODE_VERSION}-linux-x64/bin/node`), { mode: 0o755 });
   for (const script of ["install.sh", "uninstall.sh", "invid-voice", "invid-voice.service"]) {
@@ -83,7 +84,7 @@ if (targets.includes("win")) {
   const stage = join(dist, "stage", name);
   cpSync(app, join(stage, "app"), { recursive: true });
   mkdirSync(join(stage, "app", "bin"), { recursive: true });
-  writeFileSync(join(stage, "app", "bin", "livekit-server.exe"), await livekitBinary("win"));
+  writeFileSync(join(stage, "app", "bin", "invid-relay.exe"), relayBinary("win"));
   writeFileSync(join(stage, "node.exe"), await download("node-win-x64"));
   writeFileSync(join(stage, "invid-voice-service.exe"), await download("winsw-win-x64"));
   for (const script of ["install.ps1", "uninstall.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {

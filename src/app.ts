@@ -7,8 +7,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassKeys, randomToken } from "./auth.ts";
 import { startClientServer, type ClientServer } from "./clientServer.ts";
+import { NativeRelay, findBinary } from "./nativeRelay.ts";
 import { Hub } from "./hub.ts";
-import { Voice } from "./livekit.ts";
 import { log } from "./log.ts";
 import { FIRST_KEY_LABEL, startPanelServer, type PanelServer } from "./panelServer.ts";
 import { Store } from "./store.ts";
@@ -23,15 +23,13 @@ export interface AppOptions {
   dataDir: string;
   /** Where Invid's public keys come from: a URL, or a JWKS file in development. */
   keysSource?: string;
-  livekitBinary?: string;
-  /** LiveKit's loopback API port. */
-  livekitPort?: number;
+  nativeBinary?: string;
 }
 
 export class App {
   store!: Store;
   hub!: Hub;
-  voice!: Voice;
+  voice!: NativeRelay;
   client!: ClientServer;
   panel!: PanelServer;
   certificate!: Certificate & { problem: string };
@@ -49,27 +47,20 @@ export class App {
     const store = (this.store = new Store(join(dataDir, "voice.db")));
     const setting = store.setting.bind(store);
 
-    this.voice = new Voice({
-      dataDir,
-      apiKey: store.secret("livekitKey", () => `API${randomToken(9)}`),
-      apiSecret: store.secret("livekitSecret", () => randomToken(36)),
-      apiPort: this.options.livekitPort ?? 7880,
-      rtcUdpPort: Number(setting("rtcUdpPort")),
-      rtcTcpPort: Number(setting("rtcTcpPort")),
-      publicIp: setting("publicIp"),
-      binary: this.options.livekitBinary,
-    }, {
-      joined: (room, identity) => this.hub.mediaJoined(room, identity),
-      state: (state) => this.hub.voiceChanged(state),
-    });
-    this.hub = new Hub(store, this.voice, VERSION, join(dataDir, "files"));
-
+    this.hub = new Hub(store, VERSION, join(dataDir, "files"));
     await this.loadCertificate();
+    this.voice = new NativeRelay(this.hub, this.options.nativeBinary ?? findBinary(), Number(setting("clientPort")), this.certificate);
+    try {
+      await this.voice.online();
+    } catch (error) {
+      this.voice.close();
+      throw error;
+    }
     this.client = await startClientServer({
       port: Number(setting("clientPort")),
       certificate: this.certificate,
       hub: this.hub,
-      voice: this.voice,
+      relay: this.voice,
       keys: new PassKeys(this.options.keysSource, join(root, "keys", "invid-voice-keys.json")),
       serverId: store.serverId,
     });
@@ -153,6 +144,7 @@ export class App {
 
   /** Serves the current certificate on every TLS listener. */
   private applyCertificate(): void {
+    this.voice?.renew(this.certificate);
     this.client?.setCertificate(this.certificate);
     this.panel?.setCertificate(this.certificate);
   }

@@ -9,7 +9,6 @@ import { join as joinPath } from "node:path";
 import { Readable } from "node:stream";
 import { mock, test } from "node:test";
 import { ADMIN_BURST, Hub, MEMBER_PAGE, PANEL, Refusal, SESSION_GRACE_MS, THREAD_IDLE_MS, type Connection, type Socket } from "../src/hub.ts";
-import type { Grant, Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { channelPermissions, CHANNEL_KEYS, type Override } from "../src/permissions.ts";
 import { SCHEMA, Store } from "../src/store.ts";
@@ -21,18 +20,8 @@ type Frame = Record<string, any>;
 
 function setup(filesDir?: string) {
   const store = new Store(":memory:");
-  const calls: string[] = [];
-  const voice = {
-    state: "running" as VoiceState,
-    joinToken: async (channel: { id: string }, member: { id: number }, grant: Grant) => {
-      calls.push(`grant ${channel.id} ${member.id} mic=${grant.microphone} screen=${grant.screenshare}`);
-      return `token-${channel.id}-${member.id}`;
-    },
-    remove: async (room: string, identity: number | string) => void calls.push(`remove ${room} ${identity}`),
-    setCanPublish: async (channel: { id: string }, identity: number, grant: Grant) => void calls.push(`grant ${channel.id} ${identity} mic=${grant.microphone} screen=${grant.screenshare}`),
-    closeRoom: async (room: string) => void calls.push(`close ${room}`),
-  };
-  const hub = new Hub(store, voice as unknown as Voice, "test", filesDir);
+  const hub = new Hub(store, "test", filesDir);
+  hub.voiceChanged("running");
   // Most tests make more channel changes than a person may at once; the rate limit has its own test.
   hub.adminBurst = Number.POSITIVE_INFINITY;
   const devices = new Map<number, TestDevice>();
@@ -62,7 +51,7 @@ function setup(filesDir?: string) {
     return assert.rejects(promise, (error) => error instanceof Refusal && error.code === code, `expected ${code}`);
   };
   const role = (name: string, permissions: string[], extra: Frame = {}) => hub.createRole(PANEL, { name, permissions, ...extra });
-  return { store, hub, calls, join, refused, role, voice };
+  return { store, hub, join, refused, role };
 }
 
 const ids = (list: Frame[]) => list.map((item) => item.id);
@@ -275,30 +264,34 @@ test("channel permissions: sending, attaching, reacting, deleting others' messag
 });
 
 test("voice follows permissions: connect to join, speak and screenshare in the grant, and losing them removes you", async () => {
-  const { store, hub, calls, join, refused, role } = setup();
+  const { store, hub, join, refused, role } = setup();
   const [lobby, gaming] = store.channels();
   const ana = join(1, "ana");
   store.grantRole(1, "admin", "test");
   const ben = join(2, "ben");
   hub.setOverride(PANEL, lobby.id, "everyone", [], ["voice.speak"]);
   await ben.ask({ op: "channel.join", channelId: lobby.id });
-  assert.equal(calls.at(-1), `grant ${lobby.id} 2 mic=false screen=true`);
+  assert.equal(hub.nativeParticipant(ben.connection)?.microphone, false);
+  assert.equal(hub.nativeParticipant(ben.connection)?.screenshare, true);
   // A role that may speak there: the grant follows while he is inside.
   const speaker = role("Speaker", []);
   hub.setOverride(PANEL, lobby.id, speaker.id, ["voice.speak"], []);
   hub.setMemberRoles(PANEL, 2, [speaker.id]);
-  assert.equal(calls.at(-1), `grant ${lobby.id} 2 mic=true screen=true`);
+  assert.equal(hub.nativeParticipant(ben.connection)?.microphone, true);
+  assert.equal(hub.nativeParticipant(ben.connection)?.screenshare, true);
   // The channel's own switch still counts.
   await hub.updateChannel(PANEL, lobby.id, { screenshare: false });
-  assert.equal(calls.at(-1), `grant ${lobby.id} 2 mic=true screen=false`);
+  assert.equal(hub.nativeParticipant(ben.connection)?.microphone, true);
+  assert.equal(hub.nativeParticipant(ben.connection)?.screenshare, false);
   await ana.ask({ op: "member.mute", userId: 2, muted: true });
-  assert.equal(calls.at(-1), `grant ${lobby.id} 2 mic=false screen=false`);
+  assert.equal(hub.nativeParticipant(ben.connection)?.microphone, false);
+  assert.equal(hub.nativeParticipant(ben.connection)?.screenshare, false);
 
   // Losing voice.connect takes him out.
   hub.setOverride(PANEL, lobby.id, "everyone", [], ["voice.connect"]);
   assert.equal(ben.connection.channelId, null);
   assert.equal(ben.events("moved").at(-1)!.channelId, null);
-  assert.ok(calls.includes(`remove ${lobby.id} 2`));
+  assert.equal(hub.nativeParticipant(ben.connection), undefined);
   await refused(ben.ask({ op: "channel.join", channelId: lobby.id }), "forbidden");
   await refused(ana.ask({ op: "member.move", userId: 2, channelId: lobby.id }), "forbidden");
   // Losing view does too.
@@ -416,8 +409,7 @@ test("a text rekey of a hidden channel is only asked of someone who can view it"
 });
 
 test("voice is on one device at a time: joining from another takes it over", async () => {
-  const { store, hub, calls, join } = setup();
-  hub.voiceRekeyMs = 5;
+  const { store, hub, join } = setup();
   const [lobby, gaming] = store.channels();
   const desk = join(1, "ana");
   const laptop = join(1, "ana", { device: makeDevice(1) });
@@ -426,18 +418,13 @@ test("voice is on one device at a time: joining from another takes it over", asy
   await laptop.ask({ op: "channel.join", channelId: gaming.id });
   assert.deepEqual(desk.events("voice.elsewhere").at(-1), { event: "voice.elsewhere", channelId: gaming.id });
   assert.equal(desk.connection.channelId, null);
-  assert.ok(calls.includes(`remove ${lobby.id} 1`));
+  assert.equal(hub.nativeParticipant(desk.connection), undefined);
   assert.equal(ben.events("presence").at(-1)!.members.find((member: Frame) => member.id === 1).channelId, gaming.id);
-  hub.mediaJoined(gaming.id, "1");
-  assert.ok(!calls.includes(`remove ${gaming.id} 1`));
-
-  // Taking it back into the same room: LiveKit replaces the older participant itself.
-  const before = calls.length;
+  assert.equal(hub.nativeParticipant(laptop.connection)?.channelId, gaming.id);
   await desk.ask({ op: "channel.join", channelId: gaming.id });
   assert.equal(laptop.events("voice.elsewhere").length, 1);
-  assert.ok(!calls.slice(before).includes(`remove ${gaming.id} 1`));
-  await new Promise((done) => setTimeout(done, 30));
-  assert.deepEqual(desk.events("e2ee.rekey").at(-1)!.devices, [desk.device.deviceId]);
+  assert.equal(hub.nativeParticipant(laptop.connection), undefined);
+  assert.equal(hub.nativeParticipant(desk.connection)?.channelId, gaming.id);
 });
 
 test("at most five devices at once: a sixth is refused with too_many_devices", async () => {
@@ -1077,7 +1064,7 @@ test("the server lists its features in /api/info and hello", () => {
   const features = ["categories", "channel.description", "channel.limit", "members.list", "category.image"];
   assert.deepEqual(hub.info().features, features);
   assert.deepEqual(join(1, "ana").events("hello")[0].features, features);
-  assert.equal(hub.info().protocol, 1);
+  assert.equal(hub.info().protocol, 2);
 });
 
 /** The people a hub is keeping a voice seat for. */
@@ -1144,7 +1131,7 @@ test("a seat runs out with the session's grace period, and the periodic sweep cl
 });
 
 test("seats go when voice goes offline, on a kick, ban or move out of voice, and with their channel", async () => {
-  const { store, hub, join, role, voice } = setup();
+  const { store, hub, join, role } = setup();
   const [, gaming] = store.channels();
   // Each stays online on one device, so a kick or move can reach them.
   for (const [id, username] of [[1, "ana"], [2, "ben"], [3, "cy"]] as const) join(id, username);
@@ -1159,7 +1146,6 @@ test("seats go when voice goes offline, on a kick, ban or move out of voice, and
   await dropIn(1, "ana");
   hub.voiceChanged("stopped");
   assert.deepEqual(seated(hub), []);
-  voice.state = "running";
   hub.voiceChanged("running");
 
   await dropIn(2, "ben");

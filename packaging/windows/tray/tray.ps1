@@ -145,7 +145,7 @@ function Start-Server {
 function Stop-Server([int]$waitMs) {
   if (-not (Test-ChildRunning)) { $script:child = $null; return }
   # Closing stdin asks the server to stop cleanly; if it has not within the
-  # wait, end it and everything it started (LiveKit).
+  # wait, end it and everything it started (invid-relay).
   try { $script:child.StandardInput.Close() } catch { }
   if (-not $script:child.WaitForExit($waitMs)) {
     try { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $script:child.Id /T /F | Out-Null } catch { }

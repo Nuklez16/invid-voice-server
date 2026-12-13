@@ -139,6 +139,7 @@ export interface Settings {
   hasServerPassword: boolean;
   maxUsers: number;
   clientPort: number;
+  voiceFrameMs: number;
   panelPort: number;
   panelHost: string;
   tlsMode: string;
@@ -147,8 +148,6 @@ export interface Settings {
   certFile: string;
   keyFile: string;
   publicIp: string;
-  rtcUdpPort: number;
-  rtcTcpPort: number;
   maxFileMb: number;
   filesQuotaMb: number;
   maxImageMb: number;

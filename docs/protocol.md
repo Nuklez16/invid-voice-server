@@ -1,27 +1,26 @@
 # Protocol
 
-What Invid Desktop and a voice server say to each other. Version **1** (`protocol` in `/api/info` and `hello`). The server side is `src/clientServer.ts` and `src/hub.ts`.
+Protocol **2** requires a coordinated upgrade. See [Native communications](native-communications.md) for the wire format and deployment constraints.
 
 ## Transport
 
-Everything runs over TLS on one TCP port (default 9987). A server reached by domain presents a certificate from a public authority. A server reached by IP address presents a self-signed certificate, and the app remembers its SHA-256 fingerprint the first time (after the person confirms it) and refuses a different one later.
+HTTPS and QUIC use the same port number (default 9987) over TCP and UDP respectively.
 
 The TLS is 1.3 only, with one key exchange group, the hybrid post-quantum `X25519MLKEM768`, and two cipher suites, `TLS_AES_256_GCM_SHA384` preferred over `TLS_CHACHA20_POLY1305_SHA256` (the server's order wins). A client offering TLS 1.2, only classical groups such as plain X25519, or neither suite is refused at the handshake; there is no fallback. The panel uses the same policy when it serves HTTPS. The policy lives in `src/tlsPolicy.ts`.
 
-The app's pages cannot open TLS to a pinned certificate themselves, so the app's native side runs a loopback tunnel and the pages talk to `127.0.0.1`. The server therefore answers every HTTP request with `Access-Control-Allow-Origin: *` and uses no cookies.
+The desktop checks the HTTPS certificate before pinning the same certificate for QUIC.
 
-Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP is blocked.
 
 ## Connecting
 
 1. `GET /api/info` returns `{ protocol, serverId, name, passwordRequired, online, maxUsers, version, features }`. See Features.
 2. The app asks Invid.au for a **voice pass** addressed to `serverId` (`POST https://invid.au/mobile/voice/pass`). The pass is an EdDSA JWT valid for 60 seconds with `iss`, `aud`, `sub` (account id), `name`, `avatar`, `iat`, `exp`, `jti`.
-3. `POST /api/session` with `{ pass, password? }` returns `{ ok, token, expiresAt }`. `expiresAt` is two minutes away: open the WebSocket before then. The server checks the signature against Invid's published keys (`https://invid.au/.well-known/invid-voice-keys.json`), that `aud` is its own id, the times, and that the pass was not used before. Failures: `401 bad_pass`, `403 banned`, `403 password_required`, `403 wrong_password`, `503 full`, `429 slow_down`.
-4. `WS /api/ws?token=<token>` opens the live connection. The server sends `hello` first. Then send `device.register` (see End-to-end encryption), which says which device this connection is.
+3. `POST /api/session` with `{ protocol: 2, deviceId, pass, password? }` returns `{ ok, protocol, token, expiresAt, ticket, sender, port }`. The HTTP token stays out of QUIC.
+4. Present the single-use ticket on QUIC. The first record is `hello`. Sign the challenge and submit `device.register` before other requests.
 
 **Several devices.** One person may be connected from up to **5** devices at once, one connection per device. A connection of the same session (reconnecting), or one that registers a device that already has a connection, replaces that older connection only: it receives `replaced` and close code 4001. A sixth device is refused: its `device.register` fails with `too_many_devices`, and the connection gets a `too_many_devices` event `{ max, message }` and close code 4004. The person is listed once in `presence`, with `devices`, and every connection gets the same text events, read markers and notifications. Voice is on one device at a time (see `voice.elsewhere`).
 
-**Session lifetime.** Sessions are per connection. While its WebSocket is open a session does not expire. It ends when the app closes the socket cleanly (close codes 1000, 1001, or a close frame without a code), when a connection with a different session replaces it (same device), and on a kick or ban (which end all of the person's sessions and close all their connections). When the connection drops without a clean close, the same token can reconnect for two minutes; after that the app needs a new voice pass. A token that cannot attach gets close code 4003.
+**Session lifetime.** HTTP transfers require an attached session. A reconnect requires a new pass, ticket and signed challenge.
 
 **HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`, `/api/category-icons`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
 
@@ -59,7 +58,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `pins` | `channelId` | A channel's pins changed; fetch them with `pins.list` |
 | `thread` | `thread` | A thread was made or changed (renamed, archived, unarchived, locked), to the people who can view its channel |
 | `thread.deleted` | `threadId`, `parentId` | A thread was deleted |
-| `voice.elsewhere` | `channelId` | You joined voice from another device; this one is out of voice (its LiveKit session is ended). Joining again here takes it back |
+| `voice.elsewhere` | `channelId` | You joined voice from another device; this one is out of voice (its media grant is revoked). Joining again here takes it back |
 | `too_many_devices` | `max`, `message` | This connection is a sixth device; it closes with 4004 |
 | `poke` | `from`, `at`, `sealed` | Someone poked you, to every one of your connections. `from` is their user id, `at` the server's time (ms), `sealed` their note sealed to your devices (see End-to-end encryption, Pokes) or null for none. Show it with a sound until closed |
 | `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
@@ -74,7 +73,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `devices` | `devices` | Every device bundle of everyone not banned (always the whole list) |
 | `history` | `history` | The server's history device bundle, or null |
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
-| `moved` | `channelId`, `token`, `reason` | An admin moved you; join `channelId` with `token`, or leave voice when both are null (also sent when you lose `channel.view` or `voice.connect` in the channel you are in) |
+| `moved` | `channelId`, `reason` | Leave the old media group. A null channel removes you from voice. |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
 | `server` | `server` | The server was renamed |
 | `kicked`, `banned` | `reason` | You were removed; the connection closes with code 4002 |
@@ -97,7 +96,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 
 | `op` | Fields | Reply | Who |
 | --- | --- | --- | --- |
-| `channel.join` | `channelId` | `channelId`, `token` | `voice.connect` (`forbidden`); refused (`invalid`) for a text channel or thread. Joining from another of your devices takes voice over from it (`voice.elsewhere`). A voice channel holding `userLimit` people refuses newcomers with `full` ("This channel is full."), except people with `channel.manage` (so Admins); joining again where you already are, from any device, is never refused, nor is coming back within two minutes after your connection dropped or was replaced while in it (the seat is kept that long, also for the device that took over; it goes sooner if they join elsewhere, leave, hang up cleanly on that session, are moved out of voice, kicked or banned, voice goes offline, or the channel is deleted). `member.move` puts people in regardless |
+| `channel.join` | `channelId` | `channelId` | Requires `voice.connect` and an available slot. Wait for MLS confirmation and a grant. |
 | `channel.leave` | | | Anyone |
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
 | `typing` | `channelId` | | Anyone who can view it; passed on at most every 2 seconds per connection, and again at once after they send. Ignored without `text.send` or while timed out |
@@ -140,7 +139,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
 | `files.list` | `channelId` | `files` (newest first), `limit` | Anyone who can view it |
 | `file.delete` | `fileId` | | The uploader, or `text.manage` in its channel |
-| `device.register` | `bundle` | | Anyone, for their own account; see End-to-end encryption |
+| `device.register` | `bundle`, `proof` | | Anyone, for their own account; see End-to-end encryption |
 | `device.remove` | `deviceId` | | Your own devices other than the one this connection uses; anyone's that is not connected with `member.ban`. See End-to-end encryption |
 | `e2ee.commit` | `commit` | `created`, `stored` | Anyone, from their own device |
 | `e2ee.keys` | `channelId` | `latest`, `epochs` | Anyone with a registered device |
@@ -161,7 +160,7 @@ Two roles are built in: **everyone** (id `everyone`, position 0, held by everybo
 
 **Rank.** You can only create, edit, give, take or reorder roles below your highest role, and only grant permissions you hold. Nobody can kick, ban, mute, move, time out or change the roles of someone whose highest role is at or above their own. Admins (and the panel) are exempt.
 
-**Voice.** The LiveKit grant publishes the microphone only with `voice.speak`, screen share only with `voice.screenshare` and the channel's `screenshare` switch, and nothing while server-muted; it is updated for people already in the channel when any of these change. Losing `channel.view` or `voice.connect` while in a channel takes you out of it (`moved`).
+**Voice.** The relay checks microphone and sharing permissions separately for every datagram. The hub updates grants on role, channel and mute changes.
 
 Servers from before roles keep their admins in Admin; permission names they stored (`role.grant`, `message.moderate`, `file.manage`) read as `role.manage`, `text.manage` and `text.manage`.
 
@@ -222,7 +221,7 @@ Shapes (all binary values base64url without padding):
 
 | Op / event | Fields | What the server does |
 | --- | --- | --- |
-| `device.register` | `bundle` | Checks the shape and the self-signature (`invalid`), that `userId` is yours and the `deviceId` is not someone else's (`forbidden`), and at most 10 devices a person (`full`; re-registering a known device is fine). Another connection of the same device is replaced (`replaced`, 4001); a sixth device connected at once is refused (`too_many_devices`, see Several devices). Stores it, ties this connection to it, and broadcasts `devices`. Replies `{}` |
+| `device.register` | `bundle`, `proof` | Checks the shape and the self-signature (`invalid`), that `userId` is yours and the `deviceId` is not someone else's (`forbidden`), and at most 10 devices a person (`full`; re-registering a known device is fine). Another connection of the same device is replaced (`replaced`, 4001); a sixth device connected at once is refused (`too_many_devices`, see Several devices). Stores it, ties this connection to it, and broadcasts `devices`. Replies `{}` |
 | `device.remove` | `deviceId` | Removes a device: one of yours that is not the one this connection registered, or with `member.ban` anyone's (audited). A device in use by a connection is refused (`invalid`), an unknown one is `not_found`, someone else's without the permission `forbidden`. Deletes its bundle and every wrap addressed to it, broadcasts `devices`, and asks for a text rekey of every channel that has a text epoch (as after a ban). Devices whose `last_seen` (updated on every `device.register`, and daily for connected ones) is more than 90 days old are removed the same way at startup and once a day. Replies `{}` |
 | `devices` event, `hello.devices` | `devices: [bundle]` | Every registered device of everyone not banned. Sent again on every register, removal, ban and unban |
 | `history` event, `hello.history` | `history: bundle \| null` | The server's history device (`userId` 0), when the operator has turned it on |
@@ -230,12 +229,8 @@ Shapes (all binary values base64url without padding):
 | `e2ee.commit` event | `commit` | A delivered commit, to each recipient device's connection |
 | `e2ee.keys` | `channelId` | Needs a registered device and `channel.view`. Replies `{ latest, epochs: [delivered commit] }` with every text epoch of the channel this device holds a wrap for (latest is 0 before the first). For epochs it lacks: the history device, if there is one and holds them, shares them at once (each as an `e2ee.commit` event signed by the history device, and also in this reply); for the rest, online devices that hold them (of people who can still view the channel) get `e2ee.need`, at most every 30 seconds per channel and device |
 | `e2ee.need` event | `channelId`, `device`, `epochs` | Please share these epochs (the ones you hold) with `device`. `device` may be the history device |
-| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Please commit `epoch` for `devices`. **Text**: after a ban, kick or device removal, for every channel (and thread) that has a text epoch, and after who can view a channel changes (roles, overrides, a role deleted), for that channel and its threads; sent to the longest-connected online device of someone not banned who can view it; `devices` is every device of the people who can view it plus the history device, less the devices of anyone kicked who has not reconnected since. If that device disconnects first, or is still connected but has not committed within 30 seconds, the next not yet asked is; after every online device has been asked, it starts over from the longest connected. A device that registers later is asked if nobody was. **Voice**: about 300 ms after the people in a voice channel change (join, leave, move, disconnect, kick, channel deleted), sent to the device that has been in it longest, with the devices of everyone in it. If that device leaves first, the next is asked; if it stays but has not committed within 10 seconds, the next not yet asked is (and only it may commit), starting over after every one has been asked. An empty channel forgets its voice epoch, so the next starts at 1 |
+| `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Request a new text archive epoch. |
 
 ## Voice
 
-Each voice channel is a LiveKit room named by the channel id; text channels and threads have none. `channel.join` returns a LiveKit token for that room, good for two minutes to connect; LiveKit renews it while connected. The app connects `livekit-client` to the same host and port (signalling is proxied at `/rtc`). The LiveKit identity is the person's id, so a person is in voice on one device at a time.
-
-The token lets a person publish a microphone track with `voice.speak`, plus screen share video and audio with `voice.screenshare` when the channel allows it, and nothing if they are server-muted. The app publishes Opus at the channel's `bitrate`, and screen shares at no more than 1920x1080 and 30 frames a second. That cap is the app's; the server cannot see a stream's resolution.
-
-The server keeps its own record of who is in which channel and removes any media connection that does not match it, so a kicked or moved person cannot stay in a room on an old token.
+The [native protocol](native-communications.md) defines device proof, roster changes, live text and encrypted media.
