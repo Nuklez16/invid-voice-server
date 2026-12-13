@@ -1,7 +1,7 @@
 {
   "name": "invid-voice-server",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing on LiveKit.",
   "type": "module",
   "license": "UNLICENSED",

@@ -15,6 +15,7 @@ import {
   type PermissionKeys,
   type PrivilegeKey,
   type Role,
+  type ServiceInfo,
   type Settings,
 } from "./api";
 import logo from "./logo.svg";
@@ -414,6 +415,13 @@ function IconSelect({ icons, value, label, onChange }: { icons: string[]; value:
   );
 }
 
+/** An image to upload (an emoji or a category icon), as the base64 the server takes. */
+async function base64(file: File): Promise<string> {
+  let binary = "";
+  for (const byte of new Uint8Array(await file.arrayBuffer())) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
 /** Headings the app groups channels under. Deleting one keeps its channels. */
 function CategoriesCard({ data, busy, act }: { data: CategoriesData | null; busy: boolean; act: (work: () => Promise<unknown>) => Promise<boolean> }) {
   const [name, setName] = useState("");
@@ -421,10 +429,10 @@ function CategoriesCard({ data, busy, act }: { data: CategoriesData | null; busy
   if (!data) return null;
   return (
     <Card title="Categories">
-      <p class="muted">The app lists channels under these headings, each with its icon. Choose a channel's category when you edit it. Deleting a category keeps its channels.</p>
+      <p class="muted">The app lists channels under these headings, each with its icon. A custom icon (an image up to 256 KB; square ones look best) is shown instead, where the app supports it. Choose a channel's category when you edit it. Deleting a category keeps its channels.</p>
       {data.categories.length === 0 ? <p class="muted">No categories yet.</p> : (
         <table class="table">
-          <thead><tr><th>Name</th><th>Icon</th><th /></tr></thead>
+          <thead><tr><th>Name</th><th>Icon</th><th>Custom icon</th><th /></tr></thead>
           <tbody>
             {data.categories.map((category) => <CategoryRow key={`${category.id}${category.name}${category.icon}`} category={category} icons={data.icons} busy={busy} act={act} />)}
           </tbody>
@@ -442,11 +450,38 @@ function CategoriesCard({ data, busy, act }: { data: CategoriesData | null; busy
 function CategoryRow({ category, icons, busy, act }: { category: Category; icons: string[]; busy: boolean; act: (work: () => Promise<unknown>) => Promise<boolean> }) {
   const [name, setName] = useState(category.name);
   const [icon, setIcon] = useState(category.icon);
+  const picker = useRef<HTMLInputElement>(null);
   const changed = name.trim() !== category.name || icon !== category.icon;
+  const imagePath = `/categories/${category.id}/image`;
   return (
     <tr>
       <td><input class="input" aria-label={`Name of ${category.name}`} required maxLength={40} value={name} onInput={(event) => setName(event.currentTarget.value)} /></td>
       <td><IconSelect icons={icons} value={icon} label={`Icon of ${category.name}`} onChange={setIcon} /></td>
+      <td>
+        <div class="row">
+          {category.image
+            ? <img class="emoji-preview" src={category.image} alt={`Custom icon of ${category.name}`} width="32" height="32" />
+            : <span class="muted">None</span>}
+          <input
+            ref={picker}
+            type="file"
+            hidden
+            accept="image/png,image/gif,image/webp,image/jpeg"
+            aria-label={`Custom icon image for ${category.name}`}
+            onChange={(event) => {
+              const chosen = event.currentTarget.files?.[0];
+              event.currentTarget.value = "";
+              if (chosen) void act(async () => api(imagePath, { method: "PUT", body: { data: await base64(chosen) } }));
+            }}
+          />
+          <button type="button" class="button button--sm" disabled={busy} aria-label={`${category.image ? "Replace" : "Upload"} the custom icon of ${category.name}`} onClick={() => picker.current?.click()}>
+            {category.image ? "Replace" : "Upload"}
+          </button>
+          {category.image && (
+            <button type="button" class="button button--sm" disabled={busy} aria-label={`Remove the custom icon of ${category.name}`} onClick={() => void act(() => api(imagePath, { method: "DELETE" }))}>Remove</button>
+          )}
+        </div>
+      </td>
       <td class="table__actions">
         <button class="button button--sm" disabled={busy || !changed || !name.trim()} onClick={() => void act(() => api(`/categories/${category.id}`, { method: "PATCH", body: { name, icon } }))}>Save</button>
         <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the ${category.name} category? Its channels stay, without a category.`)) void act(() => api(`/categories/${category.id}`, { method: "DELETE" })); }}>Delete</button>
@@ -847,10 +882,7 @@ function EmojiTab({ onSignedOut }: TabProps) {
 
   async function add() {
     if (!file) throw new Error("Choose an image.");
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    let binary = "";
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    await api("/emojis", { body: { name, data: btoa(binary) } });
+    await api("/emojis", { body: { name, data: await base64(file) } });
     setName("");
     setFile(null);
     if (picker.current) picker.current.value = "";
@@ -1108,6 +1140,8 @@ function SettingsTab({ onSignedOut }: TabProps) {
         </div>
       </Card>
 
+      <ServiceCard onSignedOut={onSignedOut} />
+
       <Notice>{error}</Notice>
       {saved === "saved" && <Notice tone="info">Saved.</Notice>}
       {saved === "restart" && <Notice tone="warn">Saved. Restart the server to apply the network, certificate or panel changes.</Notice>}
@@ -1117,6 +1151,135 @@ function SettingsTab({ onSignedOut }: TabProps) {
         <button type="button" class="button" disabled={busy} onClick={() => void restart()}>Restart server</button>
       </div>
     </form>
+  );
+}
+
+const RUN_LABEL = { service: "As a service", tray: "From the tray icon", manual: "Started by hand" };
+const SERVICE_STATE: Record<ServiceInfo["service"]["state"], [string, string]> = {
+  running: ["Running", "running"],
+  starting: ["Starting", "starting"],
+  stopping: ["Stopping", "starting"],
+  stopped: ["Stopped", "stopped"],
+  failed: ["Failed", "failed"],
+  paused: ["Paused", "starting"],
+  unknown: ["Unknown", "stopped"],
+};
+/** How long the panel waits for a mode switch before it stops checking. */
+const SWITCH_WAIT_MS = 4 * 60_000;
+
+/** How the server is run, and switching between a Windows service and the tray (or, on Linux, starting at boot). */
+function ServiceCard({ onSignedOut }: TabProps) {
+  const [info, setInfo] = useState<ServiceInfo | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [switchingSince, setSwitchingSince] = useState(0);
+
+  const load = () => api<ServiceInfo>("/service").then((next) => {
+    setInfo(next);
+    setError("");
+  }, (failure) => {
+    if (failure instanceof ApiError && failure.status === 401) onSignedOut();
+    else setError(message(failure));
+  });
+  useEffect(() => void load(), []);
+
+  // During a switch this server either stays (the helper failed and says why)
+  // or stops and comes back in the other mode, as a new process that wants a
+  // new sign-in.
+  useEffect(() => {
+    if (!switchingSince) return;
+    const timer = setInterval(() => {
+      if (Date.now() - switchingSince > SWITCH_WAIT_MS) {
+        setSwitchingSince(0);
+        setError("The server has not come back yet. Check the tray icon or the logs on the server.");
+        return;
+      }
+      api<ServiceInfo>("/service").then((next) => {
+        setInfo(next);
+        if (next.lastSwitch && next.lastSwitch.at >= switchingSince && (next.lastSwitch.state === "failed" || next.lastSwitch.state === "done")) setSwitchingSince(0);
+      }, (failure) => {
+        if (failure instanceof ApiError && failure.status === 401) onSignedOut();
+        // Not answering: it is between modes.
+      });
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [switchingSince]);
+
+  async function post(path: string, body: object) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ service: ServiceInfo }>(path, { body });
+      setInfo(result.service);
+      return true;
+    } catch (failure) {
+      setError(message(failure));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function switchTo(mode: "service" | "tray") {
+    const who = info?.user ? `${info.user}'s` : "the";
+    const text = mode === "tray"
+      ? `Run the server from ${who} tray icon instead of as a service?\n\nIt stops for a few seconds and comes back running as that account, only while they are signed in to Windows. You will need to sign in to this panel again.`
+      : "Run the server as a Windows service?";
+    if (!confirm(text)) return;
+    const since = Date.now() - 1000;
+    if (await post("/service/mode", { mode })) setSwitchingSince(since);
+  }
+
+  if (!info) return <Card title="Service">{error ? <Notice>{error}</Notice> : <p class="muted">Loading…</p>}</Card>;
+  const windows = info.platform === "windows";
+  const [stateLabel, stateClass] = SERVICE_STATE[info.service.state];
+  const last = info.lastSwitch;
+  const recent = last && Date.now() - last.at < 24 * 3600_000;
+
+  return (
+    <Card title="Service">
+      <dl class="facts">
+        <dt>Runs</dt><dd>{RUN_LABEL[info.running]}</dd>
+        {windows && info.packaged && <><dt>Mode</dt><dd>{info.mode === "tray" ? "Tray" : "Service"}{info.user && <span class="muted"> for {info.user}</span>}</dd></>}
+        {info.service.installed && <><dt>{windows ? "Windows service" : `systemd unit`}</dt><dd><span class={`status status--${stateClass}`}>{stateLabel}</span></dd></>}
+        {windows && info.packaged && !info.service.installed && <><dt>Windows service</dt><dd class="muted">Not installed</dd></>}
+        {info.boot && <><dt>Starts at boot</dt><dd>{info.service.startAtBoot === null ? "Unknown" : info.service.startAtBoot ? "Yes" : "No"}</dd></>}
+      </dl>
+
+      {info.running === "service" && windows && <p class="muted">The server runs whether or not anyone is signed in to Windows, and starts with the machine. The tray icon shows its state and can start, stop and restart it.</p>}
+      {info.running === "tray" && <p class="muted">The server runs from {info.user ? `${info.user}'s` : "a"} tray icon, as that account, while they are signed in to Windows. Signing out or quitting the tray stops it.</p>}
+      {info.running === "service" && info.platform === "linux" && <p class="muted">systemd runs the server as the <code>invid-voice</code> user and restarts it if it stops.</p>}
+      {info.running === "manual" && <p class="muted">This server was started by hand, not by a service{info.packaged ? " (for example from a terminal)" : ""}, so there is nothing to switch here.{!info.packaged && " Install it from a release package to run it as a service."}</p>}
+
+      {info.switchTo && (info.switchTo.available ? (
+        <div class="row">
+          <button type="button" class="button" disabled={busy || Boolean(switchingSince)} onClick={() => void switchTo(info.switchTo!.mode)}>
+            {info.switchTo.mode === "tray" ? "Run from the tray instead" : "Run as a service instead"}
+          </button>
+        </div>
+      ) : (
+        <>
+          <p class="muted">{info.switchTo.mode === "tray" ? "To run from the tray instead: " : "To run as a service instead: "}{info.switchTo.reason}</p>
+          <p class="copy copy--sm">{info.switchTo.command}</p>
+        </>
+      ))}
+
+      {info.boot && (info.boot.canChange ? (
+        <label class="check">
+          <input type="checkbox" checked={info.service.startAtBoot === true} disabled={busy} onChange={(event) => void post("/service/boot", { enabled: event.currentTarget.checked })} /> Start the server when the machine starts
+        </label>
+      ) : (
+        <>
+          <p class="muted">To {info.service.startAtBoot ? "stop it starting" : "make it start"} when the machine starts, run this on the server (the server's own account may not change that):</p>
+          <p class="copy copy--sm">{info.service.startAtBoot ? info.boot.disableCommand : info.boot.enableCommand}</p>
+        </>
+      ))}
+
+      {switchingSince > 0 && <Notice tone="info">Switching. The server stops for a few seconds and comes back in the other mode; this page then asks you to sign in again.</Notice>}
+      {!switchingSince && recent && last.state === "failed" && <Notice tone="warn">The switch to {last.target} mode failed: {last.message}</Notice>}
+      {!switchingSince && recent && last.state === "done" && <p class="muted">Switched to {last.target} mode {when(last.at)}.</p>}
+      <Notice>{error}</Notice>
+    </Card>
   );
 }
 

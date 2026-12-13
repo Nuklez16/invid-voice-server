@@ -4,11 +4,11 @@
 
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join as joinPath } from "node:path";
 import { Readable } from "node:stream";
 import { mock, test } from "node:test";
-import { ADMIN_BURST, Hub, PANEL, Refusal, SESSION_GRACE_MS, THREAD_IDLE_MS, type Connection, type Socket } from "../src/hub.ts";
+import { ADMIN_BURST, Hub, MEMBER_PAGE, PANEL, Refusal, SESSION_GRACE_MS, THREAD_IDLE_MS, type Connection, type Socket } from "../src/hub.ts";
 import type { Grant, Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { channelPermissions, CHANNEL_KEYS, type Override } from "../src/permissions.ts";
@@ -906,15 +906,15 @@ test("servers from before categories keep their channels, text and roles, and ga
   const dir = tempDir("migrate-categories");
   const file = joinPath(dir, "voice.db");
   try {
-    // A database as it was before categories: every step but the last.
+    // A database as it was before categories: the first eight steps.
     const db = new DatabaseSync(file);
-    for (const step of SCHEMA.slice(0, SCHEMA.length - 1)) db.exec(step);
+    for (const step of SCHEMA.slice(0, 8)) db.exec(step);
     db.exec(`INSERT INTO settings (key, value) VALUES ('serverId', 'srv_old');
       INSERT INTO channels (id, name, kind, topic, position, created_at, is_default, slowmode) VALUES ('ch_a', 'Lobby', 'voice', 'Hi', 0, 1, 1, 0), ('ch_b', 'Chat', 'text', '', 1, 2, 0, 30);
       INSERT INTO members (id, username, first_seen, last_seen) VALUES (1, 'ana', 1, 1);
       INSERT INTO messages (channel_id, author_id, body, created_at) VALUES ('ch_b', 1, 'hello', 3);
       INSERT INTO channels (id, name, kind, topic, position, parent_id, created_at) VALUES ('th_a', 'A thread', 'thread', '', 0, 'ch_b', 4);
-      PRAGMA user_version = ${SCHEMA.length - 1};`);
+      PRAGMA user_version = 8;`);
     db.close();
     const store = new Store(file);
     assert.equal(store.serverId, "srv_old");
@@ -951,7 +951,7 @@ test("categories: channel.manage makes, renames, re-icons and deletes them, the 
 
   await refused(ben.ask({ op: "category.create", name: "Games", icon: "sports_esports" }), "forbidden");
   const { category } = await ana.ask({ op: "category.create", name: "  Games ", icon: "sports_esports" });
-  assert.deepEqual(category, { id: category.id, name: "Games", icon: "sports_esports", position: 0 });
+  assert.deepEqual(category, { id: category.id, name: "Games", icon: "sports_esports", position: 0, image: null });
   assert.match(category.id, /^ca_\w{12}$/);
   assert.deepEqual(ana.events("categories").at(-1)!.categories, [category]);
   // An empty category holds nothing ben can see, so he is not told of it.
@@ -1074,7 +1074,7 @@ test("a full voice channel refuses newcomers with full, except channel.manage, a
 
 test("the server lists its features in /api/info and hello", () => {
   const { hub, join } = setup();
-  const features = ["categories", "channel.description", "channel.limit"];
+  const features = ["categories", "channel.description", "channel.limit", "members.list", "category.image"];
   assert.deepEqual(hub.info().features, features);
   assert.deepEqual(join(1, "ana").events("hello")[0].features, features);
   assert.equal(hub.info().protocol, 1);
@@ -1301,4 +1301,204 @@ test("channel and category changes are rate limited per person with slow_down; t
   } finally {
     mock.timers.reset();
   }
+});
+
+// 11. The member roster and category icons
+
+const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const GIF = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+
+test("member.list gives everyone the server knows, banned people left out, and member.known keeps it current", async () => {
+  const { store, hub, join, refused, role } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const dan = join(4, "dan");
+  const staff = role("Staff", ["channel.view"]);
+  hub.setMemberRoles(PANEL, 1, [staff.id]);
+  const left = Date.now();
+  hub.detach(cy.connection, 1000);
+  hub.ban(PANEL, 4, "spam");
+  assert.ok(dan.closed.length);
+  // Everyone still here hears the banned person leaves the roster; not dan himself.
+  assert.deepEqual(ben.events("member.forgotten"), [{ event: "member.forgotten", userId: 4 }]);
+  assert.equal(dan.events("member.forgotten").length, 0);
+
+  const { members, more } = await ben.ask({ op: "member.list" });
+  assert.equal(more, false);
+  assert.deepEqual(members.map((member: Frame) => Object.keys(member)), [0, 1, 2].map(() => ["userId", "name", "roleIds", "lastSeen"]));
+  assert.deepEqual(members.map(({ userId, name, roleIds }: Frame) => ({ userId, name, roleIds })), [
+    { userId: 1, name: "ana", roleIds: [staff.id] },
+    { userId: 2, name: "ben", roleIds: [] },
+    { userId: 3, name: "cy", roleIds: [] },
+  ]);
+  // Last seen is when their last connection closed: null while it never has.
+  assert.deepEqual([members[0].lastSeen, members[1].lastSeen], [null, null]);
+  assert.ok(members[2].lastSeen >= left);
+  // Not while another of their connections stays open.
+  const two = [join(6, "fay"), join(6, "fay")];
+  hub.detach(two[0].connection, 1000);
+  assert.equal(store.knownMember(6)!.lastSeen, null);
+  hub.detach(two[1].connection, 1000);
+  assert.equal(typeof store.knownMember(6)!.lastSeen, "number");
+
+  // Someone new, a new name and a change of roles are announced; the same name again is not.
+  const known = () => ana.events("member.known").map((frame) => frame.member);
+  // ben, cy and dan were new when they connected after her, and she was given a role.
+  assert.deepEqual(known().map((member) => member.userId), [2, 3, 4, 1, 6]);
+  join(5, "ed");
+  assert.deepEqual(known().at(-1), { userId: 5, name: "ed", roleIds: [], lastSeen: null });
+  join(3, "cy");
+  assert.equal(known().length, 6, "a returning name is nothing new");
+  join(3, "cyrus");
+  assert.deepEqual([known().at(-1).userId, known().at(-1).name], [3, "cyrus"]);
+  hub.setMemberRoles(PANEL, 2, [staff.id]);
+  assert.deepEqual([known().at(-1).userId, known().at(-1).roleIds], [2, [staff.id]]);
+  const count = known().length;
+  hub.reorderRoles(PANEL, [staff.id]);
+  assert.equal(known().length, count, "reordering roles changes nobody's");
+  hub.deleteRole(PANEL, staff.id);
+  assert.deepEqual(known().slice(count).map((member) => [member.userId, member.roleIds]), [[1, []], [2, []]]);
+  // A privilege key's Admin role, granted before the hub hears of it.
+  const { key } = store.createPrivilegeKey("for ben");
+  await ben.ask({ op: "key.redeem", key });
+  assert.deepEqual([known().at(-1).userId, known().at(-1).roleIds], [2, ["admin"]]);
+
+  // Never of a banned person; an unbanned one is back.
+  const before = known().length;
+  hub.setMemberRoles(PANEL, 4, ["admin"]);
+  assert.equal(known().length, before);
+  hub.setMemberRoles(PANEL, 4, []);
+  hub.unban(PANEL, 4);
+  assert.deepEqual(known().at(-1), { userId: 4, name: "dan", roleIds: [], lastSeen: store.knownMember(4)!.lastSeen });
+  assert.equal(typeof known().at(-1).lastSeen, "number", "the ban closed his connection");
+  assert.deepEqual((await ana.ask({ op: "member.list" })).members.map((member: Frame) => member.userId), [1, 2, 3, 4, 5, 6]);
+
+  await refused(ana.ask({ op: "member.list", after: "x" }), "invalid");
+  await refused(ana.ask({ op: "member.list", after: -1 }), "invalid");
+});
+
+test("member.list pages a large roster by user id", async () => {
+  const { store, join } = setup();
+  const ana = join(1, "ana");
+  for (let id = 2; id <= MEMBER_PAGE + 5; id += 1) store.touchMember(id, `p${id}`, null);
+  const first = await ana.ask({ op: "member.list" });
+  assert.deepEqual([first.members.length, first.more, first.members[0].userId], [MEMBER_PAGE, true, 1]);
+  const second = await ana.ask({ op: "member.list", after: first.members.at(-1).userId });
+  assert.deepEqual([second.members.map((member: Frame) => member.userId), second.more], [[1001, 1002, 1003, 1004, 1005], false]);
+});
+
+test("a category icon is uploaded, replaced and removed from the panel, sent with the category and kept on disk only while in use", async () => {
+  const dir = tempDir("category-icons");
+  try {
+    const { store, hub, join, refused, role } = setup(dir);
+    const ana = join(1, "ana");
+    const ben = join(2, "ben");
+    const staff = role("Staff", ["channel.manage"]);
+    hub.setMemberRoles(PANEL, 1, [staff.id]);
+    const games = hub.createCategory(PANEL, { name: "Games", icon: "sports_esports" });
+    const hidden = hub.createCategory(PANEL, { name: "Hidden", icon: "lock" });
+    await hub.updateChannel(PANEL, store.channels()[0].id, { categoryId: games.id });
+
+    const set = hub.setCategoryImage(PANEL, games.id, PNG);
+    assert.equal(set.image, `/api/category-icons/${games.id}?v=1`);
+    assert.equal(set.icon, "sports_esports", "the icon stays as the fallback");
+    assert.equal(ben.events("categories").at(-1)!.categories[0].image, set.image);
+    assert.equal(join(3, "cy").events("hello")[0].categories[0].image, set.image);
+    assert.equal(readdirSync(dir).length, 1);
+    const opened = hub.openCategoryImage(games.id, ben.connection);
+    assert.deepEqual([opened.image.type, opened.image.size], ["image/png", PNG.length]);
+    assert.ok(readFileSync(opened.path).equals(PNG));
+    assert.equal(store.filesSize(), PNG.length);
+
+    // A new upload takes a new version and the old file goes.
+    const replaced = hub.setCategoryImage(PANEL, games.id, GIF);
+    assert.equal(replaced.image, `/api/category-icons/${games.id}?v=2`);
+    assert.deepEqual(readdirSync(dir), [hub.openCategoryImage(games.id).path.split(/[\\/]/).pop()]);
+    assert.equal(hub.openCategoryImage(games.id).image.type, "image/gif");
+
+    // What isn't a small image, or comes from someone without channel.manage, is refused.
+    await refused(() => hub.setCategoryImage(PANEL, games.id, Buffer.from("<svg onload=alert(1)>")), "invalid");
+    await refused(() => hub.setCategoryImage(PANEL, games.id, Buffer.alloc(0)), "invalid");
+    await refused(() => hub.setCategoryImage(PANEL, games.id, Buffer.concat([PNG, Buffer.alloc(300 * 1024)])), "too_large");
+    await refused(() => hub.setCategoryImage({ name: "ben", permissions: [], memberId: 2 }, games.id, PNG), "forbidden");
+    await refused(() => hub.setCategoryImage(PANEL, "ca_missing", PNG), "not_found");
+    assert.equal(readdirSync(dir).length, 1);
+
+    // Only of a category the person is told of.
+    hub.setCategoryImage(PANEL, hidden.id, PNG);
+    await refused(() => hub.openCategoryImage(hidden.id, ben.connection), "not_found");
+    assert.ok(hub.openCategoryImage(hidden.id, ana.connection));
+
+    // Clearing removes the file and sends null; deleting the category removes its file.
+    const cleared = hub.setCategoryImage(PANEL, games.id, null);
+    assert.equal(cleared.image, null);
+    assert.equal(ben.events("categories").at(-1)!.categories[0].image, null);
+    await refused(() => hub.openCategoryImage(games.id, ben.connection), "not_found");
+    assert.equal(readdirSync(dir).length, 1);
+    hub.deleteCategory(PANEL, hidden.id);
+    assert.deepEqual(readdirSync(dir), []);
+    assert.deepEqual(store.auditLog().filter((entry) => entry.action === "category.image").map((entry) => entry.detail).reverse(),
+      ["Games: set", "Games: set", "Hidden: set", "Games: removed"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("servers from before category icons keep their categories, with no image", () => {
+  const dir = tempDir("migrate-category-icons");
+  const file = joinPath(dir, "voice.db");
+  try {
+    const db = new DatabaseSync(file);
+    for (const step of SCHEMA.slice(0, 9)) db.exec(step);
+    db.exec(`INSERT INTO categories (id, name, icon, position, created_at) VALUES ('ca_old', 'Games', 'folder', 0, 1); PRAGMA user_version = 9;`);
+    db.close();
+    const store = new Store(file);
+    assert.deepEqual(store.categories(), [{ id: "ca_old", name: "Games", icon: "folder", position: 0, image: null }]);
+    store.setCategoryImage("ca_old", { file: "abc", type: "image/png", size: 8 });
+    assert.equal(store.categories()[0].image, "/api/category-icons/ca_old?v=1");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("people known before member.list get their last sign-in as when they were last seen", () => {
+  const dir = tempDir("migrate-left-at");
+  const file = joinPath(dir, "voice.db");
+  try {
+    const db = new DatabaseSync(file);
+    for (const step of SCHEMA.slice(0, 9)) db.exec(step);
+    db.exec(`INSERT INTO members (id, username, first_seen, last_seen) VALUES (1, 'ana', 10, 1000), (2, 'bo', 20, 2000); PRAGMA user_version = 9;`);
+    db.close();
+    const store = new Store(file);
+    assert.deepEqual(store.knownMembers(0, 10).map((member) => [member.userId, member.lastSeen]), [[1, 1000], [2, 2000]]);
+    // Someone new has no closed connection yet.
+    store.touchMember(3, "cy", null);
+    assert.equal(store.knownMember(3)?.lastSeen, null);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a role change that touches more than 20 people sends one member.refresh instead of a member.known each", () => {
+  const { store, hub, join, role } = setup();
+  const ana = join(1, "ana");
+  const crew = role("Crew", ["channel.view"]);
+  const few = role("Few", ["channel.view"]);
+  for (let id = 100; id < 125; id += 1) {
+    store.touchMember(id, `p${id}`, null);
+    hub.setMemberRoles(PANEL, id, [crew.id]);
+  }
+  hub.setMemberRoles(PANEL, 100, [crew.id, few.id]);
+  const known = ana.events("member.known").length;
+  // 25 people lose Crew at once: one frame, and apps fetch member.list again.
+  hub.deleteRole(PANEL, crew.id);
+  assert.deepEqual(ana.events("member.refresh"), [{ event: "member.refresh" }]);
+  assert.equal(ana.events("member.known").length, known);
+  // A small change is still announced person by person.
+  hub.deleteRole(PANEL, few.id);
+  assert.equal(ana.events("member.refresh").length, 1);
+  assert.deepEqual(ana.events("member.known").slice(known).map((frame) => frame.member.userId), [100]);
 });

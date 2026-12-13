@@ -130,6 +130,11 @@ export class Access {
     return this.byId.get(id);
   }
 
+  /** Everyone who holds a role. */
+  holders(): number[] {
+    return [...this.memberRoles.keys()];
+  }
+
   /** The roles someone holds, not counting everyone. */
   rolesOf(memberId: number): string[] {
     return (this.memberRoles.get(memberId) ?? []).filter((id) => this.byId.has(id) && id !== EVERYONE_ROLE);

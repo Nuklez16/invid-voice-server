@@ -14,6 +14,7 @@ import { CATEGORY_ICONS, DESCRIPTION_MAX, PANEL, USER_LIMIT_MAX, type Hub } from
 import { log, recentLogs } from "./log.ts";
 import type { Voice } from "./livekit.ts";
 import { CHANNEL_KEYS, SERVER_KEYS } from "./permissions.ts";
+import { requestModeSwitch, serviceInfo, setStartAtBoot } from "./service.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
 import type { Certificate } from "./tls.ts";
 import { tlsPolicy } from "./tlsPolicy.ts";
@@ -66,6 +67,20 @@ function port(value: unknown, what: string): string {
   const number = Number(value);
   if (!Number.isInteger(number) || number < 1 || number > 65535) throw new HttpError(400, "invalid", `${what} must be a port between 1 and 65535.`);
   return String(number);
+}
+
+/** An uploaded emoji or category icon: base64 in `data`. */
+const imageData = (body: Record<string, unknown>): Buffer => (typeof body.data === "string" ? Buffer.from(body.data, "base64") : Buffer.alloc(0));
+
+/** Sends an emoji or category icon as the image type its bytes proved, never as anything a browser would run. */
+function sendImage(response: ServerResponse, type: string, file: string): void {
+  response.writeHead(200, {
+    "Content-Type": type,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "private, max-age=86400",
+  });
+  response.end(readFileSync(file));
 }
 
 /** Settings the panel may read back. Password hashes never leave the server. */
@@ -272,8 +287,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     const who = remoteAddress(request);
     const reads = method === "GET";
     if (!reads && !sameOrigin(request)) throw new HttpError(403, "forbidden", "Cross-site request refused.");
-    // An emoji arrives as base64 in JSON, so its route takes a larger body.
-    const body = reads || method === "DELETE" ? {} : await readJson(request, path === "/emojis" ? 512 * 1024 : undefined);
+    // An emoji or category icon arrives as base64 in JSON, so its route takes a larger body.
+    const image = path === "/emojis" || /^\/categories\/[\w-]+\/image$/.test(path);
+    const body = reads || method === "DELETE" ? {} : await readJson(request, image ? 512 * 1024 : undefined);
     const needsSetup = !store.setting("panelPassword");
 
     if (reads && path === "/state") return sendJson(response, 200, { setup: needsSetup, signedIn: !needsSetup && signedIn(request), version: context.version });
@@ -336,6 +352,21 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       return;
     }
 
+    // How the server is run (service, tray or by hand). The panel sends only a
+    // mode's name; the switch itself runs in an elevated helper (src/service.ts).
+    if (reads && path === "/service") return sendJson(response, 200, await serviceInfo());
+    if (method === "POST" && path === "/service/mode") {
+      const mode = await requestModeSwitch(body.mode, Number(store.setting("clientPort")));
+      store.audit(PANEL.name, "service.mode", mode);
+      log.info("panel", `Switching to ${mode} mode`);
+      return sendJson(response, 200, { ok: true, service: await serviceInfo() });
+    }
+    if (method === "POST" && path === "/service/boot") {
+      await setStartAtBoot(body.enabled);
+      store.audit(PANEL.name, "service.boot", body.enabled ? "on" : "off");
+      return sendJson(response, 200, { ok: true, service: await serviceInfo() });
+    }
+
     // Channels
     if (reads && path === "/channels") {
       return sendJson(response, 200, { channels: store.channels(), bitrates: BITRATES, limits: { description: DESCRIPTION_MAX, userLimit: USER_LIMIT_MAX } });
@@ -361,6 +392,15 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     // Categories
     if (reads && path === "/categories") return sendJson(response, 200, { categories: store.categories(), icons: CATEGORY_ICONS });
     if (method === "POST" && path === "/categories") return sendJson(response, 200, { ok: true, category: hub.createCategory(PANEL, body) });
+    const icon = /^\/categories\/([\w-]+)\/image$/.exec(path);
+    if (icon && method === "PUT") return sendJson(response, 200, { ok: true, category: hub.setCategoryImage(PANEL, icon[1], imageData(body)) });
+    if (icon && method === "DELETE") return sendJson(response, 200, { ok: true, category: hub.setCategoryImage(PANEL, icon[1], null) });
+    // The same path the app is given, so the panel shows `category.image` as it is.
+    const shown = /^\/category-icons\/([\w-]+)$/.exec(path);
+    if (shown && reads) {
+      const { image: found, path: file } = hub.openCategoryImage(shown[1]);
+      return sendImage(response, found.type, file);
+    }
     const category = /^\/categories\/([\w-]+)$/.exec(path);
     if (category && method === "PATCH") return sendJson(response, 200, { ok: true, category: hub.updateCategory(PANEL, category[1], body) });
     if (category && method === "DELETE") {
@@ -431,19 +471,12 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     // Emoji
     if (reads && path === "/emojis") return sendJson(response, 200, { emojis: store.emojis() });
     if (method === "POST" && path === "/emojis") {
-      const data = typeof body.data === "string" ? Buffer.from(body.data, "base64") : Buffer.alloc(0);
-      return sendJson(response, 200, { ok: true, emoji: hub.addEmoji(PANEL, body.name, data) });
+      return sendJson(response, 200, { ok: true, emoji: hub.addEmoji(PANEL, body.name, imageData(body)) });
     }
     const emoji = /^\/emojis\/([\w-]+)$/.exec(path);
     if (emoji && method === "GET") {
       const { emoji: found, path: file } = hub.openEmoji(emoji[1]);
-      response.writeHead(200, {
-        "Content-Type": found.type,
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        "Cache-Control": "private, max-age=86400",
-      });
-      return void response.end(readFileSync(file));
+      return sendImage(response, found.type, file);
     }
     if (emoji && method === "DELETE") {
       hub.deleteEmoji(PANEL, emoji[1]);

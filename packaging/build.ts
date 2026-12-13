@@ -1,6 +1,6 @@
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
-//   invid-voice-server-<version>-win-x64.zip        Windows Server 2019+
+//   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
 // Each holds the Node runtime, livekit-server, this app with its production
 // dependencies and the built panel, and an installer script.
 //
@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { download, fromTar, livekitBinary, NODE_VERSION, root } from "./fetch.ts";
+import { writeTrayIcons } from "./icons.ts";
 import { zip, type Entry } from "./zip.ts";
 
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -26,6 +27,28 @@ function stageApp(to: string): void {
   for (const name of ["package.json", "package-lock.json", "src", "keys"]) cpSync(join(root, name), join(to, name), { recursive: true });
   cpSync(join(root, "panel", "dist"), join(to, "panel", "dist"), { recursive: true });
   execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: to, stdio: "inherit", shell: process.platform === "win32" });
+  stubOptionalPackages(join(to, "node_modules"));
+}
+
+/**
+ * Packages that shipped dependencies try to load but that are not bundled:
+ * ws (bufferutil, utf-8-validate) and debug (supports-color), each in a
+ * try/catch. Without a copy here Node keeps looking in every parent folder up
+ * to C:\node_modules, which any user on Windows can create, and would run what
+ * it finds there in the server (as SYSTEM). These stubs end the search. Found by
+ * scanning the staged tree for requires of packages it does not contain; the
+ * rest were tests, benchmarks and lint configs, which nothing loads.
+ */
+const OPTIONAL_STUBS = ["bufferutil", "utf-8-validate", "supports-color"];
+
+function stubOptionalPackages(modules: string): void {
+  for (const name of OPTIONAL_STUBS) {
+    const dir = join(modules, name);
+    if (existsSync(dir)) continue; // really bundled
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name, version: "0.0.0-not-bundled", private: true, main: "index.js" }, null, 2)}\n`);
+    writeFileSync(join(dir, "index.js"), `// Not bundled with Invid Voice Server; see packaging/build.ts.\nthrow new Error("${name} is not bundled");\n`);
+  }
 }
 
 function files(dir: string, base = dir): Entry[] {
@@ -66,6 +89,9 @@ if (targets.includes("win")) {
   for (const script of ["install.ps1", "uninstall.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
     cpSync(join(root, "packaging", "windows", script), join(stage, script));
   }
+  // The tray icon: its script and its icons, drawn from the panel's logo.
+  cpSync(join(root, "packaging", "windows", "tray", "tray.ps1"), join(stage, "tray", "tray.ps1"));
+  writeTrayIcons(join(root, "panel", "src", "logo.svg"), join(stage, "tray"));
   writeFileSync(join(stage, "VERSION"), `${version}\r\n`);
   writeFileSync(join(dist, `${name}.zip`), zip(files(stage).map((entry) => ({ ...entry, name: `${name}/${entry.name}` }))));
   console.log(`dist/${name}.zip`);

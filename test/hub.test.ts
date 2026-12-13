@@ -381,11 +381,14 @@ test("away, typing and connection quality reach the others", async () => {
   await ben.ask({ op: "voice.state", muted: false, deafened: false, away: false, awayMessage: "ignored" });
   assert.equal(ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 2).awayMessage, "");
 
-  // Typing reaches everyone else, not the typist, and at most every two seconds.
+  // Typing reaches everyone else, not the typist nor their other devices, and at most every two seconds.
+  const bensPhone = join(2, "ben", { device: false });
   await ben.ask({ op: "typing", channelId: lobby });
   await ben.ask({ op: "typing", channelId: lobby });
   assert.deepEqual(ana.events("typing").map((frame) => [frame.channelId, frame.userId]), [[lobby, 2]]);
   assert.equal(ben.events("typing").length, 0);
+  assert.equal(bensPhone.events("typing").length, 0);
+  hub.detach(bensPhone.connection);
   // Sending a message ends it, so the next keystroke is passed on at once.
   await ben.say(lobby);
   await ben.ask({ op: "typing", channelId: lobby });

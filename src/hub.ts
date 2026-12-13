@@ -14,13 +14,13 @@ import { log } from "./log.ts";
 import type { Grant, Voice, VoiceState } from "./livekit.ts";
 import { commitSignedBytes, META_CT_MAX, parseBundle, parseCommit, parseSealed, SEALED_CT_MAX, verifySignature } from "./e2ee.ts";
 import { createHistoryDevice, historyShare, unwrapSecret, type HistoryKeys } from "./history.ts";
-import { EMOJI_MAX_BYTES, EMOJI_NAME, EMOJI_TYPES, MEDIA_TYPES, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
+import { EMOJI_NAME, ICON_MAX_BYTES, ICON_TYPES, MEDIA_TYPES, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
 import { Access, ALL, CHANNEL_KEYS, expandChannel, has, PERMISSION_KEYS, type ChannelKey, type Role } from "./permissions.ts";
 import { Refusal, refuse } from "./refusal.ts";
 import {
   ADMIN_ROLE, BITRATES, CHANNEL_KINDS, EVERYONE_ROLE, randomId,
   type Attachment, type Category, type Channel, type ChannelKind, type ChannelFile, type CommitHeader, type DeliveredCommit, type Emoji,
-  type HistoryCursor, type Member, type Mentions, type Message, type Sealed, type Store, type Thread, type Wrap,
+  type HistoryCursor, type KnownMember, type Member, type Mentions, type Message, type Sealed, type Store, type StoredImage, type Thread, type Wrap,
 } from "./store.ts";
 
 export { Refusal } from "./refusal.ts";
@@ -111,7 +111,11 @@ export const CATEGORY_ICONS = [
  * Abilities added within the same protocol, listed in /api/info and hello so
  * an app shows what this server can do and hides the rest.
  */
-export const FEATURES = ["categories", "channel.description", "channel.limit"] as const;
+export const FEATURES = ["categories", "channel.description", "channel.limit", "members.list", "category.image"] as const;
+/** People in one member.list reply; the app asks for the next page with `after` while `more` is true. */
+export const MEMBER_PAGE = 1000;
+/** More people than this changing roles at once get one member.refresh instead of a member.known each. */
+export const MEMBER_REFRESH_OVER = 20;
 /** Channel and category changes (create, update, delete, reorder, permissions) one person may make at once, then one a second. */
 export const ADMIN_BURST = 10;
 const ADMIN_REFILL_MS = 1_000;
@@ -734,6 +738,8 @@ export class Hub {
    * view is brought up to date.
    */
   private changeAccess<T>(work: () => T): T {
+    // The snapshot from before the change: a privilege key's role is granted before this is called.
+    const roles = this.accessCache?.access ?? this.access;
     const before = this.viewerSnapshot();
     const result = work();
     const after = this.viewerSnapshot();
@@ -741,7 +747,37 @@ export class Hub {
     if (changed.length) this.requestTextRekeys(changed);
     this.syncAccess();
     this.broadcastPresence();
+    this.announceRoleChanges(roles);
     return result;
+  }
+
+  /** Tells everyone of each person whose roles differ from `before`, an older snapshot, so member.list stays current. */
+  private announceRoleChanges(before: Access): void {
+    const after = this.access;
+    const key = (access: Access, id: number) => access.rolesOf(id).sort().join(",");
+    const changed = [...new Set([...before.holders(), ...after.holders()])].filter((id) => key(before, id) !== key(after, id));
+    // A role many people hold, changed or deleted: one frame asking apps to fetch member.list again, not one per person.
+    if (changed.length > MEMBER_REFRESH_OVER) this.broadcast("member.refresh", {});
+    else for (const id of changed) this.announceKnown(id);
+  }
+
+  /** One person as member.list and member.known give them. */
+  private knownMember(known: KnownMember) {
+    return { userId: known.userId, name: known.name, roleIds: this.access.rolesOf(known.userId), lastSeen: known.lastSeen };
+  }
+
+  /** member.known: someone was first seen, or their name or roles changed. Never sent of a banned person. */
+  private announceKnown(memberId: number): void {
+    const known = this.store.knownMember(memberId);
+    if (!known || this.store.banFor(memberId)) return;
+    this.broadcast("member.known", { member: this.knownMember(known) });
+  }
+
+  /** member.list: a page of everyone the server knows, by user id, banned people left out. */
+  private memberList(after: unknown) {
+    const from = after === undefined || after === null ? -1 : whole(after, 0, Number.MAX_SAFE_INTEGER, "`after`");
+    const page = this.store.knownMembers(from, MEMBER_PAGE + 1);
+    return { members: page.slice(0, MEMBER_PAGE).map((known) => this.knownMember(known)), more: page.length > MEMBER_PAGE };
   }
 
   private broadcastRoles(): void {
@@ -790,7 +826,9 @@ export class Hub {
     if (!this.online.has(identity.id) && this.online.size >= Number(this.store.setting("maxUsers"))) {
       refuse("full", "This server is full.");
     }
+    const known = this.store.member(identity.id);
     this.store.touchMember(identity.id, identity.username, identity.avatar);
+    if (known?.username !== identity.username) this.announceKnown(identity.id);
     const now = Date.now();
     this.sweepSessions(now);
     const token = randomToken();
@@ -895,6 +933,8 @@ export class Hub {
   detach(connection: Connection, code?: number): void {
     if (!this.linked(connection)) return;
     this.unlink(connection);
+    // Their last session ended (a hang-up, a drop, a kick or a ban): last seen now.
+    if (!this.online.has(connection.member.id)) this.store.markLeft(connection.member.id);
     const session = this.sessions.get(connection.token);
     if (session) {
       if (code !== undefined && NORMAL_CLOSE.includes(code)) {
@@ -1004,7 +1044,7 @@ export class Hub {
       permissions: this.access.server(memberId),
     };
     // Anything the person does counts as activity, bar the app's own reports and key housekeeping.
-    if (!["stats.report", "member.info", "files.list", "voice.state", "device.register", "e2ee.commit", "e2ee.keys", "read.mark", "pins.list", "threads.list"].includes(String(request.op))) connection.activeAt = Date.now();
+    if (!["stats.report", "member.info", "files.list", "voice.state", "device.register", "e2ee.commit", "e2ee.keys", "read.mark", "pins.list", "threads.list", "member.list"].includes(String(request.op))) connection.activeAt = Date.now();
     if (ADMIN_OPS.includes(String(request.op))) this.spendAdmin(memberId);
     switch (request.op) {
       case "activity":
@@ -1025,6 +1065,8 @@ export class Hub {
       }
       case "member.info":
         return { info: this.memberInfo(request.userId) };
+      case "member.list":
+        return this.memberList(request.after);
       case "files.list": {
         const channel = this.visibleOr404(memberId, request.channelId);
         return { files: this.store.files(channel.id), limit: this.fileLimit() };
@@ -2026,10 +2068,33 @@ export class Hub {
   deleteCategory(actor: Actor, id: unknown): void {
     this.require(actor, "channel.manage");
     const category = this.categoryOr404(id);
+    const image = this.store.categoryImage(category.id);
     this.store.deleteCategory(category.id);
+    if (image) this.removeStored(image.file);
     this.store.audit(actor.name, "category.delete", category.name);
     // Its channels' categoryId is null now: channels, then categories.
     this.syncAccess();
+  }
+
+  /** Sets a category's icon from the panel, or clears it with null; the app shows it in place of `icon`. */
+  setCategoryImage(actor: Actor, id: unknown, data: Buffer | null): Category {
+    this.require(actor, "channel.manage");
+    const category = this.categoryOr404(id);
+    const image = data ? this.keepImage(data, "A category icon") : null;
+    const previous = this.store.setCategoryImage(category.id, image);
+    if (previous) this.removeStored(previous.file);
+    this.store.audit(actor.name, "category.image", `${category.name}: ${image ? "set" : "removed"}`);
+    this.syncAccess();
+    return this.store.category(category.id)!;
+  }
+
+  /** A category's icon ready to send. With `connection`, only of a category its person is told of. */
+  openCategoryImage(id: unknown, connection?: Connection): { image: StoredImage; path: string } {
+    const none = () => refuse("not_found", "That category has no icon.");
+    if (typeof id !== "string" || !this.filesDir) return none();
+    if (connection && !this.categoriesFor(connection.member.id).some((category) => category.id === id)) return none();
+    const image = this.store.categoryImage(id) ?? none();
+    return { image, path: join(this.filesDir, image.file) };
   }
 
   // Roles and channel permissions
@@ -2186,6 +2251,8 @@ export class Hub {
     this.store.revokeRole(member.id, ADMIN_ROLE);
     this.store.audit(actor.name, "member.ban", why ? `${member.username}: ${why}` : member.username);
     this.drop(member.id, "banned", why);
+    // Out of member.list.
+    this.broadcast("member.forgotten", { userId: member.id });
     // Their devices are no longer anyone's recipients.
     this.broadcast("devices", { devices: this.store.deviceBundles() });
     this.requestTextRekeys();
@@ -2196,6 +2263,8 @@ export class Hub {
     this.require(actor, "member.ban");
     if (!this.store.unban(Number(userId))) refuse("not_found", "That person is not banned.");
     this.store.audit(actor.name, "member.unban", String(userId));
+    // Back in member.list.
+    this.announceKnown(Number(userId));
     this.broadcast("devices", { devices: this.store.deviceBundles() });
     this.broadcastBans();
   }
@@ -2484,16 +2553,11 @@ export class Hub {
   /** Adds a server emoji, from the panel. `data` is the image. */
   addEmoji(actor: Actor, name: unknown, data: Buffer): Emoji {
     this.require(actor, "channel.manage");
-    if (!this.filesDir) refuse("files_off", "This server has nowhere to keep emoji.");
     const clean = typeof name === "string" ? name.trim().toLowerCase().replace(/^:|:$/g, "") : "";
     if (!EMOJI_NAME.test(clean)) refuse("invalid", "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ.");
     if (this.store.emojis().some((emoji) => emoji.name === clean)) refuse("invalid", `There is already an emoji called :${clean}:.`);
-    if (data.length === 0) refuse("invalid", "Choose an image.");
-    if (data.length > EMOJI_MAX_BYTES) refuse("too_large", `An emoji can be up to ${EMOJI_MAX_BYTES / 1024} KB.`);
-    const type = sniff(data.subarray(0, SNIFF_BYTES), "image/");
-    if (!type || !EMOJI_TYPES.includes(type)) refuse("invalid", "An emoji is a PNG, GIF, WebP or JPEG image.");
-    const emoji: Emoji = { id: randomId(16), name: clean, type: type!, size: data.length };
-    writeFileSync(join(this.filesDir!, emoji.id), data, { mode: 0o600 });
+    const { file, type, size } = this.keepImage(data, "An emoji");
+    const emoji: Emoji = { id: file, name: clean, type, size };
     this.store.addEmoji(emoji);
     this.store.audit(actor.name, "emoji.add", `:${clean}:`);
     this.broadcast("emojis", { emojis: this.emojiList() });
@@ -2504,9 +2568,29 @@ export class Hub {
     this.require(actor, "channel.manage");
     const emoji = (typeof id === "string" ? this.store.emoji(id) : undefined) ?? refuse("not_found", "That emoji no longer exists.");
     this.store.deleteEmoji(emoji.id);
-    if (this.filesDir) rmSync(join(this.filesDir, emoji.id), { force: true });
+    this.removeStored(emoji.id);
     this.store.audit(actor.name, "emoji.delete", `:${emoji.name}:`);
     this.broadcast("emojis", { emojis: this.emojiList() });
+  }
+
+  /**
+   * Checks an uploaded icon (a custom emoji or a category icon) and keeps it
+   * in the files folder under a new name. `what` begins the refusals.
+   */
+  private keepImage(data: Buffer, what: string): StoredImage {
+    if (!this.filesDir) refuse("files_off", "This server has nowhere to keep images.");
+    if (data.length === 0) refuse("invalid", "Choose an image.");
+    if (data.length > ICON_MAX_BYTES) refuse("too_large", `${what} can be up to ${ICON_MAX_BYTES / 1024} KB.`);
+    const type = sniff(data.subarray(0, SNIFF_BYTES), "image/");
+    if (!type || !ICON_TYPES.includes(type)) refuse("invalid", `${what} is a PNG, GIF, WebP or JPEG image.`);
+    const file = randomId(16);
+    writeFileSync(join(this.filesDir!, file), data, { mode: 0o600 });
+    return { file, type: type!, size: data.length };
+  }
+
+  /** Removes a file from the files folder. */
+  private removeStored(file: string): void {
+    if (this.filesDir) rmSync(join(this.filesDir, file), { force: true });
   }
 
   openEmoji(id: unknown): { emoji: Emoji; path: string } {
@@ -2540,7 +2624,7 @@ export class Hub {
 
   private removeFile(file: ChannelFile): void {
     this.store.deleteFile(file.id);
-    if (this.filesDir) rmSync(join(this.filesDir, file.id), { force: true });
+    this.removeStored(file.id);
   }
 
   /** The server's name changed in the panel. */
@@ -2553,6 +2637,7 @@ export class Hub {
     for (const connection of this.connections()) {
       this.tell(connection, "closing", { reason });
       this.unlink(connection);
+      if (!this.online.has(connection.member.id)) this.store.markLeft(connection.member.id);
       connection.socket.close(1001, "Server closing");
     }
   }
