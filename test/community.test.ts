@@ -94,6 +94,8 @@ test("roles: created, edited, reordered and deleted within rank; members given r
   assert.deepEqual(hello.roles.map((item: Frame) => item.id), ["everyone", helper.id, mod.id, "admin"]);
   assert.deepEqual(hello.me.roles, [mod.id]);
   assert.ok(hello.me.permissions.includes("role.manage"));
+  // Presence goes out once at the end of the turn.
+  await Promise.resolve();
   assert.deepEqual(ana.events("presence").at(-1)!.members.find((member: Frame) => member.id === 3).roles, [mod.id]);
 
   // Below her own role she may do as she likes.
@@ -1063,7 +1065,7 @@ test("a full voice channel refuses newcomers with full, except channel.manage, a
 
 test("the server lists its features in /api/info and hello", () => {
   const { hub, join } = setup();
-  const features = ["categories", "channel.description", "channel.limit", "members.list", "category.image"];
+  const features = ["categories", "channel.description", "channel.limit", "members.list", "category.image", "member.leave"];
   assert.deepEqual(hub.info().features, features);
   assert.deepEqual(join(1, "ana").events("hello")[0].features, features);
   assert.equal(hub.info().protocol, 2);
@@ -1364,6 +1366,91 @@ test("member.list gives everyone the server knows, banned people left out, and m
 
   await refused(ana.ask({ op: "member.list", after: "x" }), "invalid");
   await refused(ana.ask({ op: "member.list", after: -1 }), "invalid");
+});
+
+test("removing inactive members: only the long unseen who are not connected or banned, one rekey, one audit entry", async () => {
+  const { store, hub, join, refused, role } = setup();
+  const day = 24 * 60 * 60 * 1000;
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  const dan = join(4, "dan");
+  await Promise.all([ana.registered, ben.registered, cy.registered, dan.registered]);
+  const staff = role("Staff", ["channel.view"]);
+  hub.setMemberRoles(PANEL, 2, [staff.id]);
+  // ben, cy and dan disconnect; ben and dan long ago, cy recently. dan is banned. ana stays online, though her sign-in is old.
+  for (const person of [ben, cy, dan]) hub.detach(person.connection, 1000);
+  const long = Date.now() - 120 * day;
+  (store as unknown as { db: { exec(sql: string): void } }).db.exec(`UPDATE members SET left_at = ${long}, last_seen = ${long} WHERE id IN (1, 2, 4)`);
+  hub.ban(PANEL, 4, "spam");
+  assert.deepEqual(hub.inactiveMembers(90), [2]);
+  assert.deepEqual(hub.inactiveMembers(7).sort(), [2]);
+  await refused(() => hub.inactiveMembers(6), "invalid");
+  await refused(() => hub.pruneInactive(PANEL, 3651), "invalid");
+  await refused(() => hub.pruneInactive({ name: "mod", memberId: 1, permissions: ["member.kick"] }, 90), "forbidden");
+
+  const rekeys = (hub as unknown as { requestTextRekeys: () => void });
+  let rekeyed = 0;
+  const original = rekeys.requestTextRekeys.bind(hub);
+  rekeys.requestTextRekeys = () => { rekeyed += 1; original(); };
+  const forgottenBefore = ana.events("member.forgotten").length;
+  assert.equal(hub.pruneInactive(PANEL, 90), 1);
+  assert.deepEqual(store.memberRoles(2), []);
+  assert.deepEqual(store.devicesOf(2), []);
+  assert.ok(store.devicesOf(3).length === 1, "cy was seen recently and keeps her device");
+  assert.deepEqual(ana.events("member.forgotten").slice(forgottenBefore), [{ event: "member.forgotten", userId: 2 }]);
+  assert.ok(rekeyed >= 1 && rekeyed <= 2, `one rekey for all, plus at most one for the role change (${rekeyed})`);
+  assert.deepEqual((await ana.ask({ op: "member.list" })).members.map((member: Frame) => member.userId), [1, 3]);
+  assert.equal(store.auditLog().filter((entry) => entry.action === "members.prune").length, 1);
+  assert.match(store.auditLog()[0].detail, /^1 inactive for 90\+ days$/);
+  // dan's ban is untouched; nothing left to remove.
+  assert.ok(store.banFor(4));
+  assert.equal(hub.pruneInactive(PANEL, 90), 0);
+  // ben comes back as a new member.
+  join(2, "ben");
+  assert.deepEqual((await ana.ask({ op: "member.list" })).members.map((member: Frame) => member.userId), [1, 2, 3]);
+});
+
+test("member.leave drops roles, devices and the list entry; signing in again is a new member; a ban stays", async () => {
+  const { store, hub, join, role } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  await Promise.all([ana.registered, ben.registered]);
+  const staff = role("Staff", ["channel.view", "member.kick"]);
+  hub.setMemberRoles(PANEL, 2, [staff.id, "admin"]);
+  const general = store.channels().find((channel) => channel.kind === "voice")!;
+  await ben.ask({ op: "channel.join", channelId: general.id });
+  assert.equal(store.devicesOf(2).length, 1);
+
+  assert.deepEqual(await ben.ask({ op: "member.leave" }), {});
+  // Roles and devices go at once; the reply comes before the close.
+  assert.deepEqual(store.memberRoles(2), []);
+  assert.deepEqual(store.devicesOf(2), []);
+  assert.equal(ben.connection.channelId, null);
+  assert.equal(ben.closed.length, 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(ben.events("left"), [{ event: "left", reason: "" }]);
+  assert.deepEqual(ben.closed, [4002]);
+  // Everyone else drops him from the User List, and his devices from text keys.
+  assert.deepEqual(ana.events("member.forgotten"), [{ event: "member.forgotten", userId: 2 }]);
+  assert.ok(ana.events("devices").at(-1)!.devices.every((bundle: Frame) => bundle.deviceId !== ben.device.deviceId));
+  assert.deepEqual((await ana.ask({ op: "member.list" })).members.map((member: Frame) => member.userId), [1]);
+  assert.ok(store.auditLog().some((entry) => entry.action === "member.leave" && entry.actor === "ben"));
+  // Roles changing is announced, but never of someone who left.
+  const announced = ana.events("member.known").length;
+  hub.setMemberRoles(PANEL, 2, [staff.id]);
+  assert.equal(ana.events("member.known").length, announced);
+  hub.setMemberRoles(PANEL, 2, []);
+
+  // Back again: listed, announced, with no roles.
+  const before = ana.events("member.known").length;
+  join(2, "ben");
+  assert.deepEqual(ana.events("member.known").slice(before).map((frame) => frame.member), [{ userId: 2, name: "ben", roleIds: [], lastSeen: store.knownMember(2)!.lastSeen }]);
+  assert.deepEqual((await ana.ask({ op: "member.list" })).members.map((member: Frame) => member.userId), [1, 2]);
+
+  // A banned person who left is still banned.
+  hub.ban(PANEL, 2, "spam");
+  assert.throws(() => hub.createSession({ id: 2, username: "ben", avatar: null }, undefined), (error) => error instanceof Refusal && error.code === "banned");
 });
 
 test("member.list pages a large roster by user id", async () => {

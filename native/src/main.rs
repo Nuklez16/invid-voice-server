@@ -9,9 +9,9 @@ use rustls::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -33,6 +33,62 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 // Bytes waiting on one stream. Bounded by size rather than count, so a burst
 // of small events never closes a healthy client while a history page drains.
 const MAX_QUEUED: usize = MAX_RESPONSE + 4 * MAX_REQUEST;
+// Connections from accept until their ticket is checked. Retry has already
+// validated the source address, so a spoofed address cannot use a quota.
+const PENDING_PER_ADDRESS: usize = 16;
+const PENDING_TOTAL: usize = 1024;
+
+/// Counts unauthenticated connections per source (an IPv6 /64 counts as one).
+#[derive(Default)]
+struct Admission {
+    by_source: HashMap<IpAddr, usize>,
+    total: usize,
+}
+type Gate = Arc<Mutex<Admission>>;
+
+fn source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+/// Held while a connection is unauthenticated; dropping it on any path frees the slot.
+struct Pass {
+    gate: Gate,
+    source: IpAddr,
+}
+impl Pass {
+    fn take(gate: &Gate, ip: IpAddr) -> Option<Self> {
+        let source = source(ip);
+        let mut admission = gate.lock().unwrap();
+        let used = admission.by_source.get(&source).copied().unwrap_or(0);
+        if used >= PENDING_PER_ADDRESS || admission.total >= PENDING_TOTAL {
+            return None;
+        }
+        admission.total += 1;
+        *admission.by_source.entry(source).or_default() += 1;
+        Some(Self {
+            gate: gate.clone(),
+            source,
+        })
+    }
+}
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut admission = self.gate.lock().unwrap();
+        admission.total -= 1;
+        if let Some(used) = admission.by_source.get_mut(&self.source) {
+            *used -= 1;
+            if *used == 0 {
+                admission.by_source.remove(&self.source);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Queue {
@@ -68,6 +124,7 @@ struct Setup {
     cert: String,
     key: String,
 }
+
 
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +163,11 @@ enum Command {
     Update {
         grant: Grant,
     },
+    // A renewed certificate for new connections; existing ones continue.
+    Renew {
+        cert: String,
+        key: String,
+    },
 }
 
 struct Budget {
@@ -119,11 +181,12 @@ impl Budget {
             at: Instant::now(),
         }
     }
-    fn admit(&mut self, size: usize, rate: u32) -> bool {
+    /// `window` is the burst allowed, in seconds of the rate.
+    fn admit(&mut self, size: usize, rate: u32, window: f64) -> bool {
         let now = Instant::now();
         let bytes = f64::from(rate) / 8.;
         self.credit = (self.credit + now.duration_since(self.at).as_secs_f64() * bytes)
-            .min(bytes * 0.5 + 1152.);
+            .min(bytes * window + 1152.);
         self.at = now;
         if self.credit < size as f64 {
             return false;
@@ -142,14 +205,41 @@ struct Peer {
 struct Rooms {
     pending: HashMap<String, (Instant, Grant)>,
     peers: HashMap<String, Peer>,
+    /// Sessions by granted room, so forwarding visits one room, not every peer.
+    members: HashMap<String, HashSet<String>>,
 }
 impl Rooms {
+    fn join_room(&mut self, id: &str, room: &str) {
+        if !room.is_empty() {
+            self.members.entry(room.to_owned()).or_default().insert(id.to_owned());
+        }
+    }
+    fn leave_room(&mut self, id: &str, room: &str) {
+        if let Some(set) = self.members.get_mut(room) {
+            set.remove(id);
+            if set.is_empty() {
+                self.members.remove(room);
+            }
+        }
+    }
+    fn insert(&mut self, id: String, peer: Peer) {
+        let room = peer.grant.room.clone();
+        if let Some(old) = self.peers.insert(id.clone(), peer) {
+            self.leave_room(&id, &old.grant.room);
+        }
+        self.join_room(&id, &room);
+    }
+    fn remove(&mut self, id: &str) -> Option<Peer> {
+        let peer = self.peers.remove(id)?;
+        self.leave_room(id, &peer.grant.room);
+        Some(peer)
+    }
     fn revoke(&mut self, id: &str) {
         self.pending.retain(|_, (_, g)| g.session != id);
         // Removing the peer stops its media and new records at once. Records
         // already queued (a kick's reason) drain and finish their streams;
         // the connection closes when they are done or after a short wait.
-        if let Some(p) = self.peers.remove(id) {
+        if let Some(p) = self.remove(id) {
             let conn = p.conn;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -188,7 +278,7 @@ impl Rooms {
                 }
             }
             Command::Update { grant } => {
-                let id = &grant.session;
+                let id = &grant.session.clone();
                 for (_, g) in self.pending.values_mut().filter(|(_, g)| g.session == *id) {
                     *g = grant.clone();
                 }
@@ -201,29 +291,22 @@ impl Rooms {
                         self.revoke(&id);
                         return Err("identity changed during session".into());
                     }
-                    p.grant = grant;
+                    let old = std::mem::replace(&mut p.grant, grant);
+                    let room = p.grant.room.clone();
+                    if old.room != room {
+                        let id = id.clone();
+                        self.leave_room(&id, &old.room);
+                        self.join_room(&id, &room);
+                    }
                 }
             }
+            // Handled by the accept loop, which owns the endpoint.
+            Command::Renew { .. } => {}
         }
         Ok(())
     }
-    fn forward(&mut self, id: &str, connection: usize, data: Bytes) {
-        if !(33..=1152).contains(&data.len()) {
-            return;
-        }
-        let kind = data[0];
-        let part = u16::from_be_bytes([data[2], data[3]]);
-        let count = u16::from_be_bytes([data[4], data[5]]);
-        if !(1..=3).contains(&kind)
-            || part >= count
-            || count > 2048
-            || (part + 1 < count && data.len() != 1152)
-            || data[6..8] != [0, 0]
-            || data[1] > 1
-            || (kind != 3 && (count != 1 || data[1] != 0))
-        {
-            return;
-        }
+    /// `kind` comes from `header`, checked before the lock was taken.
+    fn forward(&mut self, id: &str, connection: usize, kind: u8, data: Bytes) {
         let Some(source) = self.peers.get_mut(id) else {
             return;
         };
@@ -254,11 +337,18 @@ impl Rooms {
         } else {
             65 * 8 * (1000 / duration)
         };
-        if !source.budgets[kind as usize - 1].admit(data.len(), rate + overhead) {
+        // A screen-share keyframe arrives as one burst: allow a second of
+        // its rate. Speech and its budget are separate, and receivers keep
+        // send-buffer room for speech below.
+        let window = if kind == 3 { 1.0 } else { 0.5 };
+        if !source.budgets[kind as usize - 1].admit(data.len(), rate + overhead, window) {
             return;
         }
         let source = &self.peers[id].grant;
-        for peer in self.peers.values() {
+        let Some(room) = self.members.get(&source.room) else {
+            return;
+        };
+        for peer in room.iter().filter_map(|member| self.peers.get(member)) {
             if peer.grant.user == source.user
                 || peer.grant.room != source.room
                 || peer.grant.epoch != source.epoch
@@ -278,7 +368,28 @@ impl Rooms {
     }
 }
 
-fn listen(setup: Setup) -> Result<Endpoint> {
+/// The datagram header's shape, checked without any shared state. Returns the kind.
+fn header(data: &[u8]) -> Option<u8> {
+    if !(33..=1152).contains(&data.len()) {
+        return None;
+    }
+    let kind = data[0];
+    let part = u16::from_be_bytes([data[2], data[3]]);
+    let count = u16::from_be_bytes([data[4], data[5]]);
+    if !(1..=3).contains(&kind)
+        || part >= count
+        || count > 2048
+        || (part + 1 < count && data.len() != 1152)
+        || data[6..8] != [0, 0]
+        || data[1] > 1
+        || (kind != 3 && (count != 1 || data[1] != 0))
+    {
+        return None;
+    }
+    Some(kind)
+}
+
+fn server_config(cert: &str, key: &str) -> Result<quinn::ServerConfig> {
     let mut provider = aws::default_provider();
     // rustls refuses to start a QUIC connection unless the provider lists
     // TLS13_AES_128_GCM_SHA256, which RFC 9001 uses for Initial packets.
@@ -290,9 +401,9 @@ fn listen(setup: Setup) -> Result<Endpoint> {
         aws::cipher_suite::TLS13_AES_128_GCM_SHA256,
     ];
     provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
-    let certs = CertificateDer::pem_slice_iter(setup.cert.as_bytes())
+    let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_slice(setup.key.as_bytes())?;
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes())?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -315,6 +426,11 @@ fn listen(setup: Setup) -> Result<Endpoint> {
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(1024 * 1024);
     server.transport_config(Arc::new(transport));
+    Ok(server)
+}
+
+fn listen(setup: Setup) -> Result<Endpoint> {
+    let server = server_config(&setup.cert, &setup.key)?;
     if setup.bind.ip().is_unspecified() {
         use socket2::{Domain, Protocol, Socket, Type};
         if let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
@@ -370,7 +486,12 @@ async fn records(
     tokio::select! {r=read=>r,r=write=>r}
 }
 
-async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> Result<()> {
+async fn serve(
+    conn: Connection,
+    state: State,
+    events: mpsc::Sender<Value>,
+    pass: Pass,
+) -> Result<()> {
     let (mut send, mut recv) = timeout(HANDSHAKE, conn.accept_bi()).await??;
     let mut token = [0; 64];
     timeout(HANDSHAKE, recv.read_exact(&mut token)).await??;
@@ -386,7 +507,7 @@ async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> R
             return Err("expired ticket".into());
         }
         let id = g.session.clone();
-        rooms.peers.insert(
+        rooms.insert(
             id.clone(),
             Peer {
                 grant: g,
@@ -397,10 +518,18 @@ async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> R
         );
         id
     };
+    // Authenticated: no longer counts against its source's pending limit.
+    drop(pass);
     let datagrams = async {
         loop {
             let data = conn.read_datagram().await?;
-            state.lock().unwrap().forward(&id, conn.stable_id(), data);
+            // Junk is dropped before it can contend for the shared lock.
+            if let Some(kind) = header(&data) {
+                state
+                    .lock()
+                    .unwrap()
+                    .forward(&id, conn.stable_id(), kind, data);
+            }
         }
     };
     let result: Result<()> = async {
@@ -439,7 +568,7 @@ async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> R
             .get(&id)
             .is_some_and(|p| p.conn.stable_id() == conn.stable_id())
         {
-            rooms.peers.remove(&id);
+            rooms.remove(&id);
             true
         } else {
             false
@@ -457,6 +586,7 @@ async fn main() -> Result<()> {
     let setup = serde_json::from_str(&lines.next_line().await?.ok_or("missing configuration")?)?;
     let endpoint = listen(setup)?;
     let state = State::default();
+    let gate = Gate::default();
     let (events, mut outgoing) = mpsc::channel::<Value>(64);
     events
         .send(json!({"event":"ready","port":endpoint.local_addr()?.port()}))
@@ -481,6 +611,16 @@ async fn main() -> Result<()> {
                 // One bad command must never take every session down with
                 // the process. Log only the position: lines carry tickets.
                 match serde_json::from_str::<Command>(&line) {
+                    // Only new handshakes use the renewed certificate.
+                    Ok(Command::Renew { cert, key }) => {
+                        match server_config(&cert, &key) {
+                            Ok(config) => {
+                                endpoint.set_server_config(Some(config));
+                                events.send(json!({"event":"renewed"})).await?;
+                            }
+                            Err(error) => eprintln!("relay: renewal refused: {error}"),
+                        }
+                    }
                     Ok(command) => if let Err(error) = state.lock().unwrap().command(command) {
                         eprintln!("relay: command refused: {error}");
                     },
@@ -490,14 +630,76 @@ async fn main() -> Result<()> {
             incoming=endpoint.accept()=>{
                 let Some(incoming)=incoming else {break};
                 if !incoming.remote_address_validated() && incoming.may_retry(){let _=incoming.retry();continue;}
+                let Some(pass)=Pass::take(&gate,incoming.remote_address().ip()) else {incoming.refuse();continue;};
                 let state=state.clone();
                 let events=events.clone();
                 tokio::spawn(async move{
-                    if let Ok(Ok(conn))=timeout(HANDSHAKE,incoming).await{let _=serve(conn,state,events).await;}
+                    if let Ok(Ok(conn))=timeout(HANDSHAKE,incoming).await{let _=serve(conn,state,events,pass).await;}
                 });
             }
         }
     }
     endpoint.close(0u32.into(), b"shutdown");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_connections_are_limited_per_source_and_freed_on_drop() {
+        let gate = Gate::default();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let held: Vec<_> = (0..PENDING_PER_ADDRESS)
+            .map(|_| Pass::take(&gate, ip).unwrap())
+            .collect();
+        assert!(Pass::take(&gate, ip).is_none());
+        // An IPv4-mapped address is the same source.
+        assert!(Pass::take(&gate, "::ffff:203.0.113.7".parse().unwrap()).is_none());
+        assert!(Pass::take(&gate, "203.0.113.8".parse().unwrap()).is_some());
+        drop(held);
+        assert!(Pass::take(&gate, ip).is_some());
+        assert_eq!(gate.lock().unwrap().total, 0);
+        assert!(gate.lock().unwrap().by_source.is_empty());
+    }
+
+    #[test]
+    fn an_ipv6_64_is_one_source_and_the_total_is_capped() {
+        let gate = Gate::default();
+        let held: Vec<_> = (0..PENDING_PER_ADDRESS)
+            .map(|i| Pass::take(&gate, format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap()).unwrap())
+            .collect();
+        assert!(Pass::take(&gate, "2001:db8:1:2:ffff::1".parse().unwrap()).is_none());
+        assert!(Pass::take(&gate, "2001:db8:1:3::1".parse().unwrap()).is_some());
+        drop(held);
+        let many: Vec<_> = (0..PENDING_TOTAL)
+            .filter_map(|i| Pass::take(&gate, IpAddr::from([10, (i >> 16) as u8, (i >> 8) as u8, i as u8])))
+            .collect();
+        assert_eq!(many.len(), PENDING_TOTAL);
+        assert!(Pass::take(&gate, "198.51.100.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn headers_are_checked_without_state() {
+        let mut data = vec![0u8; 64];
+        data[0] = 1;
+        data[5] = 1;
+        assert_eq!(header(&data), Some(1));
+        data[0] = 4;
+        assert_eq!(header(&data), None);
+        assert_eq!(header(&[1u8; 20]), None);
+    }
+
+    #[test]
+    fn a_keyframe_may_burst_a_second_of_its_rate() {
+        let mut budget = Budget::new();
+        budget.at -= Duration::from_secs(10);
+        let rate = 6_000_000;
+        let second = rate as usize / 8;
+        assert!(budget.admit(second, rate, 1.0));
+        let mut half = Budget::new();
+        half.at -= Duration::from_secs(10);
+        assert!(!half.admit(second, rate, 0.5));
+    }
 }

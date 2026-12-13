@@ -415,8 +415,10 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     // People
     if (reads && path === "/members") {
       const online = new Map(hub.presence().map((entry) => [entry.id, entry]));
+      // People who left (or were removed as inactive) are listed again once they connect.
+      const left = store.leftServerIds();
       return sendJson(response, 200, {
-        members: store.members().map((member) => ({
+        members: store.members().filter((member) => !left.has(member.id)).map((member) => ({
           ...member,
           online: online.has(member.id),
           channelId: online.get(member.id)?.channelId ?? null,
@@ -425,6 +427,10 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
         })),
       });
     }
+    // Removing inactive members: how many a threshold would remove, then removing them.
+    const inactive = /^\/members\/inactive\/(\d+)$/.exec(path);
+    if (reads && inactive) return sendJson(response, 200, { count: hub.inactiveMembers(Number(inactive[1])).length });
+    if (method === "POST" && path === "/members/prune") return sendJson(response, 200, { ok: true, removed: hub.pruneInactive(PANEL, body.days) });
     const member = /^\/members\/(\d+)\/(admin|roles|kick|ban|mute|move|timeout)$/.exec(path);
     if (member && method === "POST") {
       const [, id, action] = member;

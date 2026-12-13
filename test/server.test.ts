@@ -13,6 +13,7 @@ import { App } from "../src/app.ts";
 import { findBinary } from "../src/nativeRelay.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
+import { makeSelfSigned } from "../src/tls.ts";
 import { makeCommit, makeDevice, makeSealed, makeIssuer, tempDir } from "./helpers.ts";
 
 silenceLogs(true);
@@ -57,7 +58,8 @@ async function connect(user: { id: number; name: string }) {
   assert.equal(session.status, 200, JSON.stringify(session.body));
   const peer = fileURLToPath(new URL("../native/target/debug/examples/peer" + (process.platform === "win32" ? ".exe" : ""), import.meta.url));
   const socket = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
-  const send = (frame: Frame) => socket.stdin.write(JSON.stringify(frame) + "\n");
+  // The roster answers below can fire after a test has closed this peer's input.
+  const send = (frame: Frame) => { if (!socket.stdin.writableEnded) socket.stdin.write(JSON.stringify(frame) + "\n"); };
   send({ cert: app.certificate.cert, port: session.body.port, ticket: session.body.ticket });
   const frames: Frame[] = [];
   const waiting: { test: (frame: Frame) => boolean; resolve: (frame: Frame) => void }[] = [];
@@ -140,7 +142,7 @@ test("the app's port describes the server and refuses a bad pass", { skip }, asy
   assert.equal(info.status, 200);
   assert.equal(info.body.serverId, serverId);
   assert.equal(info.body.protocol, 2);
-  assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit", "members.list", "category.image"]);
+  assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit", "members.list", "category.image", "member.leave"]);
   assert.equal(info.headers.get("access-control-allow-origin"), "*");
   assert.equal(app.voice.state, "running");
 
@@ -188,6 +190,57 @@ test("two people connect, join a channel, confirm the voice roster and chat", { 
   await new Promise((done) => setTimeout(done, 50));
   assert.throws(() => app.hub.sessionConnection(ana.token));
   ben.socket.stdin.end();
+});
+
+/** A connection that completes QUIC but never sends a ticket. Resolves whether it got in. */
+function holder(cert = app.certificate.cert) {
+  const peer = fileURLToPath(new URL("../native/target/debug/examples/peer" + (process.platform === "win32" ? ".exe" : ""), import.meta.url));
+  const child = spawn(peer, [], { stdio: ["pipe", "pipe", "ignore"] });
+  child.stdin.write(JSON.stringify({ cert, port: (app.voice as unknown as { port: number }).port, hold: true }) + "\n");
+  const held = new Promise<boolean>((resolve) => {
+    createInterface({ input: child.stdout }).on("line", (line) => { if (line.includes("held")) resolve(true); });
+    child.once("exit", () => resolve(false));
+  });
+  return { held, stop: () => { child.stdin.end(); child.kill(); } };
+}
+
+test("unauthenticated connections are limited per address and freed when they time out", { skip }, async () => {
+  const holders = Array.from({ length: 16 }, () => holder());
+  try {
+    assert.deepEqual(await Promise.all(holders.map((h) => h.held)), Array(16).fill(true));
+    const extra = holder();
+    assert.equal(await extra.held, false, "a 17th pending connection from one address is refused");
+    // Without a ticket the relay closes them after its handshake wait.
+    await new Promise((done) => setTimeout(done, 6000));
+    const later = holder();
+    assert.equal(await later.held, true, "slots are freed when pending connections end");
+    later.stop();
+    // An authenticated client still gets in.
+    const ana = await connect({ id: 31, name: "after-holders" });
+    ana.socket.stdin.end();
+  } finally {
+    for (const h of holders) h.stop();
+  }
+});
+
+test("a renewed certificate serves new connections while existing ones carry on", { skip }, async () => {
+  const before = await connect({ id: 41, name: "before-renewal" });
+  const next = await makeSelfSigned(["localhost"]);
+  const renewals = app.voice.renewals;
+  app.certificate = { ...app.certificate, ...next };
+  app.voice.renew(app.certificate);
+  for (let i = 0; app.voice.renewals === renewals; i++) {
+    assert.ok(i < 100, "the relay applied the renewal");
+    await new Promise((done) => setTimeout(done, 20));
+  }
+  assert.equal(app.voice.state, "running");
+  const after = await connect({ id: 42, name: "after-renewal" });
+  // The connection made before renewal still works.
+  const lobby = before.hello.channels[0];
+  assert.equal((await before.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
+  assert.equal((await after.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
+  before.socket.stdin.end();
+  after.socket.stdin.end();
 });
 
 test("a channel file uploads and downloads over HTTP with a session, and the ping is measured", { skip }, async () => {
@@ -361,6 +414,26 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   assert.equal(after.body.counts.admins, 1);
   assert.equal(after.body.initialKey, "");
   assert.equal(after.body.online[0].username, "ana");
+
+  // Removing inactive members: counted first, refused cross-site and signed out, then done.
+  app.store.touchMember(901, "long-gone", null);
+  const longAgo = Date.now() - 200 * 24 * 60 * 60 * 1000;
+  (app.store as unknown as { db: { exec(sql: string): void } }).db.exec(`UPDATE members SET left_at = ${longAgo}, last_seen = ${longAgo} WHERE id = 901`);
+  assert.deepEqual((await call(`${panel}/api/members/inactive/90`, { cookie })).body, { count: 1 });
+  assert.equal((await call(`${panel}/api/members/inactive/3`, { cookie })).status, 400);
+  assert.equal((await call(`${panel}/api/members/inactive/90`)).status, 401);
+  assert.equal((await call(`${panel}/api/members/prune`, { body: { days: 90 } })).status, 401);
+  const crossSite = await request(`${panel}/api/members/prune`, {
+    method: "POST", body: JSON.stringify({ days: 90 }),
+    headers: { "Content-Type": "application/json", Cookie: cookie, Origin: "https://elsewhere.example" },
+  });
+  assert.equal(crossSite.status, 403);
+  await crossSite.text();
+  const pruned = await call(`${panel}/api/members/prune`, { body: { days: 90 }, cookie });
+  assert.deepEqual(pruned.body, { ok: true, removed: 1 });
+  const people = (await call(`${panel}/api/members`, { cookie })).body.members as Frame[];
+  assert.ok(!people.some((person) => person.id === 901), "removed people leave the panel's list");
+  assert.ok(people.some((person) => person.id === 1), "ana, connected, stays");
 
   const made = await call(`${panel}/api/channels`, { body: { name: "Panel made" }, cookie });
   assert.equal(made.status, 200);

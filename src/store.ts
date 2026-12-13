@@ -524,6 +524,8 @@ export const SCHEMA = [
    ALTER TABLE members ADD COLUMN left_at INTEGER;
    -- Until now only the last sign-in was kept: the best guess at when people left.
    UPDATE members SET left_at = last_seen;`,
+  // member.leave: someone who left the server is out of member.list until they connect again.
+  `ALTER TABLE members ADD COLUMN left_server_at INTEGER;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -1104,7 +1106,8 @@ export class Store {
     const now = Date.now();
     this.run(
       `INSERT INTO members (id, username, avatar, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET username = excluded.username, avatar = excluded.avatar, last_seen = excluded.last_seen`,
+       ON CONFLICT (id) DO UPDATE SET username = excluded.username, avatar = excluded.avatar, last_seen = excluded.last_seen,
+         left_server_at = NULL`,
       id, username, avatar, now, now,
     );
     return this.member(id)!;
@@ -1119,17 +1122,49 @@ export class Store {
     return this.all(`${MEMBER_SELECT} ORDER BY m.last_seen DESC`).map(toMember);
   }
 
-  /** A page of the people the server knows, banned ones left out, by id after `after`. */
+  /** A page of the people the server knows, banned ones and those who left the server out, by id after `after`. */
   knownMembers(after: number, limit: number): KnownMember[] {
     return this.all(
-      "SELECT id, username, left_at FROM members WHERE id > ? AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?",
+      `SELECT id, username, left_at FROM members
+       WHERE id > ? AND left_server_at IS NULL AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?`,
       after, limit,
     ).map(toKnown);
   }
 
+  /** One known person; undefined once they have left the server. */
   knownMember(id: number): KnownMember | undefined {
-    const row = this.one("SELECT id, username, left_at FROM members WHERE id = ?", id);
+    const row = this.one("SELECT id, username, left_at FROM members WHERE id = ? AND left_server_at IS NULL", id);
     return row && toKnown(row);
+  }
+
+  /** member.leave: out of member.list until they connect again. */
+  markLeftServer(id: number): void {
+    this.run("UPDATE members SET left_server_at = ?, left_at = ? WHERE id = ?", Date.now(), Date.now(), id);
+  }
+
+  /**
+   * People last seen before `before` (ms) who are still members: not banned
+   * and not already left. Last seen is when their last connection closed, or
+   * their last sign-in for people known before that was kept. The hub leaves
+   * out anyone connected now.
+   */
+  inactiveMembers(before: number): number[] {
+    return this.all(
+      `SELECT id FROM members
+       WHERE left_server_at IS NULL AND COALESCE(left_at, last_seen) < ? AND id NOT IN (SELECT member_id FROM bans)
+       ORDER BY id`,
+      before,
+    ).map((row) => Number(row.id));
+  }
+
+  /** Everyone who left the server (member.leave, or removed as inactive) and has not connected since. */
+  leftServerIds(): Set<number> {
+    return new Set(this.all("SELECT id FROM members WHERE left_server_at IS NOT NULL").map((row) => Number(row.id)));
+  }
+
+  /** Whether someone left the server and has not connected since. */
+  hasLeftServer(id: number): boolean {
+    return Boolean(this.one("SELECT 1 AS yes FROM members WHERE id = ? AND left_server_at IS NOT NULL", id));
   }
 
   /** Records that someone's last connection closed. */

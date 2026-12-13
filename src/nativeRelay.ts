@@ -179,7 +179,18 @@ export class NativeRelay {
     await this.stop();
     await this.start();
   }
+  private refreshQueued = false;
+  /** Many changes in one turn (a burst of voice states) cost one roster pass, still within that turn. */
   refresh(): void {
+    if (this.refreshQueued) return;
+    this.refreshQueued = true;
+    queueMicrotask(() => {
+      this.refreshQueued = false;
+      this.refreshNow();
+    });
+  }
+
+  private refreshNow(): void {
     const list: Participant[] = [];
     if (this.enabled && this.ready) {
       for (const [session, { connection, device, sender }] of this.sessions) {
@@ -270,6 +281,10 @@ export class NativeRelay {
       if (this.child !== child) return;
       try {
         const event: Event = JSON.parse(line);
+        if (event.event === "renewed") {
+          this.renewals++;
+          return;
+        }
         if (event.event === "ready" && event.port === this.port) {
           clearTimeout(deadline);
           this.ready = true;
@@ -285,9 +300,17 @@ export class NativeRelay {
     child.stdin.write(JSON.stringify({ bind: `0.0.0.0:${this.port}`, cert, key }) + "\n");
   }
 
+  /** Certificate renewals the running relay has applied. */
+  renewals = 0;
+
+  /**
+   * New connections get the renewed certificate; existing ones carry on.
+   * A relay that isn't running starts with it when it next launches.
+   */
   renew(certificate: Certificate): void {
     this.certificate = certificate;
-    this.child?.kill();
+    const { cert, key } = certificate;
+    if (this.ready && !this.write({ op: "renew", cert, key })) this.child?.kill();
   }
 
   close(): void {

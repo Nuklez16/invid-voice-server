@@ -37,6 +37,9 @@ export const SESSION_GRACE_MS = 2 * 60_000;
 const NORMAL_CLOSE = [1000, 1001, 1005];
 /** The most devices one person registers. */
 const DEVICES_MAX = 10;
+/** Removing inactive members: the threshold in days, at least a week. */
+export const PRUNE_MIN_DAYS = 7;
+const PRUNE_MAX_DAYS = 3650;
 /** The most devices one person is connected from at once. */
 export const LIVE_DEVICES_MAX = 5;
 /** The most connections one person holds, counting ones that have not registered a device yet. */
@@ -108,7 +111,7 @@ export const CATEGORY_ICONS = [
  * Abilities added within the same protocol, listed in /api/info and hello so
  * an app shows what this server can do and hides the rest.
  */
-export const FEATURES = ["categories", "channel.description", "channel.limit", "members.list", "category.image"] as const;
+export const FEATURES = ["categories", "channel.description", "channel.limit", "members.list", "category.image", "member.leave"] as const;
 /** People in one member.list reply; the app asks for the next page with `after` while `more` is true. */
 export const MEMBER_PAGE = 1000;
 /** More people than this changing roles at once get one member.refresh instead of a member.known each. */
@@ -584,9 +587,21 @@ export class Hub {
     for (const connection of this.connectionsOf(memberId)) this.tell(connection, event, data);
   }
 
+  private presenceQueued = false;
+
+  /**
+   * Changes made in one turn (a burst of voice states, a role edit touching
+   * many people) send one presence frame with the final state. It goes out
+   * at the end of the turn, before any further I/O.
+   */
   private broadcastPresence(): void {
     this.native?.refresh();
-    this.broadcast("presence", { members: this.presence() });
+    if (this.presenceQueued) return;
+    this.presenceQueued = true;
+    queueMicrotask(() => {
+      this.presenceQueued = false;
+      this.broadcast("presence", { members: this.presence() });
+    });
   }
 
   /** The sidebar channels someone can see. */
@@ -832,8 +847,10 @@ export class Hub {
       refuse("full", "This server is full.");
     }
     const known = this.store.member(identity.id);
+    const returning = this.store.hasLeftServer(identity.id);
+    // Signing in again after member.leave clears the mark: back in member.list, as a new member.
     this.store.touchMember(identity.id, identity.username, identity.avatar);
-    if (known?.username !== identity.username) this.announceKnown(identity.id);
+    if (returning || known?.username !== identity.username) this.announceKnown(identity.id);
     const now = Date.now();
     this.sweepSessions(now);
     const token = randomToken();
@@ -1189,6 +1206,9 @@ export class Hub {
         return {};
       case "member.kick":
         this.kick(actor, request.userId, request.reason);
+        return {};
+      case "member.leave":
+        this.leaveServer(connection);
         return {};
       case "member.move":
         await this.move(actor, request.userId, request.channelId);
@@ -2142,6 +2162,60 @@ export class Hub {
     // Left out of the new text epochs until they reconnect.
     this.kicked.add(member.id);
     this.requestTextRekeys();
+  }
+
+  /**
+   * member.leave: someone leaves the server of their own accord. Their roles
+   * and registered devices go (so new text keys are no longer wrapped for
+   * them), they drop out of member.list for everyone, and their sessions end
+   * once the reply has gone. Bans, time-outs, messages and the audit trail
+   * stay. Connecting again makes them a member with no roles.
+   */
+  leaveServer(connection: Connection): void {
+    const member = connection.member;
+    connection.channelId = null;
+    this.seats.delete(member.id);
+    const roles = this.store.memberRoles(member.id).filter((id) => id !== EVERYONE_ROLE);
+    if (roles.length) this.changeAccess(() => this.store.setMemberRoles(member.id, [], member.username));
+    const devices = this.store.devicesOf(member.id);
+    if (devices.length) this.forgetDevices(devices);
+    this.store.markLeftServer(member.id);
+    this.store.audit(member.username, "member.leave", member.username);
+    log.info("hub", `${member.username} left the server`);
+    this.broadcast("member.forgotten", { userId: member.id });
+    this.broadcastPresence();
+    // After the reply: the leaver's app sees ok first, then "left" and the close.
+    setImmediate(() => this.drop(member.id, "left", ""));
+  }
+
+  /** Inactive members (panel): not connected, not banned, last seen more than `days` ago. */
+  inactiveMembers(days: unknown): number[] {
+    const threshold = whole(days, PRUNE_MIN_DAYS, PRUNE_MAX_DAYS, "Days");
+    const before = Date.now() - threshold * 24 * 60 * 60 * 1000;
+    return this.store.inactiveMembers(before).filter((id) => !this.online.has(id));
+  }
+
+  /**
+   * Removes inactive members, as member.leave does for each of them (bar the
+   * connection, which they don't have): roles, devices and their place in
+   * member.list go, with one rekey for all. Bans are untouched. One audit
+   * entry records how many.
+   */
+  pruneInactive(actor: Actor, days: unknown): number {
+    this.require(actor, "server.manage");
+    const ids = this.inactiveMembers(days);
+    if (ids.length === 0) return 0;
+    const withRoles = ids.filter((id) => this.store.memberRoles(id).some((role) => role !== EVERYONE_ROLE));
+    if (withRoles.length) this.changeAccess(() => { for (const id of withRoles) this.store.setMemberRoles(id, [], actor.name); });
+    const devices = ids.flatMap((id) => this.store.devicesOf(id));
+    if (devices.length) this.forgetDevices(devices);
+    for (const id of ids) {
+      this.store.markLeftServer(id);
+      this.broadcast("member.forgotten", { userId: id });
+    }
+    this.store.audit(actor.name, "members.prune", `${ids.length} inactive for ${Number(days)}+ days`);
+    log.info("hub", `${actor.name} removed ${ids.length} member(s) inactive for ${Number(days)}+ days`);
+    return ids.length;
   }
 
   ban(actor: Actor, userId: unknown, reason: unknown): void {
