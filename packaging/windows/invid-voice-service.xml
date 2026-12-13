@@ -1,6 +1,5 @@
-<!-- The Windows service, run by WinSW (invid-voice-service.exe beside this file).
-     `invid-voice service install` registers it and then runs it as the virtual
-     account NT SERVICE\InvidVoiceServer rather than LocalSystem (src/service.ts). -->
+<!-- The Windows service, run by WinSW (invid-voice-service.exe beside this file)
+     as LocalSystem. `invid-voice service install` registers it (src/service.ts). -->
 <service>
   <id>InvidVoiceServer</id>
   <name>Invid Voice Server</name>

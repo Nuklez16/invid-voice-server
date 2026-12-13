@@ -27,6 +27,28 @@ function stageApp(to: string): void {
   for (const name of ["package.json", "package-lock.json", "src", "keys"]) cpSync(join(root, name), join(to, name), { recursive: true });
   cpSync(join(root, "panel", "dist"), join(to, "panel", "dist"), { recursive: true });
   execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: to, stdio: "inherit", shell: process.platform === "win32" });
+  stubOptionalPackages(join(to, "node_modules"));
+}
+
+/**
+ * Packages that shipped dependencies try to load but that are not bundled:
+ * ws (bufferutil, utf-8-validate) and debug (supports-color), each in a
+ * try/catch. Without a copy here Node keeps looking in every parent folder up
+ * to C:\node_modules, which any user on Windows can create, and would run what
+ * it finds there in the server (as SYSTEM). These stubs end the search. Found by
+ * scanning the staged tree for requires of packages it does not contain; the
+ * rest were tests, benchmarks and lint configs, which nothing loads.
+ */
+const OPTIONAL_STUBS = ["bufferutil", "utf-8-validate", "supports-color"];
+
+function stubOptionalPackages(modules: string): void {
+  for (const name of OPTIONAL_STUBS) {
+    const dir = join(modules, name);
+    if (existsSync(dir)) continue; // really bundled
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name, version: "0.0.0-not-bundled", private: true, main: "index.js" }, null, 2)}\n`);
+    writeFileSync(join(dir, "index.js"), `// Not bundled with Invid Voice Server; see packaging/build.ts.\nthrow new Error("${name} is not bundled");\n`);
+  }
 }
 
 function files(dir: string, base = dir): Entry[] {

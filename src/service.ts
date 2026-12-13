@@ -1,9 +1,8 @@
 // How the server is kept running, and switching that.
 //
 // Windows has two modes, chosen at install and switchable later:
-//   service  a Windows service (InvidVoiceServer, run by WinSW as the virtual
-//            account NT SERVICE\InvidVoiceServer); the tray icon only watches
-//            and controls it
+//   service  a Windows service (InvidVoiceServer, run by WinSW as LocalSystem,
+//            as in 0.3.0); the tray icon only watches and controls it
 //   tray     the tray icon runs the server itself, hidden, as the signed-in
 //            user, for as long as they are signed in
 // Linux has a systemd unit (invid-voice). Anything else is "manual": started by
@@ -15,15 +14,14 @@
 //
 // Files (Windows, in the program folder, so only administrators can change them):
 //   run-mode.json      the chosen mode and the account it is for
-//   state\switch.json  a switch the panel asked for, and how it went; the one
-//                      place the service account may write, so the elevated
-//                      helper trusts nothing in it but the target's name
+//   state\switch.json  a switch the panel asked for, and how it went; the
+//                      helper still takes nothing from it but the target's
+//                      name, a fresh timestamp and a port number
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
+import { release, tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HttpError } from "./http.ts";
@@ -222,23 +220,41 @@ export function elevatedFromWhoami(output: string): boolean {
   return /"S-1-16-(12288|16384)"/.test(output);
 }
 
-/** Adds an allow entry for the account to a service's DACL, once. */
+/**
+ * The service's DACL (only the D: part, so `sc sdset` never touches the
+ * SACL, owner or group) with an allow entry for the account added once.
+ */
 export function grantServiceControl(sddl: string, sid: string): string {
   if (!isSid(sid)) throw new Error(`Not a SID: ${sid}`);
   const text = sddl.trim();
+  const start = text.indexOf("D:");
+  if (start < 0) throw new Error("The service's security descriptor has no DACL.");
+  const sacl = text.indexOf("S:", start);
+  const dacl = text.slice(start, sacl < 0 ? text.length : sacl);
   const ace = `(A;;${SERVICE_CONTROL_RIGHTS};;;${sid})`;
-  if (text.includes(ace)) return text;
-  const dacl = text.indexOf("D:");
-  if (dacl < 0) throw new Error("The service's security descriptor has no DACL.");
-  const sacl = text.indexOf("S:", dacl);
-  const at = sacl < 0 ? text.length : sacl;
-  return text.slice(0, at) + ace + text.slice(at);
+  return dacl.includes(ace) ? dacl : dacl + ace;
 }
 
-/** The SID of a service's virtual account, NT SERVICE\<name>: S-1-5-80 and the SHA-1 of the upper-case name. */
-export function serviceSid(name: string): string {
-  const hash = createHash("sha1").update(Buffer.from(name.toUpperCase(), "utf16le")).digest();
-  return `S-1-5-80-${[0, 4, 8, 12, 16].map((at) => hash.readUInt32LE(at)).join("-")}`;
+/**
+ * Junctions, symbolic links and other reparse points under a folder (Node's
+ * lstat reports junctions and symlinks as links). `icacls /setowner /T` and
+ * `/reset /T` would follow them out of the folder, so their presence stops the
+ * permission repair before it starts.
+ */
+export function findLinks(dir: string, limit = 20): string[] {
+  const found: string[] = [];
+  const walk = (at: string) => {
+    for (const name of readdirSync(at)) {
+      if (found.length >= limit) return;
+      const path = join(at, name);
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) found.push(path);
+      else if (stat.isDirectory()) walk(path);
+    }
+  };
+  if (lstatSync(dir).isSymbolicLink()) return [dir];
+  walk(dir);
+  return found;
 }
 
 /** The task names in `schtasks /query /fo csv /nh` that are in our folder. */
@@ -256,17 +272,15 @@ export interface TaskDefinition {
   command: string;
   arguments: string;
   workingDirectory: string;
-  /** Accounts, besides SYSTEM and administrators, allowed to run the task. */
-  runners?: string[];
   /** ISO 8601 duration; PT0S is no limit. */
   timeLimit: string;
 }
 
 /** A Task Scheduler definition (written as UTF-16 for `schtasks /create /xml`). No triggers: it runs when asked. */
 export function taskXml(task: TaskDefinition): string {
-  const runners = task.runners ?? [];
-  for (const sid of [...runners, ...("sid" in task.runAs ? [task.runAs.sid] : [])]) if (!isSid(sid)) throw new Error(`Not a SID: ${sid}`);
-  const sddl = `D:P(A;;FA;;;SY)(A;;FA;;;BA)${runners.map((sid) => `(A;;GRGX;;;${sid})`).join("")}`;
+  if ("sid" in task.runAs && !isSid(task.runAs.sid)) throw new Error(`Not a SID: ${task.runAs.sid}`);
+  // Only SYSTEM (the service, in service mode) and administrators may see, change or run it.
+  const sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
   const principal = "system" in task.runAs
     ? `<UserId>${SYSTEM_SID}</UserId><RunLevel>HighestAvailable</RunLevel>`
     : `<UserId>${task.runAs.sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>`;
@@ -293,13 +307,21 @@ export function taskXml(task: TaskDefinition): string {
 
 export const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
 
-/** The hidden tray launch: a headless console, so nothing flashes on screen. */
-export function trayLaunch(layout: WindowsLayout, env: NodeJS.ProcessEnv = process.env): { command: string; arguments: string } {
+/** Windows' build number (17763 is Windows 10 1809 and Server 2019). */
+export function windowsBuild(): number {
+  return Number(release().split(".")[2]) || 0;
+}
+
+/**
+ * The hidden tray launch. From build 17763 a headless console, so nothing
+ * flashes on screen; before that conhost has no --headless, so PowerShell
+ * hides its own window (it may flash briefly). install.ps1 does the same.
+ */
+export function trayLaunch(layout: WindowsLayout, env: NodeJS.ProcessEnv = process.env, build = windowsBuild()): { command: string; arguments: string } {
   const powershell = win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return {
-    command: system32("conhost.exe", env),
-    arguments: `--headless "${powershell}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "${layout.trayScript}"`,
-  };
+  const script = `-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "${layout.trayScript}"`;
+  if (build < 17763) return { command: powershell, arguments: script };
+  return { command: system32("conhost.exe", env), arguments: `--headless "${powershell}" ${script}` };
 }
 
 export const trayTaskName = (sid: string) => `${TASK_FOLDER}Tray ${sid}`;
@@ -311,13 +333,12 @@ export function switchTask(layout: WindowsLayout): TaskDefinition {
     command: layout.node,
     arguments: `"${layout.main}" service run-switch`,
     workingDirectory: layout.prefix,
-    runners: [serviceSid(SERVICE_ID)],
     timeLimit: "PT15M",
   };
 }
 
-export function trayTask(layout: WindowsLayout, sid: string): TaskDefinition {
-  return { description: "Starts the Invid Voice Server tray icon on this account's desktop.", runAs: { sid }, ...trayLaunch(layout), workingDirectory: layout.prefix, timeLimit: "PT0S" };
+export function trayTask(layout: WindowsLayout, sid: string, build = windowsBuild()): TaskDefinition {
+  return { description: "Starts the Invid Voice Server tray icon on this account's desktop.", runAs: { sid }, ...trayLaunch(layout, process.env, build), workingDirectory: layout.prefix, timeLimit: "PT0S" };
 }
 
 /** Windows commands, as argument lists. */
@@ -328,7 +349,6 @@ export const windows = {
   start: () => windows.sc("start", SERVICE_ID),
   stop: () => windows.sc("stop", SERVICE_ID),
   startAtBoot: (on: boolean) => windows.sc("config", SERVICE_ID, "start=", on ? "delayed-auto" : "demand"),
-  runAsVirtualAccount: () => windows.sc("config", SERVICE_ID, "obj=", `NT SERVICE\\${SERVICE_ID}`),
   showSecurity: () => windows.sc("sdshow", SERVICE_ID),
   setSecurity: (sddl: string) => windows.sc("sdset", SERVICE_ID, sddl),
   wrapper: (layout: WindowsLayout, verb: "install" | "uninstall"): Command => ({ file: layout.wrapper, args: [verb] }),
@@ -534,16 +554,26 @@ export async function startTray(layout: WindowsLayout, sid: string): Promise<voi
   await must(windows.schtasks("/Run", "/TN", name), "Starting the tray");
 }
 
-/** The data folder for service mode: administrators own it, the service account may change it, nobody else. */
+/**
+ * The data folder for service mode, as 0.3.0 set it: SYSTEM (the service) and
+ * administrators only, nothing inherited. A tray account's access is removed,
+ * and what it created is given back to administrators so it cannot re-share it.
+ */
 async function dataForService(context: Context, mode: ModeFile): Promise<void> {
   const { dataDir } = context;
   mkdirSync(join(dataDir, "logs"), { recursive: true });
+  // Checked before anything changes: the recursive steps below must not follow a link out of the folder.
+  const links = findLinks(dataDir);
+  if (links.length) throw new Error(`The data folder holds links or junctions, so its permissions were left as they are. Remove these and try again: ${links.join(", ")}`);
   await must(windows.lockData(dataDir), "Locking the data folder");
   if (mode.userSid) await run(windows.revoke(dataDir, mode.userSid));
-  // Whatever the tray's account made is theirs to re-share; take it back.
   await run(windows.ownData(dataDir), 120_000);
   await run(windows.resetInside(dataDir), 120_000);
-  await must(windows.grant(dataDir, serviceSid(SERVICE_ID)), "Letting the service account use the data folder");
+}
+
+/** Uninstalling without -Purge: the data stays, the tray account's access does not. */
+export async function revokeTrayAccess(dataDir: string, mode: ModeFile | null): Promise<void> {
+  if (mode?.userSid && existsSync(dataDir)) await run(windows.revoke(dataDir, mode.userSid));
 }
 
 async function dataForTray(context: Context, sid: string): Promise<void> {
@@ -552,17 +582,28 @@ async function dataForTray(context: Context, sid: string): Promise<void> {
   await must(windows.grant(context.dataDir, sid), "Letting the tray's account use the data folder");
 }
 
-async function registerService(context: Context, mode: ModeFile): Promise<void> {
-  const { layout } = context;
-  if (!(await windowsServiceState()).installed) await must(windows.wrapper(layout, "install"), "Registering the service");
-  await must(windows.runAsVirtualAccount(), "Setting the service account");
+/** The service as WinSW registers it: LocalSystem, as in 0.3.0. */
+async function registerPlainService(context: Context): Promise<void> {
+  if (!(await windowsServiceState()).installed) await must(windows.wrapper(context.layout, "install"), "Registering the service");
+}
+
+/** For the tray, and never fatal: the tray account's start/stop rights and the panel's switch helper. */
+async function serviceExtras(context: Context, mode: ModeFile): Promise<void> {
+  const { layout, say } = context;
   if (mode.userSid) {
-    const shown = await must(windows.showSecurity(), "Reading the service's permissions");
-    await must(windows.setSecurity(grantServiceControl(shown.stdout, mode.userSid)), "Letting the tray's account start and stop the service");
+    try {
+      const shown = await must(windows.showSecurity(), "Reading the service's permissions");
+      await must(windows.setSecurity(grantServiceControl(shown.stdout, mode.userSid)), "Letting the tray's account start and stop the service");
+    } catch (error) {
+      say(`Warning: ${(error as Error).message}. The tray can show the service's state but its Start and Stop will need administrator rights.`);
+    }
   }
-  mkdirSync(layout.stateDir, { recursive: true });
-  await must(windows.grant(layout.stateDir, serviceSid(SERVICE_ID)), "Letting the service ask for a switch");
-  await createTask(SWITCH_TASK, switchTask(layout));
+  try {
+    mkdirSync(layout.stateDir, { recursive: true });
+    await createTask(SWITCH_TASK, switchTask(layout));
+  } catch (error) {
+    say(`Warning: ${(error as Error).message}. Switching to tray mode from the panel will not work; use the command line.`);
+  }
 }
 
 async function unregisterService(context: Context): Promise<void> {
@@ -585,13 +626,20 @@ export async function applyService(context: Context, mode: ModeFile, previous: R
       if (!(await serverDown(context, 40_000))) throw new Error("The tray's server is still running after 40 seconds.");
     }
     say("Registering the service…");
-    await registerService(context, next);
+    await registerPlainService(context);
+    await serviceExtras(context, next);
     await dataForService(context, next);
     say("Starting the service…");
     await startService();
     if (!(await serverUp(context, 90_000))) throw new Error(`The service started but the server is not answering on port ${context.clientPort}. See ${win32.join(context.dataDir, "logs")}.`);
   } catch (error) {
-    if (previous !== "tray" || !mode.userSid) throw error;
+    if (previous !== "tray" || !mode.userSid) {
+      // A new install or an upgrade: leave at least a plain service running.
+      say("That failed; making sure the service is registered and started.");
+      await registerPlainService(context).catch(() => undefined);
+      await startService().catch(() => undefined);
+      throw error;
+    }
     say("That failed; going back to tray mode.");
     await unregisterService(context).catch(() => undefined);
     await dataForTray(context, mode.userSid).catch(() => undefined);
@@ -877,6 +925,8 @@ export async function serviceCommand(args: string[], options: CliOptions): Promi
   if (action === "uninstall") {
     if (!(await needElevation())) return 2;
     await removeAll({ layout, dataDir: options.dataDir, clientPort: 0, say: (line) => console.log(line) });
+    // The data stays (uninstall.ps1 -Purge deletes it); the tray account's access to it does not.
+    await revokeTrayAccess(options.dataDir, readModeFile(layout));
     console.log("The service and its scheduled tasks are removed.");
     return 0;
   }

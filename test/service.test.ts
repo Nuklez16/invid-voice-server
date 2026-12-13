@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { encodeIco, encodePng, flattenPath, readSvg, drawIcon } from "../packaging/icons.ts";
 import {
   currentRun,
+  findLinks,
   elevatedFromWhoami,
   formatModeFile,
   grantServiceControl,
@@ -16,7 +20,6 @@ import {
   pendingRequest,
   SERVICE_CONTROL_RIGHTS,
   SERVICE_ID,
-  serviceSid,
   switchTask,
   taskXml,
   trayLaunch,
@@ -103,10 +106,10 @@ test("elevation is read from the integrity level", () => {
   assert.equal(elevatedFromWhoami('"Mandatory Label\\System Mandatory Level","Label","S-1-16-16384",""'), true);
 });
 
-test("the tray's account is added to the service's permissions once, in the DACL", () => {
-  const sddl = "\r\nD:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)\r\n";
+test("the tray's account is added to the service's DACL once, and only the DACL is passed to sdset", () => {
+  const sddl = "\r\nO:SYG:SYD:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)\r\n";
   const granted = grantServiceControl(sddl, USER);
-  assert.equal(granted, `D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWRPWPLORC;;;${USER})S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)`);
+  assert.equal(granted, `D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWRPWPLORC;;;${USER})`);
   assert.equal(grantServiceControl(granted, USER), granted);
   assert.equal(grantServiceControl("D:(A;;CCLCSWLOCRRC;;;IU)", USER), `D:(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWRPWPLORC;;;${USER})`);
   // Start, stop and query: no pause, no configuration change, no change of permissions.
@@ -115,18 +118,24 @@ test("the tray's account is added to the service's permissions once, in the DACL
   assert.throws(() => grantServiceControl("O:SY", USER), /no DACL/);
 });
 
-test("a service's virtual account SID is derived from its name", () => {
-  // A well-known one to check the derivation against.
-  assert.equal(serviceSid("TrustedInstaller"), "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
-  assert.equal(serviceSid("trustedinstaller"), serviceSid("TrustedInstaller"));
-  assert.ok(isSid(serviceSid(SERVICE_ID)));
+test("links and junctions in the data folder are found before permissions are repaired", () => {
+  const dir = mkdtempSync(join(tmpdir(), "invid-links-"));
+  try {
+    mkdirSync(join(dir, "files", "deep"), { recursive: true });
+    writeFileSync(join(dir, "voice.db"), "");
+    assert.deepEqual(findLinks(dir), []);
+    symlinkSync(tmpdir(), join(dir, "files", "deep", "out"));
+    assert.deepEqual(findLinks(dir), [join(dir, "files", "deep", "out")]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.ok(isSid("S-1-5-18"));
 });
 
 test("commands are argument lists with full paths, never shell strings", () => {
   const sc = windows.setSecurity("D:(A;;CCLCSWLOCRRC;;;IU)");
   assert.equal(sc.file, "C:\\Windows\\System32\\sc.exe");
   assert.deepEqual(sc.args, ["sdset", SERVICE_ID, "D:(A;;CCLCSWLOCRRC;;;IU)"]);
-  assert.deepEqual(windows.runAsVirtualAccount().args, ["config", SERVICE_ID, "obj=", "NT SERVICE\\InvidVoiceServer"]);
   assert.deepEqual(windows.startAtBoot(true).args, ["config", SERVICE_ID, "start=", "delayed-auto"]);
   assert.deepEqual(windows.grant("C:\\ProgramData\\InvidVoice", USER).args, ["C:\\ProgramData\\InvidVoice", "/grant", `*${USER}:(OI)(CI)M`, "/Q"]);
   assert.deepEqual(windows.lockData("C:\\ProgramData\\InvidVoice").args, ["C:\\ProgramData\\InvidVoice", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q"]);
@@ -144,19 +153,21 @@ test("task definitions run the fixed helper and the hidden tray", () => {
   assert.equal(helper.arguments, '"C:\\Program Files\\Invid Voice Server\\app\\src\\main.ts" service run-switch');
   const text = taskXml(helper);
   assert.match(text, /<UserId>S-1-5-18<\/UserId><RunLevel>HighestAvailable<\/RunLevel>/);
-  // Only SYSTEM and administrators may change it; the service account may only run it.
-  assert.match(text, new RegExp(`<SecurityDescriptor>D:P\\(A;;FA;;;SY\\)\\(A;;FA;;;BA\\)\\(A;;GRGX;;;${serviceSid(SERVICE_ID)}\\)</SecurityDescriptor>`));
+  // Only SYSTEM (the service) and administrators may see, change or run it.
+  assert.match(text, /<SecurityDescriptor>D:P\(A;;FA;;;SY\)\(A;;FA;;;BA\)<\/SecurityDescriptor>/);
   assert.match(text, /<Arguments>&#34;C:\\Program Files\\Invid Voice Server\\app\\src\\main.ts&#34; service run-switch<\/Arguments>/);
   assert.match(text, /<ExecutionTimeLimit>PT15M<\/ExecutionTimeLimit>/);
 
-  const tray = taskXml(trayTask(layout, USER));
+  const tray = taskXml(trayTask(layout, USER, 22631));
   assert.match(tray, new RegExp(`<UserId>${USER}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>`));
   assert.match(tray, /<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
   assert.match(tray, /<Command>C:\\Windows\\System32\\conhost.exe<\/Command>/);
-  assert.throws(() => taskXml({ ...helper, runners: ["Everyone"] }), /Not a SID/);
+  assert.throws(() => taskXml(trayTask(layout, "Everyone", 22631)), /Not a SID/);
 
-  const launch = trayLaunch(layout, env);
+  const launch = trayLaunch(layout, env, 17763);
   assert.equal(launch.arguments, '--headless "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "C:\\Program Files\\Invid Voice Server\\tray\\tray.ps1"');
+  // Before Windows 10 1809 conhost has no --headless: PowerShell hides its own window.
+  assert.deepEqual(trayLaunch(layout, env, 14393), { command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", arguments: '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "C:\\Program Files\\Invid Voice Server\\tray\\tray.ps1"' });
   const encoded = utf16("<a/>");
   assert.deepEqual([...encoded.subarray(0, 2)], [0xff, 0xfe]);
   assert.equal(encoded.subarray(2).toString("utf16le"), "<a/>");

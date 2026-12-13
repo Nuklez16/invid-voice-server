@@ -114,6 +114,8 @@ export const CATEGORY_ICONS = [
 export const FEATURES = ["categories", "channel.description", "channel.limit", "members.list", "category.image"] as const;
 /** People in one member.list reply; the app asks for the next page with `after` while `more` is true. */
 export const MEMBER_PAGE = 1000;
+/** More people than this changing roles at once get one member.refresh instead of a member.known each. */
+export const MEMBER_REFRESH_OVER = 20;
 /** Channel and category changes (create, update, delete, reorder, permissions) one person may make at once, then one a second. */
 export const ADMIN_BURST = 10;
 const ADMIN_REFILL_MS = 1_000;
@@ -753,9 +755,10 @@ export class Hub {
   private announceRoleChanges(before: Access): void {
     const after = this.access;
     const key = (access: Access, id: number) => access.rolesOf(id).sort().join(",");
-    for (const id of new Set([...before.holders(), ...after.holders()])) {
-      if (key(before, id) !== key(after, id)) this.announceKnown(id);
-    }
+    const changed = [...new Set([...before.holders(), ...after.holders()])].filter((id) => key(before, id) !== key(after, id));
+    // A role many people hold, changed or deleted: one frame asking apps to fetch member.list again, not one per person.
+    if (changed.length > MEMBER_REFRESH_OVER) this.broadcast("member.refresh", {});
+    else for (const id of changed) this.announceKnown(id);
   }
 
   /** One person as member.list and member.known give them. */

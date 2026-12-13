@@ -34,7 +34,7 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `categories` | Categories (`hello.categories`, the `categories` event, `category.*` requests) and a channel's `categoryId` |
 | `channel.description` | A channel's `description` |
 | `channel.limit` | A voice channel's `userLimit`, enforced on `channel.join` |
-| `members.list` | The `member.list` request and the `member.known` event: everyone the server knows, connected or not |
+| `members.list` | The `member.list` request and the `member.known`, `member.refresh` and `member.forgotten` events: everyone the server knows, connected or not |
 | `category.image` | A category's `image`, a custom icon uploaded in the panel |
 
 ## Live connection
@@ -65,7 +65,8 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
 | `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent to any of the typist's devices. Show it for about 6 seconds, or until their message arrives |
 | `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
-| `member.known` | `member` | Someone was first seen (their first sign-in), their name changed (names come from Invid.au at sign-in), their roles changed, or they were unbanned. `member` is one entry as in `member.list`; replace the entry with that `userId`. To everyone. Never sent of a banned person |
+| `member.known` | `member` | Someone was first seen (their first sign-in), their name changed (names come from Invid.au at sign-in), their roles changed, or they were unbanned. `member` is one entry as in `member.list`; replace the entry with that `userId`. To everyone. Never sent of a banned person. When one change (a role edited or deleted) alters the roles of more than 20 people, `member.refresh` is sent instead |
+| `member.refresh` | (none) | Many people's entries changed at once (a role held by more than 20 people was changed or deleted). Fetch `member.list` again from the start and replace yours. To everyone. Sent instead of a `member.known` for each of them |
 | `member.forgotten` | `userId` | Someone left the server's roster (they were banned): drop them from your `member.list`. To everyone still connected |
 | `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
@@ -134,7 +135,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` (+ rank for a ban). Sends `bans` |
 | `bans.list` | | `bans` | `member.ban` |
 | `member.info` | `userId` | `info` | Anyone |
-| `member.list` | `after?` (a user id) | `members`, `more` | Anyone. Everyone the server knows (who has ever signed in), banned people left out, by `userId`, at most 1000 a reply: while `more` is true, ask again with `after` set to the last `userId` you got. Each is `{ userId, name, roleIds, lastSeen }`: `roleIds` their roles, not counting everyone, as in `presence`; `lastSeen` when their last connection closed (a hang-up, a dropped connection, a kick, a ban or the server shutting down; not while another of their connections is still open), in ms, or null if that has never happened. There is no presence here: who is online is `presence`. `member.known` and `member.forgotten` keep the list current. Not counted as activity |
+| `member.list` | `after?` (a user id) | `members`, `more` | Anyone connected, whatever their roles: the server's whole roster is visible to every member, by design (the app's user list shows everyone the server knows). Everyone the server knows (who has ever signed in), banned people left out, by `userId`, at most 1000 a reply: while `more` is true, ask again with `after` set to the last `userId` you got. Each is `{ userId, name, roleIds, lastSeen }`: `roleIds` their roles, not counting everyone, as in `presence`; `lastSeen` when their last connection closed (a hang-up, a dropped connection, a kick, a ban or the server shutting down; not while another of their connections is still open), in ms, or null if that has never happened. There is no presence here: who is online is `presence`. `member.known`, `member.refresh` and `member.forgotten` keep the list current. Not counted as activity |
 | `activity` | | | Anyone; sent while the person talks, so they do not read as idle |
 | `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
 | `files.list` | `channelId` | `files` (newest first), `limit` | Anyone who can view it |

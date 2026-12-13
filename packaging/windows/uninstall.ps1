@@ -1,7 +1,8 @@
 # Removes Invid Voice Server: the service or tray, its scheduled tasks, the
-# sign-in entry and Start menu shortcut, the firewall rules and the program
-# files. Channels, text history and settings in %ProgramData%\InvidVoice are
-# kept unless you pass -Purge.
+# sign-in entry and Start menu shortcut, the firewall rules (port and program)
+# and the program files. Channels, text history and settings in
+# %ProgramData%\InvidVoice are kept unless you pass -Purge; the tray account's
+# access to them is removed either way.
 #Requires -RunAsAdministrator
 param([switch]$Purge)
 $ErrorActionPreference = 'Stop'
@@ -11,7 +12,7 @@ $data = Join-Path $env:ProgramData 'InvidVoice'
 $wrapper = Join-Path $prefix 'invid-voice-service.exe'
 $node = Join-Path $prefix 'node.exe'
 
-# The service and the scheduled tasks.
+# The service, the scheduled tasks and the tray account's access to the data.
 if (Test-Path -LiteralPath $node) {
   $env:INVID_VOICE_DATA = $data
   & $node (Join-Path $prefix 'app\src\main.ts') service uninstall
@@ -44,7 +45,9 @@ Get-NetFirewallRule -DisplayName 'Invid Voice Server (*' -ErrorAction SilentlyCo
 
 # This script lives in the folder it removes, so step out of it first.
 Set-Location -LiteralPath $env:TEMP
-if (Test-Path -LiteralPath $prefix) { Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction SilentlyContinue }
+foreach ($folder in $prefix, "$prefix.new", "$prefix.old") {
+  if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 if ($Purge) {
   if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }

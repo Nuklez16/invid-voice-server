@@ -1462,3 +1462,43 @@ test("servers from before category icons keep their categories, with no image", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("people known before member.list get their last sign-in as when they were last seen", () => {
+  const dir = tempDir("migrate-left-at");
+  const file = joinPath(dir, "voice.db");
+  try {
+    const db = new DatabaseSync(file);
+    for (const step of SCHEMA.slice(0, 9)) db.exec(step);
+    db.exec(`INSERT INTO members (id, username, first_seen, last_seen) VALUES (1, 'ana', 10, 1000), (2, 'bo', 20, 2000); PRAGMA user_version = 9;`);
+    db.close();
+    const store = new Store(file);
+    assert.deepEqual(store.knownMembers(0, 10).map((member) => [member.userId, member.lastSeen]), [[1, 1000], [2, 2000]]);
+    // Someone new has no closed connection yet.
+    store.touchMember(3, "cy", null);
+    assert.equal(store.knownMember(3)?.lastSeen, null);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a role change that touches more than 20 people sends one member.refresh instead of a member.known each", () => {
+  const { store, hub, join, role } = setup();
+  const ana = join(1, "ana");
+  const crew = role("Crew", ["channel.view"]);
+  const few = role("Few", ["channel.view"]);
+  for (let id = 100; id < 125; id += 1) {
+    store.touchMember(id, `p${id}`, null);
+    hub.setMemberRoles(PANEL, id, [crew.id]);
+  }
+  hub.setMemberRoles(PANEL, 100, [crew.id, few.id]);
+  const known = ana.events("member.known").length;
+  // 25 people lose Crew at once: one frame, and apps fetch member.list again.
+  hub.deleteRole(PANEL, crew.id);
+  assert.deepEqual(ana.events("member.refresh"), [{ event: "member.refresh" }]);
+  assert.equal(ana.events("member.known").length, known);
+  // A small change is still announced person by person.
+  hub.deleteRole(PANEL, few.id);
+  assert.equal(ana.events("member.refresh").length, 1);
+  assert.deepEqual(ana.events("member.known").slice(known).map((frame) => frame.member.userId), [100]);
+});

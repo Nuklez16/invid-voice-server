@@ -519,7 +519,9 @@ export const SCHEMA = [
    ALTER TABLE categories ADD COLUMN image_type TEXT;
    ALTER TABLE categories ADD COLUMN image_size INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE categories ADD COLUMN image_version INTEGER NOT NULL DEFAULT 0;
-   ALTER TABLE members ADD COLUMN left_at INTEGER;`,
+   ALTER TABLE members ADD COLUMN left_at INTEGER;
+   -- Until now only the last sign-in was kept: the best guess at when people left.
+   UPDATE members SET left_at = last_seen;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

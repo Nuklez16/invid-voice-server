@@ -5,10 +5,15 @@
 # How the server runs:
 #   -Mode Service   a Windows service: runs whether or not anyone is signed in (default)
 #   -Mode Tray      from the tray icon, as you, only while you are signed in
-# Without -Mode a new install asks, and an update keeps the mode it had.
+# Without -Mode a new install asks (when someone is there to answer), and an
+# update keeps the mode it had.
 # -User names the Windows account whose tray runs or controls the server; the
 # default is the account signed in to this desktop (also when an administrator
 # elevated this window for them).
+#
+# Like install.sh, it checks everything it can before it stops the running
+# server, stages the new files beside the old ones, and puts the old ones back
+# (running as a service) if anything after the stop fails.
 #Requires -RunAsAdministrator
 param(
   [ValidateSet('Service', 'Tray')][string]$Mode,
@@ -17,14 +22,32 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $prefix = Join-Path $env:ProgramFiles 'Invid Voice Server'
+$staged = "$prefix.new"
+$backup = "$prefix.old"
 $data = Join-Path $env:ProgramData 'InvidVoice'
 $service = 'InvidVoiceServer'
 $here = $PSScriptRoot
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $runValue = 'InvidVoiceServerTray'
 $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Invid Voice Server.lnk'
+$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'uninstall.ps1', 'VERSION')
 
+# --- Checks, before anything is stopped ---------------------------------------
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This package is for 64-bit Windows.' }
+# 32-bit PowerShell sees "Program Files (x86)" and a redirected registry.
+if (-not [Environment]::Is64BitProcess) { throw 'Run from 64-bit PowerShell, not "Windows PowerShell (x86)".' }
+foreach ($item in $items) {
+  if (-not (Test-Path -LiteralPath (Join-Path $here $item))) { throw "The package is incomplete: $item is missing. Unpack the whole zip again and run install.ps1 from it." }
+}
+# (In Windows PowerShell 5.1 a native program's stderr, redirected, is an error record, hence the try.)
+try {
+  $packageVersion = (& (Join-Path $here 'node.exe') (Join-Path $here 'app\src\main.ts') --version 2>&1 | Out-String).Trim()
+  $versionExit = $LASTEXITCODE
+} catch {
+  $packageVersion = $_.Exception.Message
+  $versionExit = 1
+}
+if ($versionExit -ne 0) { throw "The bundled Node runtime does not run on this machine, so nothing was changed: $packageVersion" }
 
 # What was installed before, to keep its mode and account.
 $previous = $null
@@ -39,7 +62,8 @@ if (-not $Mode) {
   elseif ($updating) { $Mode = 'Service' }
   else {
     $Mode = 'Service'
-    $interactive = [Environment]::UserInteractive -and -not ([Environment]::GetCommandLineArgs() -contains '-NonInteractive')
+    # Ask only when someone can answer: not with redirected input or -NonInteractive.
+    $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -contains '-NonInteractive')
     if ($interactive) {
       $choices = [System.Management.Automation.Host.ChoiceDescription[]]@(
         (New-Object System.Management.Automation.Host.ChoiceDescription '&Service', 'A Windows service: runs whether or not anyone is signed in.'),
@@ -51,13 +75,18 @@ if (-not $Mode) {
     }
   }
 }
+$modeName = $Mode.ToLowerInvariant()
 
 # The account the tray belongs to: the one given, the one from before, or the
 # owner of this desktop session's Explorer.
 $sid = $null
 if ($User) {
-  if ($User -match '^S-1-[0-9-]+$') { $sid = $User }
-  else { $sid = (New-Object System.Security.Principal.NTAccount($User)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+  try {
+    if ($User -match '^S-1-[0-9-]+$') { $sid = (New-Object System.Security.Principal.SecurityIdentifier($User)).Value }
+    else { $sid = (New-Object System.Security.Principal.NTAccount($User)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+  } catch {
+    throw "Windows does not know the account '$User'. Give it as COMPUTER\name, DOMAIN\name or a SID. Nothing was changed."
+  }
 } elseif ($previous -and $previous.PSObject.Properties['userSid'] -and $previous.userSid) {
   $sid = [string]$previous.userSid
 } else {
@@ -69,71 +98,144 @@ if ($User) {
   if (-not $sid) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 }
 
+# --- Stage the new files beside the old ones ----------------------------------
+if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
+New-Item -ItemType Directory -Path $staged -Force | Out-Null
+foreach ($item in $items) {
+  Copy-Item -LiteralPath (Join-Path $here $item) -Destination $staged -Recurse -Force
+}
+# Files from a downloaded zip carry the internet zone mark; drop it.
+try { Get-ChildItem -LiteralPath $staged -Recurse -File | Unblock-File } catch { Write-Warning "Could not unblock the program files: $($_.Exception.Message)" }
+
 # Stop whatever runs now: the service, every tray (each one's server stops when
 # its tray goes), and anything still running from the program folder.
-function Stop-Everything {
+function Stop-Everything([string]$folder) {
   if (Get-Service -Name $service -ErrorAction SilentlyContinue) {
     Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
-    $wrapper = Join-Path $prefix 'invid-voice-service.exe'
+    $wrapper = Join-Path $folder 'invid-voice-service.exe'
     if (Test-Path -LiteralPath $wrapper) { & $wrapper uninstall | Out-Null }
   }
-  $tray = Join-Path $prefix 'tray\tray.ps1'
+  $tray = Join-Path $folder 'tray\tray.ps1'
   Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($tray) } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
   }
   $left = @()
   $deadline = (Get-Date).AddSeconds(20)
   do {
-    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix + '\', [StringComparison]::OrdinalIgnoreCase) })
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($folder + '\', [StringComparison]::OrdinalIgnoreCase) })
     if ($left.Count -eq 0) { break }
     Start-Sleep -Seconds 1
   } while ((Get-Date) -lt $deadline)
   foreach ($process in $left) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
 }
-Stop-Everything
 
-# The program files are replaced whole; everything worth keeping is in $data.
-if (Test-Path -LiteralPath $prefix) { Remove-Item -LiteralPath $prefix -Recurse -Force }
-New-Item -ItemType Directory -Path $prefix, $data, (Join-Path $data 'logs') -Force | Out-Null
-foreach ($item in 'app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'uninstall.ps1', 'VERSION') {
-  Copy-Item -LiteralPath (Join-Path $here $item) -Destination $prefix -Recurse -Force
+# Never fatal: the installed server works without these.
+function Invoke-Optional([string]$what, [scriptblock]$work) {
+  try { & $work } catch { Write-Warning "${what}: $($_.Exception.Message)" }
 }
 
-$rules = @(
-  @{ Name = 'Invid Voice Server (app, TCP 9987)'; Protocol = 'TCP'; Port = 9987 },
-  @{ Name = 'Invid Voice Server (media, UDP 7882)'; Protocol = 'UDP'; Port = 7882 },
-  @{ Name = 'Invid Voice Server (media fallback, TCP 7881)'; Protocol = 'TCP'; Port = 7881 }
-)
-foreach ($rule in $rules) {
-  if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol $rule.Protocol -LocalPort $rule.Port | Out-Null
+$swapped = $false
+$hadOld = $false
+try {
+  Stop-Everything $prefix
+
+  # --- Swap: the old folder stays as .old until the new server answers ---------
+  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+  if (Test-Path -LiteralPath $prefix) {
+    Move-Item -LiteralPath $prefix -Destination $backup
+    $hadOld = $true
   }
+  Move-Item -LiteralPath $staged -Destination $prefix
+  $swapped = $true
+  New-Item -ItemType Directory -Path $data, (Join-Path $data 'logs') -Force | Out-Null
+
+  # Port rules, and program rules for the two programs that listen.
+  Invoke-Optional 'Adding the firewall rules' {
+    $rules = @(
+      @{ Name = 'Invid Voice Server (app, TCP 9987)'; Protocol = 'TCP'; Port = 9987 },
+      @{ Name = 'Invid Voice Server (media, UDP 7882)'; Protocol = 'UDP'; Port = 7882 },
+      @{ Name = 'Invid Voice Server (media fallback, TCP 7881)'; Protocol = 'TCP'; Port = 7881 }
+    )
+    foreach ($rule in $rules) {
+      if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol $rule.Protocol -LocalPort $rule.Port | Out-Null
+      }
+    }
+  }
+  Invoke-Optional 'Adding the firewall program rules' {
+    $programs = @(
+      @{ Name = 'Invid Voice Server (program, node.exe)'; Path = (Join-Path $prefix 'node.exe') },
+      @{ Name = 'Invid Voice Server (program, livekit-server.exe)'; Path = (Join-Path $prefix 'app\bin\livekit-server.exe') }
+    )
+    foreach ($program in $programs) {
+      Get-NetFirewallRule -DisplayName $program.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+      New-NetFirewallRule -DisplayName $program.Name -Direction Inbound -Action Allow -Program $program.Path | Out-Null
+    }
+  }
+
+  # The tray starts at every sign-in, hidden. From Windows 10 1809 (build
+  # 17763) through a headless console, so nothing flashes; before that
+  # PowerShell hides its own window. For other accounts it exits at once; each
+  # user can turn it off in its menu. A Start menu entry brings it back after Quit.
+  $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $trayScriptArguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$(Join-Path $prefix 'tray\tray.ps1')`""
+  if ([Environment]::OSVersion.Version.Build -ge 17763) {
+    $trayProgram = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $trayArguments = "--headless `"$powershell`" $trayScriptArguments"
+  } else {
+    $trayProgram = $powershell
+    $trayArguments = $trayScriptArguments
+  }
+  Invoke-Optional 'Adding the tray to sign-in' {
+    Set-ItemProperty -LiteralPath $runKey -Name $runValue -Value "`"$trayProgram`" $trayArguments -AtSignIn" -Type String
+  }
+  Invoke-Optional 'Adding the Start menu shortcut' {
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $trayProgram
+    $link.Arguments = $trayArguments
+    $link.WorkingDirectory = $prefix
+    $link.IconLocation = (Join-Path $prefix 'tray\server-running.ico') + ',0'
+    $link.Description = 'Shows and controls Invid Voice Server in the notification area.'
+    $link.Save()
+  }
+
+  # The mode itself: the service, the data folder's permissions, run-mode.json,
+  # starting the server and waiting for it to answer. The tray parts (its
+  # rights on the service, the panel's switch task, starting the tray) only warn.
+  $node = Join-Path $prefix 'node.exe'
+  $main = Join-Path $prefix 'app\src\main.ts'
+  $env:INVID_VOICE_DATA = $data
+  & $node $main service install --mode $modeName --user $sid
+  if ($LASTEXITCODE -ne 0) { throw "Setting up $modeName mode failed (exit code $LASTEXITCODE); see the messages above." }
+
+  if ($hadOld) { Invoke-Optional 'Removing the previous version' { Remove-Item -LiteralPath $backup -Recurse -Force } }
+} catch {
+  $failure = $_.Exception.Message
+  Write-Warning "Installing failed: $failure"
+  Write-Warning 'Putting the previous state back.'
+  try {
+    if ($swapped -and $hadOld) {
+      Stop-Everything $prefix
+      Remove-Item -LiteralPath $prefix -Recurse -Force
+      Move-Item -LiteralPath $backup -Destination $prefix
+    }
+    # Whatever ran before, leave a plain service running: LocalSystem, as WinSW registers it.
+    $restoredMode = Join-Path $prefix 'run-mode.json'
+    if (Test-Path -LiteralPath $restoredMode) {
+      $text = (Get-Content -LiteralPath $restoredMode -Raw -Encoding UTF8) -replace '"mode"\s*:\s*"tray"', '"mode": "service"'
+      [System.IO.File]::WriteAllText($restoredMode, $text)
+    }
+    $wrapper = Join-Path $prefix 'invid-voice-service.exe'
+    if (-not (Get-Service -Name $service -ErrorAction SilentlyContinue)) { & $wrapper install | Out-Null }
+    Start-Service -Name $service
+    Write-Warning "Invid Voice Server is running as a service from $prefix."
+  } catch {
+    Write-Warning "Putting the previous state back failed too: $($_.Exception.Message)"
+  }
+  if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue }
+  throw "Installing Invid Voice Server failed: $failure"
 }
-
-# The tray starts at every sign-in, hidden (a headless console, so nothing
-# flashes). For other accounts it exits at once; each user can turn it off in
-# its menu. A Start menu entry brings it back after Quit.
-$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
-$trayArguments = "--headless `"$powershell`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$(Join-Path $prefix 'tray\tray.ps1')`""
-Set-ItemProperty -LiteralPath $runKey -Name $runValue -Value "`"$conhost`" $trayArguments -AtSignIn" -Type String
-$shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut($shortcut)
-$link.TargetPath = $conhost
-$link.Arguments = $trayArguments
-$link.WorkingDirectory = $prefix
-$link.IconLocation = (Join-Path $prefix 'tray\server-running.ico') + ',0'
-$link.Description = 'Shows and controls Invid Voice Server in the notification area.'
-$link.Save()
-
-# The mode itself: the service and its rights, the data folder's permissions,
-# run-mode.json, and starting the server (and the tray, if its account is signed in).
-$node = Join-Path $prefix 'node.exe'
-$main = Join-Path $prefix 'app\src\main.ts'
-$env:INVID_VOICE_DATA = $data
-$modeName = $Mode.ToLowerInvariant()
-& $node $main service install --mode $modeName --user $sid
-if ($LASTEXITCODE -ne 0) { throw "Setting up $modeName mode failed ($LASTEXITCODE)." }
 
 Write-Host ''
 Write-Host "Invid Voice Server $((Get-Content (Join-Path $prefix 'VERSION')).Trim()) is installed in $modeName mode."
