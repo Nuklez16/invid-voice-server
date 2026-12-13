@@ -58,7 +58,7 @@ To connect without Invid.au, point the server at a key you control: `node src/ma
 src/
   main.ts          Command line: run, setup-code, privilege-key, reset-panel-password
   app.ts           Wires everything together; restarts in place
-  store.ts         SQLite: settings, channels, text, members, roles, bans, keys, audit log
+  store.ts         SQLite: settings, channels, categories, text, members, roles, bans, keys, audit log
   auth.ts          Voice pass verification, password hashing, permissions
   hub.ts           Live state and every action: sessions, presence, text, admin
   livekit.ts       Starts and watches livekit-server; join tokens; room control

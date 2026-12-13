@@ -20,6 +20,7 @@ export const CHANNEL_KEYS = [
 /** Keys that only mean something server-wide. */
 export const SERVER_KEYS = [
   "channel.manage",
+  "member.poke",
   "member.kick",
   "member.move",
   "member.mute",
@@ -40,8 +41,8 @@ export const EVERYONE_ROLE = "everyone";
 export const ADMIN_ROLE = "admin";
 
 /** What the everyone role holds on a new server. */
-export const EVERYONE_DEFAULTS: ChannelKey[] = [
-  "channel.view", "voice.connect", "voice.speak", "voice.screenshare", "text.send", "text.attach", "text.react", "thread.create",
+export const EVERYONE_DEFAULTS: PermissionKey[] = [
+  "member.poke", "channel.view", "voice.connect", "voice.speak", "voice.screenshare", "text.send", "text.attach", "text.react", "thread.create",
 ];
 
 /** Permission names from before roles, as they map now. */

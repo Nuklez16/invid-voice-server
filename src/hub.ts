@@ -19,7 +19,7 @@ import { Access, ALL, CHANNEL_KEYS, expandChannel, has, PERMISSION_KEYS, type Ch
 import { Refusal, refuse } from "./refusal.ts";
 import {
   ADMIN_ROLE, BITRATES, CHANNEL_KINDS, EVERYONE_ROLE, randomId,
-  type Attachment, type Channel, type ChannelKind, type ChannelFile, type CommitHeader, type DeliveredCommit, type Emoji,
+  type Attachment, type Category, type Channel, type ChannelKind, type ChannelFile, type CommitHeader, type DeliveredCommit, type Emoji,
   type HistoryCursor, type Member, type Mentions, type Message, type Sealed, type Store, type Thread, type Wrap,
 } from "./store.ts";
 
@@ -85,9 +85,43 @@ const REACT_BURST = 20;
 export const MENTION_USERS_MAX = 20;
 export const MENTION_ROLES_MAX = 5;
 export const PINS_MAX = 50;
+/** Pokes one person may send in POKE_WINDOW_MS, to anyone. */
+export const POKE_BURST = 5;
+const POKE_WINDOW_MS = 30_000;
+/** How long a sealed poke may be, as JSON (wraps to up to DEVICES_MAX devices and up to 100 characters). */
+const POKE_SEALED_MAX = 32_768;
+/** How far a poke's sentAt may be from the server's clock. */
+const POKE_CLOCK_MS = 5 * 60_000;
 const ROLES_MAX = 250;
 const ROLE_NAME_MAX = 32;
 const THREAD_NAME_MAX = 100;
+const CHANNEL_NAME_MAX = 40;
+const TOPIC_MAX = 200;
+export const DESCRIPTION_MAX = 2000;
+/** The most people a voice channel's user limit can be set to. */
+export const USER_LIMIT_MAX = 99;
+export const CATEGORIES_MAX = 50;
+const CATEGORY_NAME_MAX = 40;
+/** Material Symbols the app draws for a category; the server keeps to the ones it has. */
+export const CATEGORY_ICONS = [
+  "folder", "sports_esports", "emoji_events", "campaign", "groups", "shield", "school", "videocam",
+  "mic", "star", "bolt", "local_fire_department", "military_tech", "calendar_month", "coffee", "lock",
+] as const;
+/**
+ * Abilities added within the same protocol, listed in /api/info and hello so
+ * an app shows what this server can do and hides the rest.
+ */
+export const FEATURES = ["categories", "channel.description", "channel.limit"] as const;
+/** Channel and category changes (create, update, delete, reorder, permissions) one person may make at once, then one a second. */
+export const ADMIN_BURST = 10;
+const ADMIN_REFILL_MS = 1_000;
+/** The requests ADMIN_BURST counts. */
+const ADMIN_OPS = [
+  "channel.create", "channel.update", "channel.delete", "channel.reorder", "channel.permissions",
+  "category.create", "category.update", "category.delete",
+];
+/** How often expired sessions and voice seats are cleared. */
+const SESSION_SWEEP_MS = 60_000;
 /** A thread with no message for this long is archived. */
 export const THREAD_IDLE_MS = 7 * 24 * 60 * 60_000;
 const THREAD_SWEEP_MS = 24 * 60 * 60_000;
@@ -134,7 +168,7 @@ export interface Connection {
   /** When the person entered their current voice channel. */
   channelAt: number;
   /** What this connection was last sent, so changes are sent only when something differs. */
-  seen: { channels: string; permissions: string; me: string; grant: string };
+  seen: { channels: string; categories: string; permissions: string; me: string; grant: string };
 }
 
 /** An app's own account of its voice connection. Reported, not measured here. */
@@ -189,6 +223,24 @@ function text(value: unknown, max: number, what: string, required = true): strin
   return clean;
 }
 
+/**
+ * Invisible characters that let one name pass for another or turn the text
+ * around it: zero-width ones, bidi marks, embeddings, overrides and isolates,
+ * word joiners and the BOM. A zero-width joiner inside an emoji sequence
+ * stays, as it is part of the emoji.
+ */
+const INVISIBLE = /[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\u200d(?!\p{Extended_Pictographic})|(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f])\u200d/gu;
+
+/** A name shown on one line (channel, thread, category, role): no control characters, line breaks or invisible ones. */
+function nameText(value: unknown, max: number, what: string): string {
+  return text(typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(INVISIBLE, "") : value, max, what);
+}
+
+/** A topic: free text on one line in the app, so without invisible characters either. */
+function topicText(value: unknown): string {
+  return text(typeof value === "string" ? value.replace(INVISIBLE, "") : value, TOPIC_MAX, "A topic", false);
+}
+
 const count = (value: unknown, max: number): number => {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? Math.min(Math.round(number), max) : 0;
@@ -216,6 +268,18 @@ function bitrate(value: unknown): number {
 function whole(value: unknown, min: number, max: number, what: string): number {
   if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) refuse("invalid", `${what} must be a whole number from ${min} to ${max}.`);
   return Number(value);
+}
+
+/** A channel's user limit: 0 (none) to USER_LIMIT_MAX, and only for a voice channel. */
+function userLimit(value: unknown, kind: Channel["kind"] | "thread"): number {
+  const limit = whole(value, 0, USER_LIMIT_MAX, "The user limit");
+  if (limit > 0 && kind !== "voice") refuse("invalid", "Only a voice channel can have a user limit.");
+  return limit;
+}
+
+function categoryIcon(value: unknown): string {
+  if (!CATEGORY_ICONS.includes(value as (typeof CATEGORY_ICONS)[number])) refuse("invalid", "That icon isn't one a category can have.");
+  return value as string;
 }
 
 /** A list of distinct strings, or a refusal. */
@@ -300,6 +364,8 @@ export class Hub {
   private readonly sessions = new Map<string, { memberId: number; expiresAt: number }>();
   /** How long voice channel changes settle before a rekey; tests shorten it. */
   voiceRekeyMs = VOICE_REKEY_MS;
+  /** Channel and category changes one person may make at once; tests that make many raise it. */
+  adminBurst = ADMIN_BURST;
   private readonly voiceKeys = new Map<string, VoiceKeys>();
   /** Text rekeys asked for, by channel. */
   private readonly textRekeys = new Map<string, TextRekey>();
@@ -309,10 +375,23 @@ export class Hub {
    * then members share what they missed (e2ee.need). Kept in memory only.
    */
   private readonly kicked = new Set<number>();
+  /**
+   * Voice seats held for people whose connection dropped or was taken over
+   * while in a channel, by person, until their session would expire: a full
+   * channel lets them back in. `token` is the session expected to come back
+   * (the dropped one, or the connection that took over). Given up when they
+   * are placed anywhere, leave, close that session normally, are kicked,
+   * banned or moved out, or the channel goes.
+   */
+  private readonly seats = new Map<number, { channelId: string; until: number; token: string }>();
   /** When `e2ee.need` was last sent, by channel and device. */
   private readonly needSent = new Map<string, number>();
   /** Anti-spam state by person. */
   private readonly spam = new Map<number, Spam>();
+  /** Each person's budget for channel and category changes: tokens left, as of `at`. */
+  private readonly adminBudget = new Map<number, { tokens: number; at: number }>();
+  /** When each person last poked, within POKE_WINDOW_MS. */
+  private readonly pokes = new Map<number, number[]>();
   /** When each person last posted in each channel, for slow mode. */
   private readonly lastPost = new Map<string, number>();
   private readonly store: Store;
@@ -338,6 +417,7 @@ export class Hub {
     setInterval(() => this.expireDevices(), DEVICE_SWEEP_MS).unref();
     this.archiveIdleThreads();
     setInterval(() => this.archiveIdleThreads(), THREAD_SWEEP_MS).unref();
+    setInterval(() => this.sweepSessions(), SESSION_SWEEP_MS).unref();
   }
 
   // Connections
@@ -394,7 +474,7 @@ export class Hub {
   }
 
   /** A channel (or thread) the person can see; one they can't see does not exist for them. */
-  private visibleOr404(memberId: number, id: unknown): Channel {
+  private visibleOr404(memberId: number, id: unknown): Channel | Thread {
     const channel = typeof id === "string" ? this.store.channel(id) : undefined;
     if (!channel || !this.canView(memberId, channel.id)) return refuse("not_found", "That channel no longer exists.");
     return channel;
@@ -442,6 +522,7 @@ export class Hub {
       online: this.online.size,
       maxUsers: Number(this.store.setting("maxUsers")),
       version: this.version,
+      features: FEATURES,
     };
   }
 
@@ -523,6 +604,18 @@ export class Hub {
     return this.store.channels().filter((channel) => this.canView(memberId, channel.id));
   }
 
+  /**
+   * The categories someone is told of: all of them for people who manage
+   * channels (to file channels under empty ones), otherwise only those
+   * holding a channel they can see, so a hidden channel's heading stays hidden.
+   */
+  private categoriesFor(memberId: number, channels = this.channelsFor(memberId)): Category[] {
+    const categories = this.store.categories();
+    if (can(this.access.server(memberId), "channel.manage")) return categories;
+    const used = new Set(channels.map((channel) => channel.categoryId));
+    return categories.filter((category) => used.has(category.id));
+  }
+
   /** Someone's permissions in each channel they can see. */
   private channelPermissionsFor(memberId: number): Record<string, string[]> {
     return Object.fromEntries(this.channelsFor(memberId).map((channel) => [channel.id, expandChannel(this.access.channel(memberId, channel.id))]));
@@ -580,6 +673,12 @@ export class Hub {
         connection.seen.channels = channelsKey;
         this.tell(connection, "channels", { channels });
       }
+      const categories = this.categoriesFor(id, channels);
+      const categoriesKey = JSON.stringify(categories);
+      if (categoriesKey !== connection.seen.categories) {
+        connection.seen.categories = categoriesKey;
+        this.tell(connection, "categories", { categories });
+      }
       const permissions = this.channelPermissionsFor(id);
       const permissionsKey = JSON.stringify(permissions);
       if (permissionsKey !== connection.seen.permissions) {
@@ -597,7 +696,8 @@ export class Hub {
     for (const connection of this.connections()) {
       if (!connection.channelId) continue;
       const channel = this.store.channel(connection.channelId);
-      if (!channel) continue;
+      // Only ever a voice channel.
+      if (!channel || channel.kind !== "voice") continue;
       const id = connection.member.id;
       if (!this.canView(id, channel.id) || !this.canIn(id, channel.id, "voice.connect")) {
         connection.channelId = null;
@@ -669,7 +769,7 @@ export class Hub {
     if (!can(actor.permissions, action)) refuse("forbidden", "You don't have permission to do that.");
   }
 
-  private channelOr404(id: unknown): Channel {
+  private channelOr404(id: unknown): Channel | Thread {
     return (typeof id === "string" && this.store.channel(id)) || refuse("not_found", "That channel no longer exists.");
   }
 
@@ -692,11 +792,17 @@ export class Hub {
     }
     this.store.touchMember(identity.id, identity.username, identity.avatar);
     const now = Date.now();
-    for (const [token, session] of this.sessions) if (session.expiresAt < now) this.sessions.delete(token);
+    this.sweepSessions(now);
     const token = randomToken();
     const expiresAt = now + SESSION_GRACE_MS;
     this.sessions.set(token, { memberId: identity.id, expiresAt });
     return { token, expiresAt };
+  }
+
+  /** Clears sessions and voice seats whose grace period has run out. */
+  sweepSessions(now = Date.now()): void {
+    for (const [token, session] of this.sessions) if (session.expiresAt < now) this.sessions.delete(token);
+    for (const [memberId, seat] of this.seats) if (seat.until < now) this.seats.delete(memberId);
   }
 
   /**
@@ -710,6 +816,8 @@ export class Hub {
     previous.socket.close(4001, "Connected from somewhere else");
     if (previous.token !== token) this.sessions.delete(previous.token);
     if (previous.channelId) {
+      // The newcomer may take the seat back even if the channel filled meanwhile.
+      this.seats.set(previous.member.id, { channelId: previous.channelId, until: Date.now() + SESSION_GRACE_MS, token });
       void this.voice.remove(previous.channelId, previous.member.id);
       this.scheduleVoiceRekey(previous.channelId);
       previous.channelId = null;
@@ -735,20 +843,25 @@ export class Hub {
     const connection: Connection = {
       member, socket, channelId: null, muted: false, deafened: false,
       connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0, reacted: [],
-      token: token as string, deviceId: null, channelAt: 0, seen: { channels: "", permissions: "", me: "", grant: "" },
+      token: token as string, deviceId: null, channelAt: 0, seen: { channels: "", categories: "", permissions: "", me: "", grant: "" },
     };
     this.online.set(member.id, [...this.connectionsOf(member.id), connection]);
     // Back after a kick: a recipient of new text keys again.
     this.kicked.delete(member.id);
     const channels = this.channelsFor(member.id);
+    const categories = this.categoriesFor(member.id, channels);
     const permissions = this.channelPermissionsFor(member.id);
     const me = this.me(member);
-    connection.seen = { channels: JSON.stringify(channels), permissions: JSON.stringify(permissions), me: JSON.stringify(me), grant: "" };
+    connection.seen = {
+      channels: JSON.stringify(channels), categories: JSON.stringify(categories), permissions: JSON.stringify(permissions), me: JSON.stringify(me), grant: "",
+    };
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
+      features: FEATURES,
       server: { id: this.store.serverId, name: this.store.setting("serverName"), version: this.version },
       me,
       channels,
+      categories,
       members: this.presence(),
       voice: this.voice.state,
       limits: {
@@ -784,8 +897,15 @@ export class Hub {
     this.unlink(connection);
     const session = this.sessions.get(connection.token);
     if (session) {
-      if (code !== undefined && NORMAL_CLOSE.includes(code)) this.sessions.delete(connection.token);
-      else session.expiresAt = Date.now() + SESSION_GRACE_MS;
+      if (code !== undefined && NORMAL_CLOSE.includes(code)) {
+        this.sessions.delete(connection.token);
+        // Hanging up on purpose gives up a seat this session was keeping; one
+        // kept for another of their sessions that dropped stays.
+        if (this.seats.get(connection.member.id)?.token === connection.token) this.seats.delete(connection.member.id);
+      } else {
+        session.expiresAt = Date.now() + SESSION_GRACE_MS;
+        if (connection.channelId) this.seats.set(connection.member.id, { channelId: connection.channelId, until: session.expiresAt, token: connection.token });
+      }
     }
     if (connection.channelId) {
       void this.voice.remove(connection.channelId, connection.member.id);
@@ -799,6 +919,7 @@ export class Hub {
   /** Ends every session a person holds and closes all their connections. */
   private drop(memberId: number, event: string, reason: string): void {
     for (const [token, session] of this.sessions) if (session.memberId === memberId) this.sessions.delete(token);
+    this.seats.delete(memberId);
     for (const connection of [...this.connectionsOf(memberId)]) {
       this.tell(connection, event, { reason });
       this.detach(connection);
@@ -816,6 +937,7 @@ export class Hub {
   voiceChanged(state: VoiceState): void {
     if (state !== "running") {
       for (const connection of this.connections()) connection.channelId = null;
+      this.seats.clear();
       for (const keys of this.voiceKeys.values()) {
         clearTimeout(keys.timer);
         clearTimeout(keys.askTimer);
@@ -830,12 +952,16 @@ export class Hub {
    * Puts a connection in a voice channel. A person is in voice on one device
    * at a time: their other connection in voice gets `voice.elsewhere` and leaves.
    */
-  private async place(connection: Connection, channel: Channel): Promise<string> {
-    if (channel.kind !== "voice") refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
+  private async place(connection: Connection, channel: Channel | Thread): Promise<string> {
+    if (channel.kind !== "voice") return refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
     if (this.voice.state !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
     const memberId = connection.member.id;
     const previous = connection.channelId;
     const previousAt = connection.channelAt;
+    // Counted in the new channel while the token is made, so two joins at once
+    // can't both take its last seat. Should that fail, they go back to where
+    // they still are in LiveKit, even if that channel filled meanwhile and is
+    // now one over: rare, as it takes voice failing, and nobody is put out.
     connection.channelId = channel.id;
     if (previous !== channel.id) connection.channelAt = Date.now();
     const grant = this.grantFor(connection.member, channel);
@@ -849,6 +975,7 @@ export class Hub {
       return refuse("voice_offline", "Voice is offline on this server right now.");
     }
     connection.seen.grant = JSON.stringify(grant);
+    this.seats.delete(memberId);
     for (const other of this.connectionsOf(memberId)) {
       if (other === connection || !other.channelId) continue;
       const room = other.channelId;
@@ -878,6 +1005,7 @@ export class Hub {
     };
     // Anything the person does counts as activity, bar the app's own reports and key housekeeping.
     if (!["stats.report", "member.info", "files.list", "voice.state", "device.register", "e2ee.commit", "e2ee.keys", "read.mark", "pins.list", "threads.list"].includes(String(request.op))) connection.activeAt = Date.now();
+    if (ADMIN_OPS.includes(String(request.op))) this.spendAdmin(memberId);
     switch (request.op) {
       case "activity":
         return {};
@@ -907,11 +1035,13 @@ export class Hub {
       case "channel.join": {
         const channel = this.visibleOr404(memberId, request.channelId);
         this.requireIn(memberId, channel.id, "voice.connect", `You can't join ${channel.name}.`);
+        if (channel.kind === "voice" && this.isFull(channel, memberId) && !can(actor.permissions, "channel.manage")) refuse("full", "This channel is full.");
         return { channelId: channel.id, token: await this.place(connection, channel) };
       }
       case "channel.leave": {
         const previous = connection.channelId;
         connection.channelId = null;
+        this.seats.delete(memberId);
         if (previous) {
           void this.voice.remove(previous, memberId);
           this.scheduleVoiceRekey(previous);
@@ -1030,6 +1160,13 @@ export class Hub {
       case "channel.permissions":
         this.setOverride(actor, request.channelId, request.target, request.allow, request.deny);
         return {};
+      case "category.create":
+        return { category: this.createCategory(actor, request) };
+      case "category.update":
+        return { category: this.updateCategory(actor, request.categoryId, request) };
+      case "category.delete":
+        this.deleteCategory(actor, request.categoryId);
+        return {};
       case "role.create":
         return { role: this.createRole(actor, request) };
       case "role.update":
@@ -1042,6 +1179,9 @@ export class Hub {
         return {};
       case "member.roles":
         this.setMemberRoles(actor, request.userId, request.roleIds);
+        return {};
+      case "member.poke":
+        this.poke(actor, connection, request.userId, request.sealed);
         return {};
       case "member.kick":
         this.kick(actor, request.userId, request.reason);
@@ -1070,6 +1210,22 @@ export class Hub {
       default:
         return refuse("unknown_op", "This server does not understand that request.");
     }
+  }
+
+  /**
+   * Takes one from a person's budget for channel and category changes, or
+   * refuses with slow_down. Each change can send everyone a channel list, so
+   * one person looping edits would flood every connection. The panel is the
+   * operator's own and goes straight to the admin methods, unlimited.
+   */
+  private spendAdmin(memberId: number): void {
+    const now = Date.now();
+    const budget = this.adminBudget.get(memberId) ?? { tokens: this.adminBurst, at: now };
+    budget.tokens = Math.min(this.adminBurst, budget.tokens + (now - budget.at) / ADMIN_REFILL_MS);
+    budget.at = now;
+    this.adminBudget.set(memberId, budget);
+    if (budget.tokens < 1) refuse("slow_down", "You're changing channels too quickly.", { retryAfter: Math.ceil((1 - budget.tokens) * ADMIN_REFILL_MS) });
+    budget.tokens -= 1;
   }
 
   // Text
@@ -1272,7 +1428,7 @@ export class Hub {
     this.requireIn(memberId, channel.id, "thread.create", `You can't start threads in ${channel.name}.`);
     this.requireIn(memberId, channel.id, "text.send", `You can't send messages in ${channel.name}.`);
     this.requireNotTimedOut(memberId);
-    const name = text(request.name, THREAD_NAME_MAX, "A thread name");
+    const name = nameText(request.name, THREAD_NAME_MAX, "A thread name");
     let originId: number | null = null;
     if (request.messageId !== undefined && request.messageId !== null) {
       const origin = this.store.message(Number(request.messageId));
@@ -1298,7 +1454,7 @@ export class Hub {
       if (request.archived === false && thread.locked) refuse("forbidden", "This thread is locked.");
     }
     const change = {
-      ...(request.name !== undefined && { name: text(request.name, THREAD_NAME_MAX, "A thread name") }),
+      ...(request.name !== undefined && { name: nameText(request.name, THREAD_NAME_MAX, "A thread name") }),
       ...(request.archived !== undefined && { archived: Boolean(request.archived) }),
       ...(request.locked !== undefined && { locked: Boolean(request.locked) }),
     };
@@ -1722,29 +1878,45 @@ export class Hub {
     this.require(actor, "channel.manage");
     if (this.store.channels().length >= 200) refuse("invalid", "This server has as many channels as it can hold.");
     if (input.kind !== undefined && !CHANNEL_KINDS.includes(input.kind as ChannelKind)) refuse("invalid", "A channel is either voice or text.");
+    const kind = (input.kind ?? "voice") as Channel["kind"];
+    const limit = input.userLimit === undefined ? 0 : userLimit(input.userLimit, kind);
+    // The first voice channel on a server without a default becomes it (Store.createChannel).
+    if (limit > 0 && kind === "voice" && !this.store.channels().some((channel) => channel.isDefault)) {
+      refuse("invalid", "This channel would be the default, and the default channel can't have a user limit.");
+    }
     const channel = this.store.createChannel({
-      name: text(input.name, 40, "A channel name"),
-      kind: input.kind as ChannelKind | undefined,
-      topic: text(input.topic, 200, "A topic", false),
+      name: nameText(input.name, CHANNEL_NAME_MAX, "A channel name"),
+      kind,
+      topic: topicText(input.topic),
       bitrate: input.bitrate === undefined ? undefined : bitrate(input.bitrate),
       screenshare: input.screenshare === undefined ? undefined : Boolean(input.screenshare),
+      categoryId: input.categoryId === undefined ? null : this.categoryRef(input.categoryId),
+      description: text(input.description, DESCRIPTION_MAX, "A description", false),
+      userLimit: limit,
     });
     if (input.slowmode !== undefined) this.store.updateChannel(channel.id, { slowmode: whole(input.slowmode, 0, SLOWMODE_MAX, "Slow mode") });
     this.store.audit(actor.name, "channel.create", channel.name);
     this.syncAccess();
-    return this.store.channel(channel.id)!;
+    return this.store.channel(channel.id) as Channel;
   }
 
   async updateChannel(actor: Actor, id: unknown, input: Payload): Promise<Channel> {
     this.require(actor, "channel.manage");
     const current = this.channelOr404(id);
-    if (current.kind === "thread") refuse("invalid", "Change a thread with thread.update.");
+    if (current.kind === "thread") return refuse("invalid", "Change a thread with thread.update.");
     // Voice rooms, presence and history all assume a channel keeps its kind.
     if (input.kind !== undefined && input.kind !== current.kind) refuse("invalid", "A channel's kind can't be changed. Make a new channel instead.");
     if (input.isDefault === true && current.kind === "text") refuse("invalid", "Only a voice channel can be the default; people land there when they connect.");
+    // Everyone lands in the default channel when they connect, so it must always have room.
+    const limit = input.userLimit === undefined ? current.userLimit : userLimit(input.userLimit, current.kind);
+    if (limit > 0 && current.isDefault) refuse("invalid", "The default channel can't have a user limit.");
+    if (limit > 0 && input.isDefault === true) refuse("invalid", "A channel with a user limit can't be the default. Remove its limit first.");
     const channel = this.store.updateChannel(current.id, {
-      ...(input.name !== undefined && { name: text(input.name, 40, "A channel name") }),
-      ...(input.topic !== undefined && { topic: text(input.topic, 200, "A topic", false) }),
+      ...(input.name !== undefined && { name: nameText(input.name, CHANNEL_NAME_MAX, "A channel name") }),
+      ...(input.topic !== undefined && { topic: topicText(input.topic) }),
+      ...(input.categoryId !== undefined && { categoryId: this.categoryRef(input.categoryId) }),
+      ...(input.description !== undefined && { description: text(input.description, DESCRIPTION_MAX, "A description", false) }),
+      ...(input.userLimit !== undefined && { userLimit: limit }),
       ...(input.bitrate !== undefined && { bitrate: bitrate(input.bitrate) }),
       ...(input.screenshare !== undefined && { screenshare: Boolean(input.screenshare) }),
       ...(input.isDefault === true && { isDefault: true }),
@@ -1786,6 +1958,7 @@ export class Hub {
       connection.channelId = null;
       this.tell(connection, "moved", { channelId: null, token: null, reason: "The channel was deleted." });
     }
+    for (const [memberId, seat] of this.seats) if (seat.channelId === channel.id) this.seats.delete(memberId);
     clearTimeout(this.voiceKeys.get(channel.id)?.timer);
     clearTimeout(this.voiceKeys.get(channel.id)?.askTimer);
     this.voiceKeys.delete(channel.id);
@@ -1794,10 +1967,68 @@ export class Hub {
     this.broadcastPresence();
   }
 
+  /** A channel's categoryId: an existing category, or null for none. */
+  private categoryRef(value: unknown): string | null {
+    if (value === null) return null;
+    if (typeof value !== "string") return refuse("invalid", "A category is named by its id, or null for none.");
+    return this.store.category(value)?.id ?? refuse("not_found", "That category no longer exists.");
+  }
+
+  /**
+   * Whether a voice channel's user limit leaves no room for `memberId`.
+   * Someone already in it is never kept out, nor is someone who dropped from
+   * it and is reconnecting; their seat stays theirs meanwhile.
+   */
+  private isFull(channel: Channel, memberId: number): boolean {
+    if (channel.userLimit === 0) return false;
+    const now = Date.now();
+    const inside = new Set(this.connections().filter((connection) => connection.channelId === channel.id).map((connection) => connection.member.id));
+    for (const [id, seat] of this.seats) if (seat.channelId === channel.id && seat.until >= now) inside.add(id);
+    if (inside.has(memberId)) return false;
+    return inside.size >= channel.userLimit;
+  }
+
   reorderChannels(actor: Actor, ids: unknown): void {
     this.require(actor, "channel.manage");
     if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) refuse("invalid", "A list of channels is needed.");
     this.store.reorderChannels(ids as string[]);
+    this.syncAccess();
+  }
+
+  // Categories
+
+  private categoryOr404(id: unknown): Category {
+    return (typeof id === "string" && this.store.category(id)) || refuse("not_found", "That category no longer exists.");
+  }
+
+  createCategory(actor: Actor, input: Payload): Category {
+    this.require(actor, "channel.manage");
+    if (this.store.categories().length >= CATEGORIES_MAX) refuse("full", `A server can have up to ${CATEGORIES_MAX} categories.`);
+    const category = this.store.createCategory({ name: nameText(input.name, CATEGORY_NAME_MAX, "A category name"), icon: categoryIcon(input.icon) });
+    this.store.audit(actor.name, "category.create", category.name);
+    this.syncAccess();
+    return category;
+  }
+
+  updateCategory(actor: Actor, id: unknown, input: Payload): Category {
+    this.require(actor, "channel.manage");
+    const current = this.categoryOr404(id);
+    const category = this.store.updateCategory(current.id, {
+      ...(input.name !== undefined && { name: nameText(input.name, CATEGORY_NAME_MAX, "A category name") }),
+      ...(input.icon !== undefined && { icon: categoryIcon(input.icon) }),
+    })!;
+    this.store.audit(actor.name, "category.update", category.name);
+    this.syncAccess();
+    return category;
+  }
+
+  /** Deletes a category; its channels stay, uncategorised. */
+  deleteCategory(actor: Actor, id: unknown): void {
+    this.require(actor, "channel.manage");
+    const category = this.categoryOr404(id);
+    this.store.deleteCategory(category.id);
+    this.store.audit(actor.name, "category.delete", category.name);
+    // Its channels' categoryId is null now: channels, then categories.
     this.syncAccess();
   }
 
@@ -1829,7 +2060,7 @@ export class Hub {
     // A new role goes in just above everyone, so it is below anyone who holds a role.
     if (this.actorHighest(actor) < 1) refuse("forbidden", "You need a role of your own to make roles.");
     const role = this.changeAccess(() => this.store.createRole({
-      name: text(input.name, ROLE_NAME_MAX, "A role name"),
+      name: nameText(input.name, ROLE_NAME_MAX, "A role name"),
       colour: input.colour === undefined ? null : colour(input.colour),
       permissions: input.permissions === undefined ? [] : this.rolePermissions(actor, input.permissions),
       mentionable: Boolean(input.mentionable),
@@ -1846,7 +2077,7 @@ export class Hub {
     if (current.id === EVERYONE_ROLE && input.name !== undefined && input.name !== current.name) refuse("invalid", "The everyone role can't be renamed.");
     if (current.id === ADMIN_ROLE && input.permissions !== undefined) refuse("invalid", "Admin always has every permission.");
     const change = {
-      ...(input.name !== undefined && current.id !== EVERYONE_ROLE && { name: text(input.name, ROLE_NAME_MAX, "A role name") }),
+      ...(input.name !== undefined && current.id !== EVERYONE_ROLE && { name: nameText(input.name, ROLE_NAME_MAX, "A role name") }),
       ...(input.colour !== undefined && { colour: colour(input.colour) }),
       ...(input.permissions !== undefined && { permissions: this.rolePermissions(actor, input.permissions, current.permissions) }),
       ...(input.mentionable !== undefined && { mentionable: Boolean(input.mentionable) }),
@@ -1978,6 +2209,7 @@ export class Hub {
     if (channelId === null || channelId === undefined) {
       const previous = connection.channelId;
       connection.channelId = null;
+      this.seats.delete(member.id);
       if (previous) {
         void this.voice.remove(previous, member.id);
         this.scheduleVoiceRekey(previous);
@@ -2001,6 +2233,49 @@ export class Hub {
     this.store.audit(actor.name, muted ? "member.mute" : "member.unmute", member.username);
     this.refresh(member.id);
     this.broadcastPresence();
+  }
+
+  /**
+   * member.poke: shows someone a short note, sealed to their devices so only
+   * they can read it (docs/e2ee.md, Pokes). Needs member.poke and that the
+   * person is connected; no rank rule, as a poke acts on nobody. Timed-out
+   * people can't poke, and nobody may send more than POKE_BURST in
+   * POKE_WINDOW_MS.
+   */
+  poke(actor: Actor, connection: Connection, userId: unknown, sealed: unknown): void {
+    this.require(actor, "member.poke");
+    const from = connection.member.id;
+    const member = this.memberOr404(userId);
+    if (member.id === from) refuse("invalid", "You can't poke yourself.");
+    const targets = this.connectionsOf(member.id);
+    if (!targets.length) refuse("not_found", `${member.username} isn't connected.`);
+    this.requireNotTimedOut(from);
+    const now = Date.now();
+    const recent = (this.pokes.get(from) ?? []).filter((at) => now - at < POKE_WINDOW_MS);
+    if (recent.length >= POKE_BURST) refuse("slow_down", "You're poking too quickly.", { retryAfter: recent[0] + POKE_WINDOW_MS - now });
+    const checked = sealed === undefined || sealed === null ? null : this.checkPoke(sealed, from, member.id, now);
+    recent.push(now);
+    this.pokes.set(from, recent);
+    for (const target of targets) this.tell(target, "poke", { from, at: now, sealed: checked });
+  }
+
+  /** A sealed poke's outside, as far as the server can check it: from and to whom, by a device of the sender's, wrapped only for the recipient's devices. */
+  private checkPoke(value: unknown, from: number, to: number, now: number): Payload {
+    const sealed = value as Record<string, unknown>;
+    if (!sealed || typeof sealed !== "object" || Array.isArray(sealed)) refuse("invalid", "A poke's note is sealed.");
+    if (JSON.stringify(sealed).length > POKE_SEALED_MAX) refuse("too_large", "That poke is too long.");
+    if (sealed.v !== 1 || sealed.from !== from || sealed.to !== to) refuse("invalid", "That poke is addressed wrongly.");
+    if (typeof sealed.device !== "string" || this.store.device(sealed.device)?.userId !== from) refuse("invalid", "That poke was sealed by a device that isn't yours.");
+    if (!Number.isSafeInteger(sealed.sentAt) || Math.abs(now - (sealed.sentAt as number)) > POKE_CLOCK_MS) refuse("invalid", "That poke's time is off; check your clock.");
+    if (typeof sealed.iv !== "string" || typeof sealed.ct !== "string") refuse("invalid", "A poke's note is sealed.");
+    const wraps = sealed.wraps;
+    if (!Array.isArray(wraps) || !wraps.length || wraps.length > DEVICES_MAX) refuse("invalid", "A poke is sealed for the person's devices.");
+    for (const wrap of wraps as Record<string, unknown>[]) {
+      if (!wrap || typeof wrap !== "object" || typeof wrap.device !== "string" || this.store.device(wrap.device)?.userId !== to) {
+        refuse("invalid", "A poke is sealed only for the person's own devices.");
+      }
+    }
+    return sealed as Payload;
   }
 
   /** member.timeout: keeps someone from posting, reacting and starting threads for `minutes` (0 lifts it). */

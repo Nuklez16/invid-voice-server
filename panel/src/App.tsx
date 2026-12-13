@@ -5,6 +5,7 @@ import {
   ApiError,
   type AuditEntry,
   type Ban,
+  type Category,
   type Channel,
   type Emoji,
   type LogLine,
@@ -279,19 +280,49 @@ function OverviewTab({ onSignedOut }: TabProps) {
   );
 }
 
+interface ChannelsData {
+  channels: Channel[];
+  bitrates: { min: number; max: number; default: number };
+  limits: ChannelLimits;
+}
+
+interface ChannelLimits {
+  description: number;
+  userLimit: number;
+}
+
+interface CategoriesData {
+  categories: Category[];
+  icons: string[];
+}
+
 function ChannelsTab({ onSignedOut }: TabProps) {
-  const [data, loadError, refresh] = usePolled(() => api<{ channels: Channel[]; bitrates: { min: number; max: number; default: number } }>("/channels"), onSignedOut);
-  const [act, error, busy] = useAction(refresh);
-  const [name, setName] = useState("");
-  const [kind, setKind] = useState<Channel["kind"]>("voice");
+  const [data, loadError, refresh] = usePolled(() => api<ChannelsData>("/channels"), onSignedOut);
+  const [categoryData, , refreshCategories] = usePolled(() => api<CategoriesData>("/categories"), onSignedOut);
+  const [act, error, busy] = useAction(() => { refresh(); refreshCategories(); });
+  const blank = { name: "", kind: "voice" as Channel["kind"], categoryId: "", userLimit: 0, description: "" };
+  const [form, setForm] = useState(blank);
   const [editing, setEditing] = useState<Channel | null>(null);
   if (!data) return <Notice>{loadError}</Notice>;
-  const { channels, bitrates } = data;
+  const { channels, bitrates, limits } = data;
+  const categories = categoryData?.categories ?? [];
+  // Without a default, a new voice channel becomes it, and the default has no user limit.
+  const hasDefault = channels.some((channel) => channel.isDefault);
+  const categoryName = (id: string | null) => categories.find((category) => category.id === id)?.name ?? "None";
   const move = (index: number, by: number) => {
     const ids = channels.map((channel) => channel.id);
     [ids[index], ids[index + by]] = [ids[index + by], ids[index]];
     void act(() => api("/channels/order", { body: { ids } }));
   };
+  const add = () => api("/channels", {
+    body: {
+      name: form.name,
+      kind: form.kind,
+      categoryId: form.categoryId || null,
+      description: form.description,
+      ...(form.kind === "voice" && hasDefault && { userLimit: form.userLimit }),
+    },
+  });
 
   return (
     <>
@@ -299,13 +330,15 @@ function ChannelsTab({ onSignedOut }: TabProps) {
       <Card title="Channels">
         <p class="muted">A voice channel is a room people join to talk, with its own text chat. A text channel is chat only. People land in the default channel, always a voice one, when they connect. A channel's kind can't be changed later.</p>
         <table class="table">
-          <thead><tr><th>Name</th><th>Topic</th><th>Quality</th><th>Screen sharing</th><th /></tr></thead>
+          <thead><tr><th>Name</th><th>Category</th><th>Topic</th><th>Quality</th><th>User limit</th><th>Screen sharing</th><th /></tr></thead>
           <tbody>
             {channels.map((channel, index) => (
               <tr key={channel.id}>
                 <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}</td>
+                <td class={channel.categoryId ? undefined : "muted"}>{categoryName(channel.categoryId)}</td>
                 <td class="muted">{channel.topic || "None"}</td>
                 <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.bitrate / 1000} kbps Opus`}</td>
+                <td class={channel.userLimit ? undefined : "muted"}>{channel.userLimit ? `${channel.userLimit} people` : "None"}</td>
                 <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "None" : channel.screenshare ? "Allowed, up to 1080p" : "Off"}</td>
                 <td class="table__actions">
                   <button class="button button--ghost button--sm" aria-label={`Move ${channel.name} up`} disabled={busy || index === 0} onClick={() => move(index, -1)}>Up</button>
@@ -322,22 +355,103 @@ function ChannelsTab({ onSignedOut }: TabProps) {
             ))}
           </tbody>
         </table>
-        <form class="row" onSubmit={(event) => { event.preventDefault(); void act(() => api("/channels", { body: { name, kind } })).then((ok) => ok && setName("")); }}>
-          <input class="input" placeholder="New channel name" aria-label="New channel name" required maxLength={40} value={name} onInput={(event) => setName(event.currentTarget.value)} />
-          <label class="check"><input type="radio" name="kind" checked={kind === "voice"} onChange={() => setKind("voice")} /> <KindIcon kind="voice" />Voice</label>
-          <label class="check"><input type="radio" name="kind" checked={kind === "text"} onChange={() => setKind("text")} /> <KindIcon kind="text" />Text</label>
-          <button class="button button--primary" disabled={busy}>Add channel</button>
+        <form class="stack" onSubmit={(event) => { event.preventDefault(); void act(add).then((ok) => ok && setForm(blank)); }}>
+          <div class="row">
+            <input class="input" placeholder="New channel name" aria-label="New channel name" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} />
+            <label class="check"><input type="radio" name="kind" checked={form.kind === "voice"} onChange={() => setForm({ ...form, kind: "voice" })} /> <KindIcon kind="voice" />Voice</label>
+            <label class="check"><input type="radio" name="kind" checked={form.kind === "text"} onChange={() => setForm({ ...form, kind: "text" })} /> <KindIcon kind="text" />Text</label>
+          </div>
+          <div class="grid">
+            <Field label="Category">
+              <CategorySelect categories={categories} value={form.categoryId} onChange={(categoryId) => setForm({ ...form, categoryId })} />
+            </Field>
+            {form.kind === "voice" && hasDefault && (
+              <Field label="User limit" hint="The most people in it at once. 0 is no limit.">
+                <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
+              </Field>
+            )}
+          </div>
+          <Field label="Description" hint="Shown in the app's channel info. Optional.">
+            <textarea class="input" rows={3} maxLength={limits.description} value={form.description} onInput={(event) => setForm({ ...form, description: event.currentTarget.value })} />
+          </Field>
+          <div class="row">
+            <button class="button button--primary" disabled={busy}>Add channel</button>
+          </div>
         </form>
       </Card>
+      <CategoriesCard data={categoryData} busy={busy} act={act} />
       {editing && (
         <ChannelEditor
           channel={editing}
           bitrates={bitrates}
+          limits={limits}
+          categories={categories}
           onClose={() => setEditing(null)}
           onSave={(change) => act(() => api(`/channels/${editing.id}`, { method: "PATCH", body: change })).then((ok) => { if (ok) setEditing(null); })}
         />
       )}
     </>
+  );
+}
+
+function CategorySelect({ categories, value, onChange }: { categories: Category[]; value: string; onChange: (id: string) => void }) {
+  return (
+    <select class="input" value={value} onChange={(event) => onChange(event.currentTarget.value)}>
+      <option value="">None</option>
+      {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+    </select>
+  );
+}
+
+/** An icon's Material Symbols name, as words. */
+const iconLabel = (icon: string) => icon.charAt(0).toUpperCase() + icon.slice(1).replace(/_/g, " ");
+
+function IconSelect({ icons, value, label, onChange }: { icons: string[]; value: string; label: string; onChange: (icon: string) => void }) {
+  return (
+    <select class="input" aria-label={label} value={value} onChange={(event) => onChange(event.currentTarget.value)}>
+      {icons.map((icon) => <option key={icon} value={icon}>{iconLabel(icon)}</option>)}
+    </select>
+  );
+}
+
+/** Headings the app groups channels under. Deleting one keeps its channels. */
+function CategoriesCard({ data, busy, act }: { data: CategoriesData | null; busy: boolean; act: (work: () => Promise<unknown>) => Promise<boolean> }) {
+  const [name, setName] = useState("");
+  const [icon, setIcon] = useState("folder");
+  if (!data) return null;
+  return (
+    <Card title="Categories">
+      <p class="muted">The app lists channels under these headings, each with its icon. Choose a channel's category when you edit it. Deleting a category keeps its channels.</p>
+      {data.categories.length === 0 ? <p class="muted">No categories yet.</p> : (
+        <table class="table">
+          <thead><tr><th>Name</th><th>Icon</th><th /></tr></thead>
+          <tbody>
+            {data.categories.map((category) => <CategoryRow key={`${category.id}${category.name}${category.icon}`} category={category} icons={data.icons} busy={busy} act={act} />)}
+          </tbody>
+        </table>
+      )}
+      <form class="row" onSubmit={(event) => { event.preventDefault(); void act(() => api("/categories", { body: { name, icon } })).then((ok) => ok && setName("")); }}>
+        <input class="input" placeholder="New category name" aria-label="New category name" required maxLength={40} value={name} onInput={(event) => setName(event.currentTarget.value)} />
+        <div><IconSelect icons={data.icons} value={icon} label="New category icon" onChange={setIcon} /></div>
+        <button class="button button--primary" disabled={busy}>Add category</button>
+      </form>
+    </Card>
+  );
+}
+
+function CategoryRow({ category, icons, busy, act }: { category: Category; icons: string[]; busy: boolean; act: (work: () => Promise<unknown>) => Promise<boolean> }) {
+  const [name, setName] = useState(category.name);
+  const [icon, setIcon] = useState(category.icon);
+  const changed = name.trim() !== category.name || icon !== category.icon;
+  return (
+    <tr>
+      <td><input class="input" aria-label={`Name of ${category.name}`} required maxLength={40} value={name} onInput={(event) => setName(event.currentTarget.value)} /></td>
+      <td><IconSelect icons={icons} value={icon} label={`Icon of ${category.name}`} onChange={setIcon} /></td>
+      <td class="table__actions">
+        <button class="button button--sm" disabled={busy || !changed || !name.trim()} onClick={() => void act(() => api(`/categories/${category.id}`, { method: "PATCH", body: { name, icon } }))}>Save</button>
+        <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the ${category.name} category? Its channels stay, without a category.`)) void act(() => api(`/categories/${category.id}`, { method: "DELETE" })); }}>Delete</button>
+      </td>
+    </tr>
   );
 }
 
@@ -351,21 +465,32 @@ function KindIcon({ kind }: { kind: Channel["kind"] }) {
   );
 }
 
-function ChannelEditor({ channel, bitrates, onClose, onSave }: {
+function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave }: {
   channel: Channel;
   bitrates: { min: number; max: number };
+  limits: ChannelLimits;
+  categories: Category[];
   onClose: () => void;
   onSave: (change: object) => void;
 }) {
-  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault, slowmode: channel.slowmode });
+  const [form, setForm] = useState({
+    name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault, slowmode: channel.slowmode,
+    categoryId: channel.categoryId ?? "", description: channel.description, userLimit: channel.userLimit,
+  });
   // Bitrate, screen sharing and being the default only mean something where people talk.
   const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
         <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
+        <Field label="Description" hint="Shown in the app's channel info. Line breaks are kept.">
+          <textarea class="input" rows={4} maxLength={limits.description} value={form.description} onInput={(event) => setForm({ ...form, description: event.currentTarget.value })} />
+        </Field>
+        <Field label="Category">
+          <CategorySelect categories={categories} value={form.categoryId} onChange={(categoryId) => setForm({ ...form, categoryId })} />
+        </Field>
         <Field label="Slow mode" hint="How long each person waits between messages here, and in its threads. People with Bypass slow mode don't.">
           <select class="input" value={form.slowmode} onChange={(event) => setForm({ ...form, slowmode: Number(event.currentTarget.value) })}>
             {[...new Set([...SLOWMODES, form.slowmode])].sort((a, b) => a - b).map((seconds) => <option key={seconds} value={seconds}>{slowmodeLabel(seconds)}</option>)}
@@ -373,11 +498,17 @@ function ChannelEditor({ channel, bitrates, onClose, onSave }: {
         </Field>
         {voice && (
           <>
+            {/* Everyone lands in the default channel, so it never has a limit. */}
+            {!form.isDefault && (
+              <Field label="User limit" hint="The most people in it at once. 0 is no limit. People who can manage channels, and people moved in, still get in. Lowering it below how many are in now removes nobody; it only keeps newcomers out.">
+                <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
+              </Field>
+            )}
             <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
               <input type="range" min={bitrates.min / 1000} max={bitrates.max / 1000} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
             </Field>
             <label class="check"><input type="checkbox" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} /> Allow screen sharing (up to 1080p)</label>
-            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel</label>
+            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel{!channel.isDefault && form.userLimit > 0 && " (removes its user limit)"}</label>
           </>
         )}
         <div class="row row--end">
@@ -401,7 +532,8 @@ function slowmodeLabel(seconds: number): string {
 
 /** What each permission is called in the panel. */
 const PERMISSION_LABELS: Record<string, [string, string]> = {
-  "channel.manage": ["Manage channels", "Create, edit, reorder and delete channels, their permissions and slow mode"],
+  "channel.manage": ["Manage channels", "Create, edit, reorder and delete channels and categories, their permissions and slow mode; join full channels"],
+  "member.poke": ["Poke", "Send someone a pop-up with a short note"],
   "member.kick": ["Kick", "Disconnect people below them"],
   "member.move": ["Move", "Move people below them between voice channels"],
   "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],

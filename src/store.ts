@@ -12,7 +12,8 @@ export type ChannelKind = "voice" | "text" | "thread";
 /** The kinds a channel can be made as; threads come from thread.create. */
 export const CHANNEL_KINDS: readonly ChannelKind[] = ["voice", "text"];
 
-export interface Channel {
+/** What channels and threads share. */
+interface ChannelBase {
   id: string;
   name: string;
   /** Fixed when the channel is made. */
@@ -30,8 +31,27 @@ export interface Channel {
   slowmode: number;
 }
 
-/** A thread: a channel of kind "thread" with a few more fields. */
-export interface Thread extends Channel {
+export interface Channel extends ChannelBase {
+  kind: "voice" | "text";
+  /** The category it is listed under, or null. */
+  categoryId: string | null;
+  /** Longer than the topic, may hold line breaks. */
+  description: string;
+  /** The most people in a voice channel at once; 0 is no limit. Always 0 for a text channel. */
+  userLimit: number;
+}
+
+/** A heading channels are grouped under in the sidebar. */
+export interface Category {
+  id: string;
+  name: string;
+  /** A Material Symbols name from CATEGORY_ICONS. */
+  icon: string;
+  position: number;
+}
+
+/** A thread: a channel of kind "thread" with a few more fields, but no category, description or user limit. */
+export interface Thread extends ChannelBase {
   kind: "thread";
   parentId: string;
   /** The message it started from, or null. */
@@ -270,7 +290,8 @@ export const DEFAULT_SETTINGS = {
 };
 export type SettingKey = keyof typeof DEFAULT_SETTINGS;
 
-const SCHEMA = [
+/** Forward-only migrations; PRAGMA user_version counts the ones applied. Exported for migration tests. */
+export const SCHEMA = [
   `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
    CREATE TABLE channels (
      id TEXT PRIMARY KEY,
@@ -457,6 +478,22 @@ const SCHEMA = [
      mentions INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (member_id, channel_id)
    ) STRICT;`,
+  // Pokes: everyone may poke on servers made before there was a permission for it.
+  `UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'member.poke')
+   WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'member.poke');`,
+  // Categories to group channels under, and a channel's description and user
+  // limit. A deleted category leaves its channels uncategorised.
+  `CREATE TABLE categories (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL,
+     icon TEXT NOT NULL,
+     position INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   ) STRICT;
+   ALTER TABLE channels ADD COLUMN category_id TEXT REFERENCES categories(id) ON DELETE SET NULL;
+   ALTER TABLE channels ADD COLUMN description TEXT NOT NULL DEFAULT '';
+   ALTER TABLE channels ADD COLUMN user_limit INTEGER NOT NULL DEFAULT 0;
+   CREATE INDEX channels_category ON channels (category_id);`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -493,7 +530,7 @@ const nullableNumber = (value: unknown): number | null => (value === null || val
 
 function toChannel(row: Row): Channel | Thread {
   const kind: ChannelKind = row.kind === "text" ? "text" : row.kind === "thread" ? "thread" : "voice";
-  const channel: Channel = {
+  const base: ChannelBase = {
     id: String(row.id),
     name: String(row.name),
     kind,
@@ -507,9 +544,17 @@ function toChannel(row: Row): Channel | Thread {
     // A thread follows its parent's slow mode.
     slowmode: Number(kind === "thread" ? row.parent_slowmode ?? 0 : row.slowmode),
   };
-  if (kind !== "thread") return channel;
+  if (kind !== "thread") {
+    return {
+      ...base,
+      kind,
+      categoryId: row.category_id === null || row.category_id === undefined ? null : String(row.category_id),
+      description: String(row.description ?? ""),
+      userLimit: Number(row.user_limit ?? 0),
+    };
+  }
   return {
-    ...channel,
+    ...base,
     kind: "thread",
     parentId: String(row.parent_id),
     originId: nullableNumber(row.origin_id),
@@ -701,7 +746,7 @@ export class Store {
 
   /** The channels in the sidebar, in order; threads are not among them. */
   channels(): Channel[] {
-    return this.all(`${CHANNEL_SELECT} WHERE c.kind != 'thread' ORDER BY c.position, c.created_at`).map(toChannel);
+    return this.all(`${CHANNEL_SELECT} WHERE c.kind != 'thread' ORDER BY c.position, c.created_at`).map(toChannel) as Channel[];
   }
 
   /** A channel or a thread. */
@@ -767,38 +812,76 @@ export class Store {
       .map((row) => String(row.id));
   }
 
-  createChannel(input: { name: string; kind?: ChannelKind; topic?: string; bitrate?: number; screenshare?: boolean }): Channel {
+  createChannel(input: {
+    name: string; kind?: ChannelKind; topic?: string; bitrate?: number; screenshare?: boolean;
+    categoryId?: string | null; description?: string; userLimit?: number;
+  }): Channel {
     const id = `ch_${randomId(12)}`;
     const kind = input.kind ?? "voice";
     // People land in the default channel, so only a voice channel can be it.
     const hasDefault = Boolean(this.one("SELECT 1 FROM channels WHERE is_default = 1"));
     const position = Number(this.one("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM channels WHERE kind != 'thread'")!.p);
     this.run(
-      "INSERT INTO channels (id, name, kind, topic, position, bitrate, screenshare, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO channels (id, name, kind, topic, position, bitrate, screenshare, is_default, created_at, category_id, description, user_limit)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, input.name, kind, input.topic ?? "", position, input.bitrate ?? BITRATES.default, input.screenshare === false ? 0 : 1, !hasDefault && kind === "voice" ? 1 : 0, Date.now(),
+      input.categoryId ?? null, input.description ?? "", input.userLimit ?? 0,
     );
     this.rev += 1;
-    return this.channel(id)!;
+    return this.channel(id) as Channel;
   }
 
-  updateChannel(id: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "isDefault" | "slowmode">>): Channel | undefined {
+  updateChannel(id: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "isDefault" | "slowmode" | "categoryId" | "description" | "userLimit">>): Channel | undefined {
     const current = this.channel(id);
-    if (!current) return undefined;
-    const next = { ...current, ...change };
+    if (!current || current.kind === "thread") return undefined;
+    const next = { ...(current as Channel), ...change };
     this.transaction(() => {
       if (change.isDefault) this.run("UPDATE channels SET is_default = 0");
       this.run(
-        "UPDATE channels SET name = ?, topic = ?, bitrate = ?, screenshare = ?, is_default = ?, slowmode = ? WHERE id = ?",
-        next.name, next.topic, next.bitrate, next.screenshare ? 1 : 0, change.isDefault ? 1 : current.isDefault ? 1 : 0, next.slowmode, id,
+        "UPDATE channels SET name = ?, topic = ?, bitrate = ?, screenshare = ?, is_default = ?, slowmode = ?, category_id = ?, description = ?, user_limit = ? WHERE id = ?",
+        next.name, next.topic, next.bitrate, next.screenshare ? 1 : 0, change.isDefault ? 1 : current.isDefault ? 1 : 0, next.slowmode,
+        next.categoryId, next.description, next.userLimit, id,
       );
     });
     this.rev += 1;
-    return this.channel(id);
+    return this.channel(id) as Channel;
   }
 
   /** Deletes a channel (or thread) with its text and threads. The default channel stays. */
   deleteChannel(id: string): boolean {
     const gone = this.run("DELETE FROM channels WHERE id = ? AND is_default = 0", id).changes > 0;
+    this.rev += 1;
+    return gone;
+  }
+
+  // Categories
+
+  categories(): Category[] {
+    return this.all("SELECT id, name, icon, position FROM categories ORDER BY position, created_at")
+      .map((row) => ({ id: String(row.id), name: String(row.name), icon: String(row.icon), position: Number(row.position) }));
+  }
+
+  category(id: string): Category | undefined {
+    return this.categories().find((category) => category.id === id);
+  }
+
+  createCategory(input: { name: string; icon: string }): Category {
+    const id = `ca_${randomId(12)}`;
+    const position = Number(this.one("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM categories")!.p);
+    this.run("INSERT INTO categories (id, name, icon, position, created_at) VALUES (?, ?, ?, ?, ?)", id, input.name, input.icon, position, Date.now());
+    return this.category(id)!;
+  }
+
+  updateCategory(id: string, change: { name?: string; icon?: string }): Category | undefined {
+    const current = this.category(id);
+    if (!current) return undefined;
+    this.run("UPDATE categories SET name = ?, icon = ? WHERE id = ?", change.name ?? current.name, change.icon ?? current.icon, id);
+    return this.category(id);
+  }
+
+  /** Deletes a category; its channels stay, with no category. */
+  deleteCategory(id: string): boolean {
+    const gone = this.run("DELETE FROM categories WHERE id = ?", id).changes > 0;
     this.rev += 1;
     return gone;
   }

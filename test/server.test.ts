@@ -124,6 +124,7 @@ test("the app's port describes the server and refuses a bad pass", { skip }, asy
   assert.equal(info.status, 200);
   assert.equal(info.body.serverId, serverId);
   assert.equal(info.body.protocol, 1);
+  assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit"]);
   assert.equal(info.headers.get("access-control-allow-origin"), "*");
   assert.equal(app.voice.state, "running");
 
@@ -333,6 +334,15 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   const made = await call(`${panel}/api/channels`, { body: { name: "Panel made" }, cookie });
   assert.equal(made.status, 200);
   await ana.next((frame) => frame.event === "channels" && frame.channels.some((channel: Frame) => channel.name === "Panel made"));
+  const category = await call(`${panel}/api/categories`, { body: { name: "Games", icon: "sports_esports" }, cookie });
+  assert.equal(category.status, 200);
+  await ana.next((frame) => frame.event === "categories" && frame.categories[0]?.name === "Games");
+  assert.equal((await call(`${panel}/api/categories`, { body: { name: "Odd", icon: "nope" }, cookie })).status, 400);
+  const placed = await call(`${panel}/api/channels/${made.body.channel.id}`, { method: "PATCH", body: { categoryId: category.body.category.id, description: "Hi\nthere", userLimit: 3 }, cookie });
+  assert.deepEqual([placed.body.channel.categoryId, placed.body.channel.description, placed.body.channel.userLimit], [category.body.category.id, "Hi\nthere", 3]);
+  assert.equal((await call(`${panel}/api/categories/${category.body.category.id}`, { method: "PATCH", body: { name: "Gaming" }, cookie })).body.category.name, "Gaming");
+  assert.equal((await call(`${panel}/api/categories/${category.body.category.id}`, { method: "DELETE", cookie })).status, 200);
+  assert.deepEqual((await call(`${panel}/api/categories`, { cookie })).body.categories, []);
   assert.equal((await call(`${panel}/api/channels/${made.body.channel.id}`, { method: "DELETE", cookie })).status, 200);
 
   const saved = await call(`${panel}/api/settings`, { method: "PUT", body: { maxUsers: 10, serverPassword: "hunter22" }, cookie });

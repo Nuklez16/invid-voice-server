@@ -10,7 +10,7 @@ import { networkInterfaces } from "node:os";
 import { extname, join, normalize, sep } from "node:path";
 import { Attempts, checkPasswordAsync, hashPassword, PANEL_PASSWORD_COST, randomToken, sameText } from "./auth.ts";
 import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./http.ts";
-import { PANEL, type Hub } from "./hub.ts";
+import { CATEGORY_ICONS, DESCRIPTION_MAX, PANEL, USER_LIMIT_MAX, type Hub } from "./hub.ts";
 import { log, recentLogs } from "./log.ts";
 import type { Voice } from "./livekit.ts";
 import { CHANNEL_KEYS, SERVER_KEYS } from "./permissions.ts";
@@ -337,7 +337,9 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     }
 
     // Channels
-    if (reads && path === "/channels") return sendJson(response, 200, { channels: store.channels(), bitrates: BITRATES });
+    if (reads && path === "/channels") {
+      return sendJson(response, 200, { channels: store.channels(), bitrates: BITRATES, limits: { description: DESCRIPTION_MAX, userLimit: USER_LIMIT_MAX } });
+    }
     if (method === "POST" && path === "/channels") return sendJson(response, 200, { ok: true, channel: hub.createChannel(PANEL, body) });
     if (method === "POST" && path === "/channels/order") {
       hub.reorderChannels(PANEL, body.ids);
@@ -353,6 +355,16 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
     if (channel && method === "PATCH") return sendJson(response, 200, { ok: true, channel: await hub.updateChannel(PANEL, channel[1], body) });
     if (channel && method === "DELETE") {
       await hub.deleteChannel(PANEL, channel[1]);
+      return sendJson(response, 200, { ok: true });
+    }
+
+    // Categories
+    if (reads && path === "/categories") return sendJson(response, 200, { categories: store.categories(), icons: CATEGORY_ICONS });
+    if (method === "POST" && path === "/categories") return sendJson(response, 200, { ok: true, category: hub.createCategory(PANEL, body) });
+    const category = /^\/categories\/([\w-]+)$/.exec(path);
+    if (category && method === "PATCH") return sendJson(response, 200, { ok: true, category: hub.updateCategory(PANEL, category[1], body) });
+    if (category && method === "DELETE") {
+      hub.deleteCategory(PANEL, category[1]);
       return sendJson(response, 200, { ok: true });
     }
 
