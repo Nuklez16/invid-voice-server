@@ -12,7 +12,7 @@ import { Attempts, checkPasswordAsync, hashPassword, PANEL_PASSWORD_COST, random
 import { HttpError, readJson, remoteAddress, sendFailure, sendJson } from "./http.ts";
 import { CATEGORY_ICONS, DESCRIPTION_MAX, PANEL, USER_LIMIT_MAX, type Hub } from "./hub.ts";
 import { log, recentLogs } from "./log.ts";
-import type { Voice } from "./livekit.ts";
+import type { NativeRelay } from "./nativeRelay.ts";
 import { CHANNEL_KEYS, SERVER_KEYS } from "./permissions.ts";
 import { requestModeSwitch, serviceInfo, setStartAtBoot } from "./service.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
@@ -41,7 +41,7 @@ const SECURITY_HEADERS = {
 export interface PanelContext {
   store: Store;
   hub: Hub;
-  voice: Voice;
+  voice: Pick<NativeRelay, "state" | "startedAt" | "lastError" | "start" | "restart" | "stop">;
   version: string;
   /** Built panel files (panel/dist). */
   assets: string;
@@ -90,6 +90,7 @@ export function settingsView(store: Store) {
     hasServerPassword: Boolean(store.setting("serverPassword")),
     maxUsers: Number(store.setting("maxUsers")),
     clientPort: Number(store.setting("clientPort")),
+    voiceFrameMs: Number(store.setting("voiceFrameMs")),
     panelPort: Number(store.setting("panelPort")),
     panelHost: store.setting("panelHost"),
     tlsMode: store.setting("tlsMode"),
@@ -98,8 +99,6 @@ export function settingsView(store: Store) {
     certFile: store.setting("certFile"),
     keyFile: store.setting("keyFile"),
     publicIp: store.setting("publicIp"),
-    rtcUdpPort: Number(store.setting("rtcUdpPort")),
-    rtcTcpPort: Number(store.setting("rtcTcpPort")),
     maxFileMb: Number(store.setting("maxFileMb")),
     maxImageMb: Number(store.setting("maxImageMb")),
     maxVideoMb: Number(store.setting("maxVideoMb")),
@@ -178,8 +177,13 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     if (!Number.isInteger(mb) || mb < 1 || mb > 1_000_000) throw new HttpError(400, "invalid", "The file storage limit must be at least 1 MB.");
     next.filesQuotaMb = String(mb);
   }
-  for (const key of ["clientPort", "panelPort", "rtcUdpPort", "rtcTcpPort"] as const) {
+  for (const key of ["clientPort", "panelPort"] as const) {
     if (input[key] !== undefined) next[key] = port(input[key], key);
+  }
+  if (input.voiceFrameMs !== undefined) {
+    const ms = String(input.voiceFrameMs);
+    if (ms !== "5" && ms !== "10") throw new HttpError(400, "invalid", "Choose 5 or 10 ms for voice frames.");
+    next.voiceFrameMs = ms;
   }
   if (input.panelHost !== undefined) {
     const host = String(input.panelHost).trim();

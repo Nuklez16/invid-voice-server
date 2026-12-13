@@ -1,17 +1,16 @@
-// The whole server with a real livekit-server: TLS, a session from a voice
-// pass, live state over the WebSocket, LiveKit signalling through /rtc, and
-// the web panel. Skipped when the LiveKit binary has not been fetched
-// (npm run fetch:livekit).
-
+// HTTPS bootstrap and two reliable QUIC streams against the packaged relay.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Agent, fetch as request } from "undici";
-import { WebSocket } from "ws";
+import { spawn } from "node:child_process";
+import { sign } from "node:crypto";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { App } from "../src/app.ts";
-import { findBinary } from "../src/livekit.ts";
+import { findBinary } from "../src/nativeRelay.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
 import { makeCommit, makeDevice, makeSealed, makeIssuer, tempDir } from "./helpers.ts";
@@ -20,7 +19,7 @@ silenceLogs(true);
 type Frame = Record<string, any>;
 
 const binary = findBinary();
-const skip = existsSync(binary) ? false : "livekit-server is not in bin/ (npm run fetch:livekit)";
+const skip = existsSync(binary) ? false : "Run npm run build:relay first";
 
 async function freePorts(count: number): Promise<number[]> {
   const servers = await Promise.all(Array.from({ length: count }, () => new Promise<ReturnType<typeof createServer>>((resolve) => {
@@ -53,14 +52,29 @@ const call = async (url: string, init: { method?: string; body?: object; cookie?
 
 /** A connected app: frames received, and `ask` for a request and its reply. */
 async function connect(user: { id: number; name: string }) {
-  const session = await call(`${client}/api/session`, { body: { pass: issuer.pass(serverId, user) } });
+  const device = makeDevice(user.id);
+  const session = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: device.deviceId, pass: issuer.pass(serverId, user) } });
   assert.equal(session.status, 200, JSON.stringify(session.body));
-  const socket = new WebSocket(`${client.replace("https", "wss")}/api/ws?token=${session.body.token}`, { rejectUnauthorized: false });
+  const peer = fileURLToPath(new URL("../native/target/debug/examples/peer" + (process.platform === "win32" ? ".exe" : ""), import.meta.url));
+  const socket = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
+  const send = (frame: Frame) => socket.stdin.write(JSON.stringify(frame) + "\n");
+  send({ cert: app.certificate.cert, port: session.body.port, ticket: session.body.ticket });
   const frames: Frame[] = [];
   const waiting: { test: (frame: Frame) => boolean; resolve: (frame: Frame) => void }[] = [];
-  socket.on("message", (data) => {
+  createInterface({ input: socket.stdout }).on("line", (data) => {
     const frame = JSON.parse(String(data)) as Frame;
     frames.push(frame);
+    // Opaque fixture bytes exercise server admission and readiness ordering.
+    const [scope, action] = String(frame.event).split(".");
+    if (scope === "voice" || scope === "text") {
+      const { channelId, generation } = frame;
+      const submit = (name: string, body: Frame) => send({ id: ++counter, op: scope + "." + name, channelId, generation, ...body });
+      if (action === "roster") submit("package", { package: "YQ" });
+      if (action === "packages") submit("welcome", { welcome: "Yg" });
+      if (action === "packages" || action === "welcome" || (action === "roster" && frame.roster.length === 1)) {
+        submit("confirm", { confirmation: Buffer.alloc(32).toString("base64url") });
+      }
+    }
     for (const waiter of waiting.filter((entry) => entry.test(frame))) {
       waiting.splice(waiting.indexOf(waiter), 1);
       waiter.resolve(frame);
@@ -75,13 +89,14 @@ async function connect(user: { id: number; name: string }) {
   let counter = 0;
   const ask = (payload: Frame) => {
     const id = ++counter;
-    socket.send(JSON.stringify({ id, ...payload }));
+    send({ id, ...payload });
     return next((frame) => frame.re === id);
   };
   const hello = await next((frame) => frame.event === "hello");
   // The app registers its encryption device on every connect.
-  const device = makeDevice(user.id);
-  assert.equal((await ask({ op: "device.register", bundle: device.bundle })).ok, true);
+  const challenge = Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge]));
+  const proof = sign(null, challenge, device.privateKey).toString("base64url");
+  assert.equal((await ask({ op: "device.register", proof, bundle: device.bundle })).ok, true);
   /** Sends a sealed message, making the channel's first text epoch if it has none. */
   const say = async (channelId: string, extra: Frame = {}) => {
     let { latest } = await ask({ op: "e2ee.keys", channelId });
@@ -91,24 +106,25 @@ async function connect(user: { id: number; name: string }) {
       assert.equal(made.ok, true, JSON.stringify(made));
       latest = 1;
     }
-    return ask({ op: "text.send", channelId, sealed: makeSealed(device, latest), ...extra });
+    const { generation } = await ask({ op: "text.prepare", channelId });
+    await next((frame) => frame.event === "text.ready" && frame.generation === generation);
+    const sealed = { ...makeSealed(device, latest), v: 2, generation, mls: Buffer.alloc(32).toString("base64url") };
+    return ask({ op: "text.send", channelId, sealed, ...extra });
   };
   return { socket, frames, next, ask, hello, device, say, token: session.body.token as string };
 }
 
 before(async () => {
   if (skip) return;
-  const [clientPort, panelPort, livekitPort, rtcTcp, rtcUdp] = await freePorts(5);
+  const [clientPort, panelPort] = await freePorts(2);
   const store = new Store(join(dataDir, "voice.db"));
   store.setSetting("clientPort", String(clientPort));
   store.setSetting("panelPort", String(panelPort));
-  store.setSetting("rtcTcpPort", String(rtcTcp));
-  store.setSetting("rtcUdpPort", String(rtcUdp));
   // No STUN lookup in tests.
   store.setSetting("publicIp", "127.0.0.1");
   serverId = store.serverId;
   store.close();
-  app = new App({ dataDir, keysSource: issuer.keysFile, livekitPort });
+  app = new App({ dataDir, keysSource: issuer.keysFile });
   await app.start();
   client = `https://127.0.0.1:${clientPort}`;
   panel = `http://127.0.0.1:${panelPort}`;
@@ -123,20 +139,24 @@ test("the app's port describes the server and refuses a bad pass", { skip }, asy
   const info = await call(`${client}/api/info`);
   assert.equal(info.status, 200);
   assert.equal(info.body.serverId, serverId);
-  assert.equal(info.body.protocol, 1);
+  assert.equal(info.body.protocol, 2);
   assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit", "members.list", "category.image"]);
   assert.equal(info.headers.get("access-control-allow-origin"), "*");
   assert.equal(app.voice.state, "running");
 
   const stranger = makeIssuer();
-  const bad = await call(`${client}/api/session`, { body: { pass: stranger.pass(serverId, { id: 1, name: "x" }) } });
+  const bad = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(1).deviceId, pass: stranger.pass(serverId, { id: 1, name: "x" }) } });
   assert.equal(bad.status, 401);
   assert.equal(bad.body.error, "bad_pass");
-  assert.equal((await call(`${client}/api/session`, { body: {} })).status, 401);
+  assert.equal((await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(1).deviceId } })).status, 401);
+  // A request that can't succeed is refused before the pass's single use is spent.
+  const pass = issuer.pass(serverId, { id: 9, name: "late" });
+  assert.equal((await call(`${client}/api/session`, { body: { pass } })).status, 409);
+  assert.equal((await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(9).deviceId, pass } })).status, 200);
   assert.equal((await call(`${client}/nope`)).status, 404);
 });
 
-test("two people connect, join a channel, reach LiveKit through /rtc and chat", { skip }, async () => {
+test("two people connect, join a channel, confirm the voice roster and chat", { skip }, async () => {
   const ana = await connect({ id: 1, name: "ana" });
   const ben = await connect({ id: 2, name: "ben" });
   const lobby = ana.hello.channels[0];
@@ -145,26 +165,8 @@ test("two people connect, join a channel, reach LiveKit through /rtc and chat", 
   assert.equal(joined.ok, true, JSON.stringify(joined));
   await ben.next((frame) => frame.event === "presence" && frame.members.some((member: Frame) => member.id === 1 && member.channelId === lobby.id));
 
-  // The media token opens LiveKit's signalling socket through the proxy.
-  const signal = new WebSocket(`${client.replace("https", "wss")}/rtc?access_token=${joined.token}&protocol=16&auto_subscribe=1&sdk=js&version=2.0.0`, { rejectUnauthorized: false });
-  const first = await new Promise<Buffer>((resolve, reject) => {
-    signal.once("message", (data) => resolve(data as Buffer));
-    signal.once("error", reject);
-    signal.once("unexpected-response", (_request, response) => reject(new Error(`LiveKit answered ${response.statusCode}`)));
-  });
-  assert.ok(first.length > 20, "LiveKit sent its join response");
-  assert.ok(first.includes(lobby.id), "for the channel's room");
-  signal.close();
-
-  // A made-up token is refused by LiveKit itself.
-  const refused = await new Promise<number>((resolve) => {
-    const fake = new WebSocket(`${client.replace("https", "wss")}/rtc?access_token=nope`, { rejectUnauthorized: false });
-    fake.once("unexpected-response", (_request, response) => resolve(response.statusCode ?? 0));
-    fake.once("open", () => resolve(101));
-    fake.once("error", () => resolve(0));
-  });
-  assert.equal(refused, 401);
-
+  assert.equal(joined.token, undefined);
+  await ana.next((frame) => frame.event === "voice.grant" && frame.epoch === 1 && frame.microphone);
   const plain = await ben.ask({ op: "text.send", channelId: lobby.id, body: "anyone on?" });
   assert.deepEqual([plain.ok, plain.error], [false, "invalid"]);
   const sent = await ben.say(lobby.id);
@@ -181,12 +183,11 @@ test("two people connect, join a channel, reach LiveKit through /rtc and chat", 
   assert.deepEqual([denied.ok, denied.error], [false, "forbidden"]);
   // A normal close ends the session: the token opens nothing any more.
   const closed = new Promise((done) => ana.socket.once("close", done));
-  ana.socket.close();
+  ana.socket.stdin.end();
   await closed;
   await new Promise((done) => setTimeout(done, 50));
-  const reuse = new WebSocket(`${client.replace("https", "wss")}/api/ws?token=${ana.token}`, { rejectUnauthorized: false });
-  assert.equal(await new Promise((done) => reuse.once("close", done)), 4003);
-  ben.socket.close();
+  assert.throws(() => app.hub.sessionConnection(ana.token));
+  ben.socket.stdin.end();
 });
 
 test("a channel file uploads and downloads over HTTP with a session, and the ping is measured", { skip }, async () => {
@@ -222,7 +223,7 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
   assert.equal(noSession.status, 401);
   await noSession.arrayBuffer();
 
-  // The WebSocket ping gives client info its ping.
+  // The QUIC round trip gives client info its ping.
   let info: Frame = {};
   for (let attempt = 0; attempt < 40 && typeof info.ping !== "number"; attempt += 1) {
     await new Promise((done) => setTimeout(done, 50));
@@ -282,9 +283,39 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
   });
   assert.equal(noKind.status, 400);
   await noKind.arrayBuffer();
-  ana.socket.close();
-  ben.socket.close();
+  ana.socket.stdin.end();
+  ben.socket.stdin.end();
 });
+
+test("the relay outlives malformed commands and lone surrogates, and a burst of requests is slowed, not dropped", { skip }, async () => {
+  const ana = await connect({ id: 1, name: "ana" });
+  const lobby = ana.hello.channels[0].id;
+  // A long name cut across an emoji used to leave half of it, which the relay refused, taking everyone down.
+  const name = "a".repeat(117) + "😀😀😀" + ".txt";
+  const upload = await request(`${client}/api/files?token=${ana.token}&channel=${lobby}&name=${encodeURIComponent(name)}`, {
+    method: "POST", body: "x", headers: { "Content-Length": "1", "Content-Type": "application/octet-stream" }, dispatcher: insecure,
+  });
+  assert.equal(upload.status, 200, await upload.text());
+  const listed = await ana.ask({ op: "files.list", channelId: lobby });
+  assert.equal(listed.files[0].name, "a".repeat(116) + ".txt");
+  assert.equal(listed.files[0].name.isWellFormed(), true);
+
+  // Lines the relay can't use are logged and skipped; sessions carry on.
+  const relay = (app.voice as unknown as { child: { stdin: NodeJS.WritableStream } }).child;
+  relay.stdin.write("not json\n");
+  relay.stdin.write(`{"op":"deliver","session":"x","text":false,"record":{"bad":"\\ud83d"}}\n`);
+  relay.stdin.write(`{"op":"issue","ticket":"short","grant":{}}\n`);
+  assert.equal((await ana.ask({ op: "e2ee.keys", channelId: lobby })).ok, true);
+  assert.equal(app.voice.state, "running");
+
+  const replies = await Promise.all(Array.from({ length: 100 }, () => ana.ask({ op: "e2ee.keys", channelId: lobby })));
+  assert.ok(replies.some((reply) => reply.error === "busy"), "some requests are refused as busy");
+  assert.ok(replies.some((reply) => reply.ok === true));
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal((await ana.ask({ op: "e2ee.keys", channelId: lobby })).ok, true, "the connection survives");
+  ana.socket.stdin.end();
+});
+
 
 test("the panel needs the setup code, then starts and stops voice and manages the server", { skip }, async () => {
   assert.deepEqual((await call(`${panel}/api/state`)).body, { setup: true, signedIn: false, version: (await call(`${client}/api/info`)).body.version });
@@ -375,7 +406,7 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   const saved = await call(`${panel}/api/settings`, { method: "PUT", body: { maxUsers: 10, serverPassword: "hunter22" }, cookie });
   assert.deepEqual([saved.body.restartNeeded, saved.body.settings.maxUsers, saved.body.settings.hasServerPassword], [false, 10, true]);
   assert.equal(JSON.stringify(saved.body).includes("scrypt"), false, "hashes never leave the server");
-  const locked = await call(`${client}/api/session`, { body: { pass: issuer.pass(serverId, { id: 3, name: "cy" }) } });
+  const locked = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(3).deviceId, pass: issuer.pass(serverId, { id: 3, name: "cy" }) } });
   assert.deepEqual([locked.status, locked.body.error], [403, "password_required"]);
   const ports = await call(`${panel}/api/settings`, { method: "PUT", body: { clientPort: 70000 }, cookie });
   assert.equal(ports.status, 400);

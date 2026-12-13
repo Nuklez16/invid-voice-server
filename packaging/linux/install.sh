@@ -36,7 +36,7 @@ install -d -m 0750 -o "$SERVICE" -g "$SERVICE" "$DATA"
 rm -rf "$PREFIX.new"
 install -d -m 0755 "$PREFIX.new"
 cp -R "$here/app" "$here/node" "$here/invid-voice" "$here/uninstall.sh" "$here/VERSION" "$PREFIX.new/"
-chmod 0755 "$PREFIX.new/invid-voice" "$PREFIX.new/uninstall.sh" "$PREFIX.new/node/bin/node" "$PREFIX.new/app/bin/livekit-server"
+chmod 0755 "$PREFIX.new/invid-voice" "$PREFIX.new/uninstall.sh" "$PREFIX.new/node/bin/node" "$PREFIX.new/app/bin/invid-relay"
 rm -rf "$PREFIX.old"
 [ -d "$PREFIX" ] && mv "$PREFIX" "$PREFIX.old"
 mv "$PREFIX.new" "$PREFIX"
@@ -71,8 +71,7 @@ if [ "$updating" = no ]; then
   echo
   echo "Open these ports in your firewall:"
   echo "  9987/tcp  the app connects here"
-  echo "  7882/udp  voice and screen sharing"
-  echo "  7881/tcp  fallback when UDP is blocked"
+  echo "  9987/udp  QUIC for control, text, voice and screen sharing"
 fi
 echo
 echo "Logs: journalctl -u $SERVICE -f"

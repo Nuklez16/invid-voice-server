@@ -121,6 +121,9 @@ export interface Member {
 
 /** Text sealed by the app (docs/e2ee.md): the server stores it and cannot read it. */
 export interface Sealed {
+  v?: 2;
+  generation?: string;
+  mls?: string;
   epoch: number;
   device: string;
   iv: string;
@@ -281,12 +284,11 @@ export const DEFAULT_SETTINGS = {
   acmeEmail: "",
   certFile: "",
   keyFile: "",
-  /** The address media is advertised on; empty lets LiveKit discover it. */
+  /** Optional public address for the self-signed certificate. */
   publicIp: "",
-  rtcUdpPort: "7882",
-  rtcTcpPort: "7881",
   /** Whether the voice service should be running; survives a restart. */
   voiceEnabled: "1",
+  voiceFrameMs: "10",
   /** The largest file a channel accepts, in MB; 0 turns file transfer off. */
   maxFileMb: "100",
   /** How much all channel files and chat attachments together may take, in MB. */
@@ -1033,7 +1035,7 @@ export class Store {
         message.replyTo = {
           id: message.replyTo.id,
           author: { id: Number(row.author_id), username: String(row.username) },
-          body: deleted ? "" : String(row.body).slice(0, REPLY_PREVIEW),
+          body: deleted ? "" : Array.from(String(row.body).toWellFormed()).slice(0, REPLY_PREVIEW).join(""),
           sealed: deleted ? null : parseSealed(row.sealed),
           deleted,
           attachments: deleted ? 0 : counts.get(message.replyTo.id) ?? 0,

@@ -2,7 +2,7 @@
   "name": "invid-voice-server",
   "private": true,
   "version": "0.4.0",
-  "description": "Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing on LiveKit.",
+  "description": "Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing over QUIC.",
   "type": "module",
   "license": "UNLICENSED",
   "engines": {
@@ -14,19 +14,17 @@
     "dev:panel": "vite --config panel/vite.config.ts",
     "build:panel": "vite build --config panel/vite.config.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p panel",
+    "pretest": "cargo build --locked --manifest-path native/Cargo.toml --target-dir native/target --example peer",
     "test": "node --test --test-force-exit 'test/*.test.ts'",
-    "fetch:livekit": "node packaging/fetch.ts livekit",
+    "build:relay": "node packaging/relay.ts",
     "package": "npm run build:panel && node packaging/build.ts"
   },
   "dependencies": {
     "@peculiar/x509": "^1.14.0",
-    "acme-client": "^5.4.0",
-    "livekit-server-sdk": "^2.20.2",
-    "ws": "^8.23.2"
+    "acme-client": "^5.4.0"
   },
   "devDependencies": {
     "@types/node": "^24",
-    "@types/ws": "^8",
     "preact": "^11.3.0",
     "typescript": "~6.0.3",
     "undici": "^8.14.1",

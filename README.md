@@ -1,6 +1,6 @@
 # Invid Voice Server
 
-A self-hosted voice server for [Invid Desktop](https://invid.au): channels that live on your server, low-latency Opus voice, a text chat with every channel, screen sharing up to 1080p and a web panel to run it. Media runs on [LiveKit](https://livekit.io), which the server starts and supervises for you.
+A self-hosted voice server for [Invid Desktop](https://invid.au). Node manages channels, encrypted history, permissions and the web panel. A Rust relay handles QUIC streams and encrypted media. Protocol 2 requires a coordinated desktop upgrade. Development only until the hybrid MLS implementation has passed independent review.
 
 People connect from Invid Desktop under **Connections**, then **Connect**. They appear under their Invid account name: the app shows the server a short-lived pass signed by Invid.au, so nobody can pose as someone else and your server never sees their Invid session.
 
@@ -32,18 +32,17 @@ Open these ports to the internet:
 | Port | Use |
 | --- | --- |
 | 9987/tcp | The app connects here (TLS) |
-| 7882/udp | Voice and screen sharing |
-| 7881/tcp | Media fallback when UDP is blocked |
+| 9987/udp | QUIC control, text, voice and screen sharing |
 
 See the [operating guide](docs/operating.md) for domains and certificates, updates, backups and troubleshooting.
 
 ## Development
 
-Needs Node.js 24 or newer. The server runs its TypeScript directly; there is no build step for it.
+Development requires Node.js 24 or newer, a Rust toolchain with Cargo, CMake and a C compiler.
 
 ```sh
 npm ci
-npm run fetch:livekit        # livekit-server for this machine, into bin/
+npm run build:relay          # builds the pinned Rust relay into bin/
 npm run build:panel
 npm run dev                  # data in ./.data, panel on http://127.0.0.1:9988
 npm test
@@ -65,12 +64,14 @@ src/
   store.ts         SQLite: settings, channels, categories, text, members, roles, bans, keys, audit log
   auth.ts          Voice pass verification, password hashing, permissions
   hub.ts           Live state and every action: sessions, presence, text, admin
-  livekit.ts       Starts and watches livekit-server; join tokens; room control
+  nativeRelay.ts   Supervises the relay and binds device sessions
+  nativeRooms.ts   Coordinates MLS rosters and media permissions
+native/            Rust QUIC relay
   clientServer.ts  The app's port: /api/info, /api/session, /api/ws, /rtc proxy
   panelServer.ts   The web panel's API and static files
   tls.ts           Self-signed, Let's Encrypt or supplied certificate
 panel/             Web panel (Preact + Vite)
 packaging/         Package builder, pinned downloads, installer scripts, tray script and icons
-test/              node --test; server.test.ts runs against a real livekit-server
+test/              Node fixtures including the QUIC peer in native/examples/
 docs/protocol.md   What the app and server say to each other
 ```

@@ -1,8 +1,10 @@
 # End-to-end encryption
 
+Protocol 2 retains the device identities, signatures, key wraps, files and text archive described below. The v1 voice protocol is historical. [Native communications](native-communications.md) supersedes its media sections and defines the live text group and archive envelope.
+
 Voice, text and attachments are encrypted end to end by the apps. The server relays and stores ciphertext and the public keys and wrapped keys needed to read it; it never holds a key that decrypts content. There is no unencrypted mode: an app that cannot encrypt does not send.
 
-This is Invid's own group key scheme ("Invid E2EE v1"). It is built from standard primitives but it is **not** MLS, and voice uses LiveKit's frame encryption, **not** SFrame. Both are planned for the native engine.
+Invid E2EE v1 supplies durable archive and file keys. Protocol 2 uses MLS for live groups and SFrame for media.
 
 | | |
 | --- | --- |
@@ -32,6 +34,8 @@ A **device bundle**:
 
 Apps check every bundle's signature, and **pin** each person's devices the first time they see them (trust on first use). A new or changed device for someone already pinned is shown in the server log and in that person's Client info, where both people can compare a **security code**: the first 30 bytes of SHA-384 over that person's device public keys (sorted by `deviceId`, each `ed25519 ‖ x25519 ‖ mlkem`), shown as 12 groups of 5 digits (each group: 20 bits as a number mod 100000). Binding devices to Invid accounts with a signature from Invid.au is planned; until then the server could add a device for someone, which the pinning and security codes reveal.
 
+The native server rejects changes to any of the three registered public keys for a device ID. Desktop keeps original pins and stores explicit security code confirmations per local account and server. A changed verified set requires renewed comparison. An invalid signature from a known device fails closed. An unavailable historical key can leave a readable archive with an unverified sender warning. Only authenticated live text can trigger message notifications.
+
 ## Epochs and keys
 
 Keys belong to a **scope** and a channel: `text` (one per channel, for messages, attachments and channel files) or `voice` (one per voice channel, for its media). Each scope has numbered **epochs**, starting at 1. An epoch has a random 32-byte **epoch secret**, from which the keys are derived:
@@ -40,7 +44,7 @@ Keys belong to a **scope** and a channel: `text` (one per channel, for messages,
 
 | Purpose | Scope | Used for |
 | --- | --- | --- |
-| `voice` | voice | LiveKit frame encryption (AES-256-GCM, 256-bit key) |
+| `voice` | legacy voice | Retired in protocol 2 |
 | `text` | text | Message bodies and their attachment keys |
 | `files` | text | Channel file names and file keys |
 
@@ -80,7 +84,7 @@ Apps accept a commit only if the signature verifies against a pinned device of s
 - **Unresponsive devices.** A device asked with `e2ee.rekey` that is still connected but has not committed the epoch within 10 seconds (voice) or 30 seconds (text) is passed over: the server asks the next candidate, and after every one has been tried, starts over. A late commit from a device passed over is still taken for text (the first commit of an epoch wins) and refused as `stale` for voice.
 - **Newcomers to text.** A device with no wrap for some epochs asks with `e2ee.keys`; the server sends `e2ee.need` to online devices holding those epochs, and the first to answer shares them (commit with the same `epoch`, one wrap). Until then the app shows "Waiting for a member to share the keys".
 - **First message.** A channel with no text epoch gets epoch 1 from whoever sends first.
-- **Voice.** Whenever the people in a voice channel change, the server sends `e2ee.rekey` to one device in the channel (the one there longest), which commits a new voice epoch wrapped for every device in the channel. Voice epochs are not stored: they live in memory and are gone when the channel empties (forward secrecy for voice). The LiveKit key index is `epoch % 16`; apps keep the previous key briefly so frames in flight still decrypt.
+- **Voice.** The hub refuses v1 voice commits. A new MLS group replaces the prior group on membership changes.
 
 ## Messages
 
@@ -160,4 +164,4 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 
 ## Local storage
 
-Device private keys are kept in IndexedDB, encrypted with AES-256-GCM under a non-extractable WebCrypto key stored beside them, so the raw keys never sit in storage as plain bytes. Epoch secrets are kept the same way so history stays readable offline. Binding this to the Windows account (DPAPI) is planned.
+Windows desktop stores a current-user DPAPI credential in encrypted IndexedDB. Device key generation, signing, hybrid decapsulation and MLS credential use run in Rust. Legacy identities are imported once and checked against the signed public bundle before storage changes. The WebView can request device operations and sees derived wrapping keys and decrypted text. Epoch secrets retain the existing AES-GCM protection under a non-extractable WebCrypto key. A database backup alone cannot restore a Windows device identity to a different profile.

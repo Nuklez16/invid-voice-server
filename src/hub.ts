@@ -1,7 +1,7 @@
 // The server's live state and every action on it: who is connected (one
 // person may be on several devices), which channel they sit in, text, roles
-// and permissions, and the admin actions. The app reaches it over a WebSocket
-// (clientServer.ts) and the web panel calls the same methods (panelServer.ts),
+// and permissions, and the admin actions. The app reaches it over QUIC
+// (nativeRelay.ts) and the web panel calls the same methods (panelServer.ts),
 // so both follow one set of rules.
 
 import { once } from "node:events";
@@ -11,11 +11,12 @@ import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { can, checkPassword, randomToken, type Action, type Identity } from "./auth.ts";
 import { log } from "./log.ts";
-import type { Grant, Voice, VoiceState } from "./livekit.ts";
+export type VoiceState = "running" | "stopped" | "starting" | "failed";
 import { commitSignedBytes, META_CT_MAX, parseBundle, parseCommit, parseSealed, SEALED_CT_MAX, verifySignature } from "./e2ee.ts";
 import { createHistoryDevice, historyShare, unwrapSecret, type HistoryKeys } from "./history.ts";
 import { EMOJI_NAME, ICON_MAX_BYTES, ICON_TYPES, MEDIA_TYPES, sniff, SNIFF_BYTES, type MediaKind } from "./media.ts";
 import { Access, ALL, CHANNEL_KEYS, expandChannel, has, PERMISSION_KEYS, type ChannelKey, type Role } from "./permissions.ts";
+import type { NativeRelay } from "./nativeRelay.ts";
 import { Refusal, refuse } from "./refusal.ts";
 import {
   ADMIN_ROLE, BITRATES, CHANNEL_KINDS, EVERYONE_ROLE, randomId,
@@ -25,9 +26,9 @@ import {
 
 export { Refusal } from "./refusal.ts";
 
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 /**
- * A session lives this long without a connection: to open the WebSocket
+ * A session lives this long without a connection: to open the QUIC streams
  * after POST /api/session, and to reconnect after a dropped one. While a
  * connection is open it does not expire; a normal close or a takeover ends it.
  */
@@ -44,10 +45,6 @@ const CONNECTIONS_MAX = 2 * LIVE_DEVICES_MAX;
 export const DEVICE_EXPIRY_MS = 90 * 24 * 60 * 60_000;
 /** How often devices are checked for expiry (and once at startup). */
 const DEVICE_SWEEP_MS = 24 * 60 * 60_000;
-/** How long to let changes to a voice channel settle before asking for a new voice key. */
-const VOICE_REKEY_MS = 300;
-/** A device asked for a voice key that has not committed it by then is passed over for the next. */
-export const VOICE_ASK_MS = 10_000;
 /** A device asked for a text rekey that has not committed it by then is passed over for the next. */
 export const TEXT_ASK_MS = 30_000;
 /** `e2ee.need` is sent at most this often for one device in one channel. */
@@ -132,7 +129,7 @@ const THREAD_SWEEP_MS = 24 * 60 * 60_000;
 /** One emoji character (with its modifiers and joiners), or a server emoji by name. */
 const STANDARD_EMOJI = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[#*0-9]️?⃣)[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}‍️⃣]*$/u;
 
-/** What the hub needs from a WebSocket; tests pass a plain object. */
+/** What the hub needs from the relay; tests pass a plain object. */
 export interface Socket {
   send(data: string): void;
   close(code?: number, reason?: string): void;
@@ -172,7 +169,7 @@ export interface Connection {
   /** When the person entered their current voice channel. */
   channelAt: number;
   /** What this connection was last sent, so changes are sent only when something differs. */
-  seen: { channels: string; categories: string; permissions: string; me: string; grant: string };
+  seen: { channels: string; categories: string; permissions: string; me: string };
 }
 
 /** An app's own account of its voice connection. Reported, not measured here. */
@@ -254,10 +251,12 @@ const count = (value: unknown, max: number): number => {
 function fileName(value: unknown): string {
   const base = String(value ?? "").replace(/[\u0000-\u001f\u007f"<>|*?:]/g, "").split(/[\\/]/).pop()!.trim().replace(/^\.+/, "");
   if (!base) refuse("invalid", "The file needs a name.");
-  if (base.length <= FILE_NAME_MAX) return base;
-  const dot = base.lastIndexOf(".");
-  const extension = dot > 0 && base.length - dot <= 12 ? base.slice(dot) : "";
-  return base.slice(0, FILE_NAME_MAX - extension.length) + extension;
+  // Cut by code point: half an emoji is not text, and the relay refuses it.
+  const points = Array.from(base.toWellFormed());
+  if (points.length <= FILE_NAME_MAX) return points.join("");
+  const dot = points.lastIndexOf(".");
+  const extension = dot > 0 && points.length - dot <= 12 ? points.slice(dot) : [];
+  return [...points.slice(0, FILE_NAME_MAX - extension.length), ...extension].join("");
 }
 
 function bitrate(value: unknown): number {
@@ -322,19 +321,6 @@ export function parseMentions(value: unknown): Mentions | null {
 
 type Payload = Record<string, unknown>;
 
-/** A voice channel's key state. Voice epochs are never stored: they go when the channel empties. */
-interface VoiceKeys {
-  epoch: number;
-  /** The device asked to commit `epoch + 1`, until it does. */
-  asked: string | null;
-  /** Devices asked for this round of `epoch + 1`, so an unresponsive one is passed over. */
-  tried: Set<string>;
-  /** The settling delay before asking. */
-  timer?: NodeJS.Timeout;
-  /** Passes over `asked` if it has not committed in VOICE_ASK_MS. */
-  askTimer?: NodeJS.Timeout;
-}
-
 /** A text rekey owed after a ban, kick, device removal or a change in who can view a channel. */
 interface TextRekey {
   epoch: number;
@@ -365,12 +351,10 @@ function nextCandidate(candidates: string[], tried: Set<string>): string | null 
 export class Hub {
   /** Everyone connected, by person, each with their connections (oldest first). */
   readonly online = new Map<number, Connection[]>();
-  private readonly sessions = new Map<string, { memberId: number; expiresAt: number }>();
-  /** How long voice channel changes settle before a rekey; tests shorten it. */
-  voiceRekeyMs = VOICE_REKEY_MS;
+  native?: NativeRelay;
+  private readonly sessions = new Map<string, { memberId: number; expiresAt: number; nativeDevice: string | null }>();
   /** Channel and category changes one person may make at once; tests that make many raise it. */
   adminBurst = ADMIN_BURST;
-  private readonly voiceKeys = new Map<string, VoiceKeys>();
   /** Text rekeys asked for, by channel. */
   private readonly textRekeys = new Map<string, TextRekey>();
   /**
@@ -399,7 +383,8 @@ export class Hub {
   /** When each person last posted in each channel, for slow mode. */
   private readonly lastPost = new Map<string, number>();
   private readonly store: Store;
-  private readonly voice: Voice;
+  private readonly frameMs: number;
+  private voiceState: VoiceState = "stopped";
   private readonly version: string;
   /** Where channel files are kept; file transfer is off without it. */
   private readonly filesDir: string | undefined;
@@ -407,9 +392,9 @@ export class Hub {
   private incoming = 0;
   private accessCache?: { rev: number; access: Access };
 
-  constructor(store: Store, voice: Voice, version: string, filesDir?: string) {
+  constructor(store: Store, version: string, filesDir?: string) {
     this.store = store;
-    this.voice = voice;
+    this.frameMs = store.setting("voiceFrameMs") === "5" ? 5 : 10;
     this.version = version;
     this.filesDir = filesDir;
     if (filesDir) mkdirSync(filesDir, { recursive: true });
@@ -600,6 +585,7 @@ export class Hub {
   }
 
   private broadcastPresence(): void {
+    this.native?.refresh();
     this.broadcast("presence", { members: this.presence() });
   }
 
@@ -651,7 +637,33 @@ export class Hub {
   }
 
   /** What the voice service should let a connection in a channel publish. */
-  private grantFor(member: Member, channel: Channel): Grant {
+  nativeParticipant(connection: Connection, textChannel?: string) {
+    const id = textChannel ?? connection.channelId;
+    if (!this.linked(connection) || !id || !connection.deviceId) return;
+    const channel = this.store.channel(id);
+    const device = this.store.device(connection.deviceId);
+    const user = connection.member.id;
+    if (device?.userId !== user || !channel || !this.canView(user, id)) return;
+    if (textChannel) return { user, channelId: id, signingKey: device.bundle.ed25519, frameMs: this.frameMs, bitrate: 0, microphone: false, screenshare: false };
+    if (channel.kind !== "voice" ||
+        !this.canIn(user, channel.id, "voice.connect")) return;
+    const grant = this.grantFor(connection.member, channel);
+    return { user, channelId: channel.id, signingKey: device.bundle.ed25519, frameMs: this.frameMs, bitrate: channel.bitrate,
+      microphone: grant.microphone && !connection.muted && !connection.deafened, screenshare: grant.screenshare };
+  }
+
+  /** Release only the affected voice seats. Keep chat and other sessions alive. */
+  endFailedVoice(connections: Connection[]): void {
+    for (const connection of connections) {
+      if (!this.linked(connection) || !connection.channelId) continue;
+      connection.channelId = null;
+      this.seats.delete(connection.member.id);
+      this.tell(connection, "moved", { channelId: null, reason: "Voice encryption could not be confirmed. Check device security codes and rejoin." });
+    }
+    this.broadcastPresence();
+  }
+
+  private grantFor(member: Member, channel: Channel) {
     const allowed = !member.serverMuted;
     return {
       microphone: allowed && this.canIn(member.id, channel.id, "voice.speak"),
@@ -705,20 +717,13 @@ export class Hub {
       const id = connection.member.id;
       if (!this.canView(id, channel.id) || !this.canIn(id, channel.id, "voice.connect")) {
         connection.channelId = null;
-        void this.voice.remove(channel.id, id);
-        this.scheduleVoiceRekey(channel.id);
-        this.tell(connection, "moved", { channelId: null, token: null, reason: `You can no longer be in ${channel.name}.` });
+        this.tell(connection, "moved", { channelId: null, reason: `You can no longer be in ${channel.name}.` });
         moved = true;
         continue;
       }
-      const grant = this.grantFor(connection.member, channel);
-      const grantKey = JSON.stringify(grant);
-      if (grantKey !== connection.seen.grant) {
-        connection.seen.grant = grantKey;
-        void this.voice.setCanPublish(channel, id, grant);
-      }
     }
     if (moved) this.broadcastPresence();
+    else this.native?.refresh();
   }
 
   /** Who can view each channel with text keys, to see whose recipients change. */
@@ -816,7 +821,7 @@ export class Hub {
   // Sessions
 
   /** Opens a session for someone whose voice pass checked out. */
-  createSession(identity: Identity, password: unknown): { token: string; expiresAt: number } {
+  createSession(identity: Identity, password: unknown, nativeDevice: string | null = null): { token: string; expiresAt: number } {
     const ban = this.store.banFor(identity.id);
     if (ban) refuse("banned", ban.reason ? `You are banned from this server: ${ban.reason}` : "You are banned from this server.");
     const required = this.store.setting("serverPassword");
@@ -833,7 +838,7 @@ export class Hub {
     this.sweepSessions(now);
     const token = randomToken();
     const expiresAt = now + SESSION_GRACE_MS;
-    this.sessions.set(token, { memberId: identity.id, expiresAt });
+    this.sessions.set(token, { memberId: identity.id, expiresAt, nativeDevice });
     return { token, expiresAt };
   }
 
@@ -856,16 +861,14 @@ export class Hub {
     if (previous.channelId) {
       // The newcomer may take the seat back even if the channel filled meanwhile.
       this.seats.set(previous.member.id, { channelId: previous.channelId, until: Date.now() + SESSION_GRACE_MS, token });
-      void this.voice.remove(previous.channelId, previous.member.id);
-      this.scheduleVoiceRekey(previous.channelId);
       previous.channelId = null;
     }
   }
 
-  /** Binds a WebSocket to a session. Null when the token is unknown or spent. */
-  attach(token: unknown, socket: Socket): Connection | null {
+  /** Binds the matching transport to a session. Null when the token is unknown or spent. */
+  attach(token: unknown, socket: Socket, nativeDevice: string | null = null): Connection | null {
     const session = typeof token === "string" ? this.sessions.get(token) : undefined;
-    if (!session || session.expiresAt < Date.now()) return null;
+    if (!session || session.nativeDevice !== nativeDevice || session.expiresAt < Date.now()) return null;
     const member = this.store.member(session.memberId);
     if (!member || this.store.banFor(member.id)) return null;
 
@@ -881,7 +884,7 @@ export class Hub {
     const connection: Connection = {
       member, socket, channelId: null, muted: false, deafened: false,
       connectedAt: now, activeAt: now, ping: null, stats: null, away: false, awayMessage: "", typedAt: 0, reacted: [],
-      token: token as string, deviceId: null, channelAt: 0, seen: { channels: "", categories: "", permissions: "", me: "", grant: "" },
+      token: token as string, deviceId: null, channelAt: 0, seen: { channels: "", categories: "", permissions: "", me: "" },
     };
     this.online.set(member.id, [...this.connectionsOf(member.id), connection]);
     // Back after a kick: a recipient of new text keys again.
@@ -891,7 +894,7 @@ export class Hub {
     const permissions = this.channelPermissionsFor(member.id);
     const me = this.me(member);
     connection.seen = {
-      channels: JSON.stringify(channels), categories: JSON.stringify(categories), permissions: JSON.stringify(permissions), me: JSON.stringify(me), grant: "",
+      channels: JSON.stringify(channels), categories: JSON.stringify(categories), permissions: JSON.stringify(permissions), me: JSON.stringify(me),
     };
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
@@ -901,7 +904,7 @@ export class Hub {
       channels,
       categories,
       members: this.presence(),
-      voice: this.voice.state,
+      voice: this.voiceState,
       limits: {
         message: MESSAGE_MAX,
         bitrate: BITRATES,
@@ -926,7 +929,7 @@ export class Hub {
   }
 
   /**
-   * A connection closed with WebSocket close `code`. A normal close ends its
+   * A connection closed with internal close `code`. A normal close ends its
    * session; a dropped one leaves the session for SESSION_GRACE_MS so the app
    * can reconnect with it.
    */
@@ -947,10 +950,6 @@ export class Hub {
         if (connection.channelId) this.seats.set(connection.member.id, { channelId: connection.channelId, until: session.expiresAt, token: connection.token });
       }
     }
-    if (connection.channelId) {
-      void this.voice.remove(connection.channelId, connection.member.id);
-      this.scheduleVoiceRekey(connection.channelId);
-    }
     this.dispatchTextRekeys();
     this.broadcastPresence();
     log.info("hub", `${connection.member.username} disconnected`);
@@ -969,20 +968,11 @@ export class Hub {
 
   // Voice
 
-  /** LiveKit reports a media connection: allow it only where we placed them. */
-  mediaJoined(room: string, identity: string): void {
-    if (!this.connectionsOf(Number(identity)).some((connection) => connection.channelId === room)) void this.voice.remove(room, identity);
-  }
-
   voiceChanged(state: VoiceState): void {
+    this.voiceState = state;
     if (state !== "running") {
       for (const connection of this.connections()) connection.channelId = null;
       this.seats.clear();
-      for (const keys of this.voiceKeys.values()) {
-        clearTimeout(keys.timer);
-        clearTimeout(keys.askTimer);
-      }
-      this.voiceKeys.clear();
     }
     this.broadcast("voice", { voice: state });
     this.broadcastPresence();
@@ -992,46 +982,22 @@ export class Hub {
    * Puts a connection in a voice channel. A person is in voice on one device
    * at a time: their other connection in voice gets `voice.elsewhere` and leaves.
    */
-  private async place(connection: Connection, channel: Channel | Thread): Promise<string> {
-    if (channel.kind !== "voice") return refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
-    if (this.voice.state !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
+  private place(connection: Connection, channel: Channel | Thread): void {
+    if (channel.kind !== "voice") refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
+    if (this.voiceState !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
+    if (!connection.deviceId) refuse("invalid", "Register this device first.");
+    const wait = this.native?.voiceCooldown(connection.deviceId) ?? 0;
+    if (wait) refuse("busy", `Voice encryption recently failed on this device. Try again in ${wait} s.`, { retryAfter: wait });
     const memberId = connection.member.id;
-    const previous = connection.channelId;
-    const previousAt = connection.channelAt;
-    // Counted in the new channel while the token is made, so two joins at once
-    // can't both take its last seat. Should that fail, they go back to where
-    // they still are in LiveKit, even if that channel filled meanwhile and is
-    // now one over: rare, as it takes voice failing, and nobody is put out.
+    if (connection.channelId !== channel.id) connection.channelAt = Date.now();
     connection.channelId = channel.id;
-    if (previous !== channel.id) connection.channelAt = Date.now();
-    const grant = this.grantFor(connection.member, channel);
-    let token: string;
-    try {
-      token = await this.voice.joinToken(channel, connection.member, grant);
-    } catch (error) {
-      connection.channelId = previous;
-      connection.channelAt = previousAt;
-      log.error("hub", `Could not open ${channel.name}: ${(error as Error).message}`);
-      return refuse("voice_offline", "Voice is offline on this server right now.");
-    }
-    connection.seen.grant = JSON.stringify(grant);
     this.seats.delete(memberId);
     for (const other of this.connectionsOf(memberId)) {
       if (other === connection || !other.channelId) continue;
-      const room = other.channelId;
       other.channelId = null;
       this.tell(other, "voice.elsewhere", { channelId: channel.id });
-      // In the same room LiveKit replaces the older participant with this identity by itself.
-      if (room !== channel.id) void this.voice.remove(room, memberId);
-      this.scheduleVoiceRekey(room);
     }
-    if (previous && previous !== channel.id) {
-      void this.voice.remove(previous, memberId);
-      this.scheduleVoiceRekey(previous);
-    }
-    if (previous !== channel.id) this.scheduleVoiceRekey(channel.id);
     this.broadcastPresence();
-    return token;
   }
 
   // Requests from the app
@@ -1078,16 +1044,12 @@ export class Hub {
         const channel = this.visibleOr404(memberId, request.channelId);
         this.requireIn(memberId, channel.id, "voice.connect", `You can't join ${channel.name}.`);
         if (channel.kind === "voice" && this.isFull(channel, memberId) && !can(actor.permissions, "channel.manage")) refuse("full", "This channel is full.");
-        return { channelId: channel.id, token: await this.place(connection, channel) };
+        this.place(connection, channel);
+        return { channelId: channel.id };
       }
       case "channel.leave": {
-        const previous = connection.channelId;
         connection.channelId = null;
         this.seats.delete(memberId);
-        if (previous) {
-          void this.voice.remove(previous, memberId);
-          this.scheduleVoiceRekey(previous);
-        }
         this.broadcastPresence();
         return {};
       }
@@ -1431,7 +1393,7 @@ export class Hub {
     const mentions = parseMentions(request.mentions);
     this.checkMentions(member, current.channelId, mentions);
     const message = this.store.editMessage(current.id, sealed, mentions)!;
-    this.broadcastIn(message.channelId, "message.updated", { message });
+    this.broadcastIn(message.channelId, "message.updated", { message, edited: true });
     this.notifyMentions(message, member.id, mentions);
     return message;
   }
@@ -1540,6 +1502,8 @@ export class Hub {
     const memberId = connection.member.id;
     const bundle = parseBundle(value, memberId);
     const known = this.store.device(bundle.deviceId);
+    if (this.native && known && (known.bundle.ed25519 !== bundle.ed25519 ||
+        known.bundle.x25519 !== bundle.x25519 || known.bundle.mlkem !== bundle.mlkem)) refuse("forbidden", "The registered device key changed.");
     if (known && known.userId !== memberId) refuse("forbidden", "That device belongs to someone else.");
     if (!known && this.store.devicesOf(memberId).length >= DEVICES_MAX) {
       refuse("full", `A person can have up to ${DEVICES_MAX} devices on this server.`);
@@ -1559,8 +1523,7 @@ export class Hub {
     connection.deviceId = bundle.deviceId;
     this.broadcast("devices", { devices: this.store.deviceBundles() });
     if (holder) this.broadcastPresence();
-    // Someone already in voice now has a device to give the voice key to.
-    if (connection.channelId) this.scheduleVoiceRekey(connection.channelId);
+    else this.native?.refresh();
     this.dispatchTextRekeys();
     // A holder of epochs the history device lacks may have just come online.
     for (const channelId of this.store.epochChannels()) this.needForHistory(channelId);
@@ -1726,7 +1689,12 @@ export class Hub {
     if ((plain !== undefined && plain !== null && plain !== "") || request.sealed === undefined || request.sealed === null) {
       refuse("invalid", "This server only takes encrypted messages.");
     }
-    return this.checkSealed(connection, channelId, parseSealed(request.sealed, SEALED_CT_MAX, "The message"));
+    const sealed = this.checkSealed(connection, channelId, parseSealed(request.sealed, SEALED_CT_MAX, "The message"));
+    if (!this.native) return sealed;
+    if (sealed.device !== connection.deviceId || sealed.epoch !== this.store.latestEpoch(channelId)) {
+      return refuse("invalid", "The message needs the current archive key and registered device.");
+    }
+    return this.native.message(connection, channelId, sealed, request.sealed as Payload);
   }
 
   /** The live connection of each device, by device id (one each: a device's newer connection replaces its older). */
@@ -1760,24 +1728,7 @@ export class Hub {
     const { sig, ...signed } = header;
     if (!verifySignature(sender.bundle.ed25519, commitSignedBytes(signed), sig)) refuse("invalid", "The commit's signature is wrong.");
 
-    if (header.scope === "voice") {
-      if (channel.kind !== "voice") refuse("invalid", "A text channel has no voice key.");
-      if (connection.channelId !== channel.id) refuse("invalid", "Join the channel before giving it a voice key.");
-      const keys = this.voiceKeys.get(channel.id) ?? { epoch: 0, asked: null, tried: new Set<string>() };
-      if (header.epoch !== keys.epoch + 1 || (keys.asked !== null && keys.asked !== header.sender)) {
-        refuse("stale", "Someone else's voice key won. Wait for the server to ask again.");
-      }
-      const present = new Set(this.connections().filter((other) => other.channelId === channel.id && other.deviceId).map((other) => other.deviceId!));
-      if (wraps.some((wrap) => !present.has(wrap.device))) refuse("invalid", "A voice key can only go to devices in the channel.");
-      keys.epoch = header.epoch;
-      keys.asked = null;
-      keys.tried.clear();
-      clearTimeout(keys.askTimer);
-      this.voiceKeys.set(channel.id, keys);
-      this.deliver(header, wraps);
-      return { created: true, stored: wraps.map((wrap) => wrap.device) };
-    }
-
+    if (header.scope !== "text") refuse("invalid", "Voice requires MLS.");
     const eligible = new Set(this.eligibleDevices(channel.id));
     if (wraps.some((wrap) => !eligible.has(wrap.device))) refuse("invalid", "A key can only go to registered devices of people who can see this channel.");
     const latest = this.store.latestEpoch(channel.id);
@@ -1870,50 +1821,6 @@ export class Hub {
     }
   }
 
-  /** The people in a voice channel changed: ask for a new voice key once things settle. */
-  private scheduleVoiceRekey(channelId: string): void {
-    const keys = this.voiceKeys.get(channelId) ?? { epoch: 0, asked: null, tried: new Set<string>() };
-    this.voiceKeys.set(channelId, keys);
-    clearTimeout(keys.timer);
-    clearTimeout(keys.askTimer);
-    keys.timer = setTimeout(() => this.voiceRekey(channelId, true), this.voiceRekeyMs);
-    keys.timer.unref();
-  }
-
-  /**
-   * Asks a device in the channel to commit the next voice epoch for everyone
-   * in it: after a change (`fresh`), the one there longest; when the one asked
-   * has not committed within VOICE_ASK_MS, the next not yet tried, and after
-   * every one has been tried, the first again.
-   */
-  private voiceRekey(channelId: string, fresh: boolean): void {
-    const keys = this.voiceKeys.get(channelId);
-    if (!keys) return;
-    keys.timer = undefined;
-    clearTimeout(keys.askTimer);
-    keys.askTimer = undefined;
-    if (fresh) keys.tried.clear();
-    const inside = this.connections().filter((connection) => connection.channelId === channelId).sort((left, right) => left.channelAt - right.channelAt);
-    if (inside.length === 0) {
-      // Nobody left: the voice key is forgotten (forward secrecy for voice).
-      this.voiceKeys.delete(channelId);
-      return;
-    }
-    const devices = inside.filter((connection) => connection.deviceId);
-    const ids = devices.map((connection) => connection.deviceId!);
-    const chosen = nextCandidate(ids, keys.tried);
-    keys.asked = chosen;
-    if (!chosen) return;
-    keys.tried.add(chosen);
-    this.tell(devices.find((connection) => connection.deviceId === chosen)!, "e2ee.rekey", { scope: "voice", channelId, epoch: keys.epoch + 1, devices: ids });
-    const epoch = keys.epoch;
-    keys.askTimer = setTimeout(() => {
-      if (this.voiceKeys.get(channelId) !== keys || keys.asked !== chosen || keys.epoch !== epoch) return;
-      this.voiceRekey(channelId, false);
-    }, VOICE_ASK_MS);
-    keys.askTimer.unref();
-  }
-
   // Admin actions, shared with the panel
 
   createChannel(actor: Actor, input: Payload): Channel {
@@ -1998,13 +1905,9 @@ export class Hub {
     for (const connection of this.connections()) {
       if (connection.channelId !== channel.id) continue;
       connection.channelId = null;
-      this.tell(connection, "moved", { channelId: null, token: null, reason: "The channel was deleted." });
+      this.tell(connection, "moved", { channelId: null, reason: "The channel was deleted." });
     }
     for (const [memberId, seat] of this.seats) if (seat.channelId === channel.id) this.seats.delete(memberId);
-    clearTimeout(this.voiceKeys.get(channel.id)?.timer);
-    clearTimeout(this.voiceKeys.get(channel.id)?.askTimer);
-    this.voiceKeys.delete(channel.id);
-    await this.voice.closeRoom(channel.id);
     this.syncAccess();
     this.broadcastPresence();
   }
@@ -2276,22 +2179,17 @@ export class Hub {
     const connection = this.mainConnection(member.id) ?? refuse("not_found", `${member.username} is not connected.`);
     this.requireRank(actor, member);
     if (channelId === null || channelId === undefined) {
-      const previous = connection.channelId;
       connection.channelId = null;
       this.seats.delete(member.id);
-      if (previous) {
-        void this.voice.remove(previous, member.id);
-        this.scheduleVoiceRekey(previous);
-      }
-      this.tell(connection, "moved", { channelId: null, token: null, reason: `${actor.name} removed you from the channel.` });
+      this.tell(connection, "moved", { channelId: null, reason: `${actor.name} removed you from the channel.` });
       this.broadcastPresence();
       return;
     }
     const channel = this.channelOr404(channelId);
     if (!this.canView(member.id, channel.id) || !this.canIn(member.id, channel.id, "voice.connect")) refuse("forbidden", `${member.username} can't join ${channel.name}.`);
-    const token = await this.place(connection, channel);
+    this.place(connection, channel);
     this.store.audit(actor.name, "member.move", `${member.username} to ${channel.name}`);
-    this.tell(connection, "moved", { channelId: channel.id, token, reason: `${actor.name} moved you to ${channel.name}.` });
+    this.tell(connection, "moved", { channelId: channel.id, reason: `${actor.name} moved you to ${channel.name}.` });
   }
 
   async serverMute(actor: Actor, userId: unknown, muted: boolean): Promise<void> {

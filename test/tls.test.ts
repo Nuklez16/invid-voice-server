@@ -1,7 +1,7 @@
 // The app's port only speaks TLS 1.3 with the hybrid post-quantum group
 // X25519MLKEM768 (src/tlsPolicy.ts): older or classical-only clients are
 // refused, never downgraded. Boots the whole server like server.test.ts, so
-// it is skipped when the LiveKit binary has not been fetched.
+// it is skipped when the native relay has not been built.
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { connect, type ConnectionOptions } from "node:tls";
 import { App } from "../src/app.ts";
-import { findBinary } from "../src/livekit.ts";
+import { findBinary } from "../src/nativeRelay.ts";
 import { silenceLogs } from "../src/log.ts";
 import { Store } from "../src/store.ts";
 import { startPanelServer } from "../src/panelServer.ts";
@@ -19,7 +19,7 @@ import { makeIssuer, tempDir } from "./helpers.ts";
 
 silenceLogs(true);
 
-const skip = existsSync(findBinary()) ? false : "livekit-server is not in bin/ (npm run fetch:livekit)";
+const skip = existsSync(findBinary()) ? false : "Run npm run build:relay first";
 
 async function freePorts(count: number): Promise<number[]> {
   const servers = await Promise.all(Array.from({ length: count }, () => new Promise<ReturnType<typeof createServer>>((resolve) => {
@@ -37,16 +37,14 @@ let clientPort: number;
 before(async () => {
   if (skip) return;
   const dataDir = tempDir("tls");
-  const [port, panelPort, livekitPort, rtcTcp, rtcUdp] = await freePorts(5);
+  const [port, panelPort] = await freePorts(2);
   clientPort = port;
   const store = new Store(join(dataDir, "voice.db"));
   store.setSetting("clientPort", String(clientPort));
   store.setSetting("panelPort", String(panelPort));
-  store.setSetting("rtcTcpPort", String(rtcTcp));
-  store.setSetting("rtcUdpPort", String(rtcUdp));
   store.setSetting("publicIp", "127.0.0.1");
   store.close();
-  app = new App({ dataDir, keysSource: makeIssuer().keysFile, livekitPort });
+  app = new App({ dataDir, keysSource: makeIssuer().keysFile });
   await app.start();
 });
 
