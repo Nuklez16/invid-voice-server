@@ -10,12 +10,16 @@ The TLS is 1.3 only, with one key exchange group, the hybrid post-quantum `X2551
 
 The desktop checks the HTTPS certificate before pinning the same certificate for QUIC.
 
+QUIC uses the same TLS 1.3 policy with one addition: `TLS_AES_128_GCM_SHA256` is listed last on both sides, because RFC 9001 protects Initial packets with it and rustls refuses QUIC without it. The server's order wins, so a client offering AES-256 or ChaCha20 always negotiates those; the Invid app offers AES-256 first.
+
+**Request budget.** Each QUIC session may send 60 requests at once, refilling 20 a second, on both streams. Past it a request is refused with `busy` and `retryAfter` (seconds) rather than closing the connection. At most 16 hub requests are in flight per session; more are refused the same way.
+
 
 ## Connecting
 
 1. `GET /api/info` returns `{ protocol, serverId, name, passwordRequired, online, maxUsers, version, features }`. See Features.
 2. The app asks Invid.au for a **voice pass** addressed to `serverId` (`POST https://invid.au/mobile/voice/pass`). The pass is an EdDSA JWT valid for 60 seconds with `iss`, `aud`, `sub` (account id), `name`, `avatar`, `iat`, `exp`, `jti`.
-3. `POST /api/session` with `{ protocol: 2, deviceId, pass, password? }` returns `{ ok, protocol, token, expiresAt, ticket, sender, port }`. The HTTP token stays out of QUIC.
+3. `POST /api/session` with `{ protocol: 2, deviceId, pass, password? }` returns `{ ok, protocol, token, expiresAt, ticket, sender, port }`. The HTTP token stays out of QUIC. A wrong `protocol` (409 `protocol`), a bad `deviceId`, or a relay that isn't running (`unavailable`) is refused before the pass is checked, so its single use is not spent.
 4. Present the single-use ticket on QUIC. The first record is `hello`. Sign the challenge and submit `device.register` before other requests.
 
 **Several devices.** One person may be connected from up to **5** devices at once, one connection per device. A connection of the same session (reconnecting), or one that registers a device that already has a connection, replaces that older connection only: it receives `replaced` and close code 4001. A sixth device is refused: its `device.register` fails with `too_many_devices`, and the connection gets a `too_many_devices` event `{ max, message }` and close code 4004. The person is listed once in `presence`, with `devices`, and every connection gets the same text events, read markers and notifications. Voice is on one device at a time (see `voice.elsewhere`).

@@ -12,7 +12,10 @@ use std::{
     collections::HashMap,
     error::Error,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -27,6 +30,37 @@ const MAX_REQUEST: usize = 1024 * 1024;
 // A history page includes both archived and live ciphertext, and quoted replies.
 const MAX_RESPONSE: usize = 16 * MAX_REQUEST;
 const HANDSHAKE: Duration = Duration::from_secs(5);
+// Bytes waiting on one stream. Bounded by size rather than count, so a burst
+// of small events never closes a healthy client while a history page drains.
+const MAX_QUEUED: usize = MAX_RESPONSE + 4 * MAX_REQUEST;
+
+#[derive(Clone)]
+struct Queue {
+    tx: mpsc::UnboundedSender<Bytes>,
+    queued: Arc<AtomicUsize>,
+}
+impl Queue {
+    fn new() -> (Self, mpsc::UnboundedReceiver<Bytes>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                tx,
+                queued: queued.clone(),
+            },
+            rx,
+            queued,
+        )
+    }
+    fn push(&self, bytes: Bytes) -> bool {
+        let n = bytes.len();
+        if self.queued.load(Ordering::Relaxed) + n > MAX_QUEUED {
+            return false;
+        }
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        self.tx.send(bytes).is_ok()
+    }
+}
 
 #[derive(Deserialize)]
 struct Setup {
@@ -60,8 +94,12 @@ enum Command {
     Revoke {
         session: String,
     },
+    // One record for one session, or one copy shared by many (a broadcast).
     Deliver {
-        session: String,
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        sessions: Vec<String>,
         record: Value,
         text: bool,
     },
@@ -97,7 +135,7 @@ impl Budget {
 struct Peer {
     grant: Grant,
     conn: Connection,
-    reliable: [mpsc::Sender<Vec<u8>>; 2],
+    reliable: [Queue; 2],
     budgets: [Budget; 3],
 }
 #[derive(Default)]
@@ -108,8 +146,15 @@ struct Rooms {
 impl Rooms {
     fn revoke(&mut self, id: &str) {
         self.pending.retain(|_, (_, g)| g.session != id);
+        // Removing the peer stops its media and new records at once. Records
+        // already queued (a kick's reason) drain and finish their streams;
+        // the connection closes when they are done or after a short wait.
         if let Some(p) = self.peers.remove(id) {
-            p.conn.close(1u32.into(), b"revoked");
+            let conn = p.conn;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                conn.close(1u32.into(), b"revoked");
+            });
         }
     }
     fn command(&mut self, cmd: Command) -> Result<()> {
@@ -128,13 +173,15 @@ impl Rooms {
             Command::Revoke { session } => self.revoke(&session),
             Command::Deliver {
                 session,
+                sessions,
                 record,
                 text,
             } => {
-                if let Some(p) = self.peers.get(&session) {
-                    let bytes = serde_json::to_vec(&record)?;
-                    if bytes.len() > MAX_RESPONSE
-                        || p.reliable[usize::from(text)].try_send(bytes).is_err()
+                let bytes = Bytes::from(serde_json::to_vec(&record)?);
+                for id in session.iter().chain(&sessions) {
+                    if let Some(p) = self.peers.get(id)
+                        && (bytes.len() > MAX_RESPONSE
+                            || !p.reliable[usize::from(text)].push(bytes.clone()))
                     {
                         p.conn.close(2u32.into(), b"slow consumer");
                     }
@@ -150,6 +197,8 @@ impl Rooms {
                         || p.grant.device != grant.device
                         || p.grant.sender != grant.sender
                     {
+                        let id = id.clone();
+                        self.revoke(&id);
                         return Err("identity changed during session".into());
                     }
                     p.grant = grant;
@@ -231,9 +280,14 @@ impl Rooms {
 
 fn listen(setup: Setup) -> Result<Endpoint> {
     let mut provider = aws::default_provider();
+    // rustls refuses to start a QUIC connection unless the provider lists
+    // TLS13_AES_128_GCM_SHA256, which RFC 9001 uses for Initial packets.
+    // It is listed last and the server's order wins, so any client offering
+    // AES-256 or ChaCha20 (the Invid app offers only AES-256 first) gets those.
     provider.cipher_suites = vec![
         aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
         aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws::cipher_suite::TLS13_AES_128_GCM_SHA256,
     ];
     provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
     let certs = CertificateDer::pem_slice_iter(setup.cert.as_bytes())
@@ -245,6 +299,7 @@ fn listen(setup: Setup) -> Result<Endpoint> {
         .with_single_cert(certs, key)?;
     tls.alpn_protocols = vec![b"invid/2".to_vec()];
     tls.max_early_data_size = 0;
+    tls.ignore_client_order = true;
     // QUIC Initial packets use AES-128 independently of the TLS handshake.
     let initial = aws::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
@@ -281,7 +336,8 @@ fn listen(setup: Setup) -> Result<Endpoint> {
 async fn records(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<Bytes>,
+    queued: Arc<AtomicUsize>,
     events: &mpsc::Sender<Value>,
     id: &str,
     text: bool,
@@ -304,7 +360,11 @@ async fn records(
         while let Some(bytes) = rx.recv().await {
             send.write_u32(bytes.len() as u32).await?;
             send.write_all(&bytes).await?;
+            queued.fetch_sub(bytes.len(), Ordering::Relaxed);
         }
+        // Revoked: let the last records arrive before the connection closes.
+        send.finish()?;
+        let _ = timeout(Duration::from_secs(2), send.stopped()).await;
         Ok(())
     };
     tokio::select! {r=read=>r,r=write=>r}
@@ -314,8 +374,8 @@ async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> R
     let (mut send, mut recv) = timeout(HANDSHAKE, conn.accept_bi()).await??;
     let mut token = [0; 64];
     timeout(HANDSHAKE, recv.read_exact(&mut token)).await??;
-    let (tx, rx) = mpsc::channel(16);
-    let (text_tx, text_rx) = mpsc::channel(8);
+    let (tx, rx, queued) = Queue::new();
+    let (text_tx, text_rx, text_queued) = Queue::new();
     let id = {
         let mut rooms = state.lock().unwrap();
         let (expiry, g) = rooms
@@ -359,7 +419,16 @@ async fn serve(conn: Connection, state: State, events: mpsc::Sender<Value>) -> R
                 }})).await?;
             }
         };
-        tokio::select! {r=report=>r,r=records(send,recv,rx,&events,&id,false)=>r,r=records(ts,tr,text_rx,&events,&id,true)=>r,r=datagrams=>r}
+        // A stream ends cleanly only once revoked and drained: wait for both,
+        // so the control stream's last records (a kick) are not cut off.
+        let streams = async {
+            tokio::try_join!(
+                records(send, recv, rx, queued, &events, &id, false),
+                records(ts, tr, text_rx, text_queued, &events, &id, true)
+            )
+            .map(|_| ())
+        };
+        tokio::select! {r=report=>r,r=streams=>r,r=datagrams=>r}
     }
     .await;
     conn.close(0u32.into(), b"closed");
@@ -409,7 +478,14 @@ async fn main() -> Result<()> {
             _=sweep.tick()=>state.lock().unwrap().pending.retain(|_,(end,_)| *end>Instant::now()),
             line=lines.next_line()=>{
                 let Some(line)=line? else {break};
-                state.lock().unwrap().command(serde_json::from_str(&line)?)?;
+                // One bad command must never take every session down with
+                // the process. Log only the position: lines carry tickets.
+                match serde_json::from_str::<Command>(&line) {
+                    Ok(command) => if let Err(error) = state.lock().unwrap().command(command) {
+                        eprintln!("relay: command refused: {error}");
+                    },
+                    Err(error) => eprintln!("relay: unreadable command ({:?} at column {})", error.classify(), error.column()),
+                }
             }
             incoming=endpoint.accept()=>{
                 let Some(incoming)=incoming else {break};

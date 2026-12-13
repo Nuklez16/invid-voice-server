@@ -251,10 +251,12 @@ const count = (value: unknown, max: number): number => {
 function fileName(value: unknown): string {
   const base = String(value ?? "").replace(/[\u0000-\u001f\u007f"<>|*?:]/g, "").split(/[\\/]/).pop()!.trim().replace(/^\.+/, "");
   if (!base) refuse("invalid", "The file needs a name.");
-  if (base.length <= FILE_NAME_MAX) return base;
-  const dot = base.lastIndexOf(".");
-  const extension = dot > 0 && base.length - dot <= 12 ? base.slice(dot) : "";
-  return base.slice(0, FILE_NAME_MAX - extension.length) + extension;
+  // Cut by code point: half an emoji is not text, and the relay refuses it.
+  const points = Array.from(base.toWellFormed());
+  if (points.length <= FILE_NAME_MAX) return points.join("");
+  const dot = points.lastIndexOf(".");
+  const extension = dot > 0 && points.length - dot <= 12 ? points.slice(dot) : [];
+  return [...points.slice(0, FILE_NAME_MAX - extension.length), ...extension].join("");
 }
 
 function bitrate(value: unknown): number {
@@ -984,6 +986,8 @@ export class Hub {
     if (channel.kind !== "voice") refuse("invalid", `${channel.name} is a text channel; there is no voice to join.`);
     if (this.voiceState !== "running") refuse("voice_offline", "Voice is offline on this server right now.");
     if (!connection.deviceId) refuse("invalid", "Register this device first.");
+    const wait = this.native?.voiceCooldown(connection.deviceId) ?? 0;
+    if (wait) refuse("busy", `Voice encryption recently failed on this device. Try again in ${wait} s.`, { retryAfter: wait });
     const memberId = connection.member.id;
     if (connection.channelId !== channel.id) connection.channelAt = Date.now();
     connection.channelId = channel.id;

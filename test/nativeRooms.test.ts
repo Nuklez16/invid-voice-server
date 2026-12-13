@@ -72,3 +72,58 @@ test("failed text negotiation expires the complete generation without affecting 
   assert.notEqual(group.current("room", "a")!.generation, generation);
   assert.throws(() => group.handle("a", { op: "text.package", channelId: "room", generation }));
 });
+
+for (const scope of ["voice", "text"] as const) {
+  test(scope + " lets only the leader name a member whose key package failed", () => {
+    const rejected: string[][] = [];
+    const group = new NativeRooms(() => {}, () => {}, scope, (channel, offender, leader) => rejected.push([channel, offender, leader]));
+    group.sync([a, b]);
+    const context = { channelId: "room", generation: group.current("room", "a")!.generation };
+    // Not before every package is in, and never from anyone but the leader.
+    assert.throws(() => group.handle("a", { ...context, op: scope + ".reject", device: "b" }));
+    group.handle("a", { ...context, op: scope + ".package" });
+    group.handle("b", { ...context, op: scope + ".package", package: confirmation });
+    assert.throws(() => group.handle("b", { ...context, op: scope + ".reject", device: "a" }));
+    assert.throws(() => group.handle("a", { ...context, op: scope + ".reject", device: "nobody" }));
+    assert.deepEqual(rejected, []);
+    group.handle("a", { ...context, op: scope + ".reject", device: "b" });
+    assert.deepEqual(rejected, [["room", "b", "a"]]);
+    // The generation is spoiled: nothing more is accepted for it.
+    assert.throws(() => group.handle("a", { ...context, op: scope + ".welcome", welcome: confirmation }));
+  });
+}
+
+test("members of a group that failed confirmation are reported as unattributed", () => {
+  const group = new NativeRooms(() => {}, () => {});
+  group.sync([a, b]);
+  const context = { channelId: "room", generation: group.current("room", "a")!.generation };
+  group.handle("a", { ...context, op: "voice.package" });
+  group.handle("b", { ...context, op: "voice.package", package: confirmation });
+  group.handle("a", { ...context, op: "voice.welcome", welcome: confirmation });
+  group.handle("a", { ...context, op: "voice.confirm", confirmation });
+  assert.throws(() => group.handle("b", { ...context, op: "voice.confirm", confirmation: Buffer.alloc(32, 1).toString("base64url") }));
+  const first = new Set<string>();
+  assert.deepEqual(group.maintain(Infinity, first), []);
+  assert.equal(first.size, 0);
+  // The retry fails the same way: everyone is released, and none is blamed.
+  const retry = { channelId: "room", generation: group.current("room", "a")!.generation };
+  group.handle("a", { ...retry, op: "voice.package" });
+  group.handle("b", { ...retry, op: "voice.package", package: confirmation });
+  group.handle("a", { ...retry, op: "voice.welcome", welcome: confirmation });
+  group.handle("a", { ...retry, op: "voice.confirm", confirmation });
+  assert.throws(() => group.handle("b", { ...retry, op: "voice.confirm", confirmation: Buffer.alloc(32, 1).toString("base64url") }));
+  const unattributed = new Set<string>();
+  assert.deepEqual(group.maintain(Infinity, unattributed), ["a", "b"]);
+  assert.deepEqual([...unattributed], ["a", "b"]);
+});
+
+test("a member that stalls a retry is attributable", () => {
+  const group = new NativeRooms(() => {}, () => {});
+  group.sync([a, b]);
+  group.maintain(Infinity);
+  const generation = group.current("room", "a")!.generation;
+  group.handle("a", { channelId: "room", generation, op: "voice.package" });
+  const unattributed = new Set<string>();
+  assert.deepEqual(group.maintain(Infinity, unattributed), ["b"]);
+  assert.equal(unattributed.size, 0);
+});

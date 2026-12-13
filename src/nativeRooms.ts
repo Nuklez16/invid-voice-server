@@ -34,11 +34,15 @@ export class NativeRooms {
   private readonly grants = new Map<string, string>();
   private readonly publish: (grant: object) => void;
   private readonly tell: (session: string, data: Record<string, unknown>) => void;
+  /** The leader named a member whose key package failed validation. */
+  private readonly reject: (channelId: string, offender: string, leader: string) => void;
 
-  constructor(publish: NativeRooms["publish"], tell: NativeRooms["tell"], scope: "voice" | "text" = "voice") {
+  constructor(publish: NativeRooms["publish"], tell: NativeRooms["tell"], scope: "voice" | "text" = "voice",
+    reject: NativeRooms["reject"] = () => {}) {
     this.scope = scope;
     this.publish = publish;
     this.tell = tell;
+    this.reject = reject;
   }
 
   private grant(member: Participant, room?: Room, expired?: string): void {
@@ -67,7 +71,9 @@ export class NativeRooms {
   }
 
   // Deadlines apply to the whole stage. Duplicate requests cannot extend them.
-  maintain(now = performance.now()): string[] {
+  // Members of a group that failed confirmation are added to `unattributed`
+  // as well: a mismatch cannot say who was at fault.
+  maintain(now = performance.now(), unattributed?: Set<string>): string[] {
     const stalled = new Set<string>();
     const renew = new Map<string, boolean>();
     for (const [id, room] of this.rooms) {
@@ -79,7 +85,10 @@ export class NativeRooms {
           ? room.members.filter(m => !room.packages.has(m.session))
           : !room.welcome ? room.members.slice(0, 1)
           : room.members.filter(m => !room.confirmed.has(m.session));
-        for (const member of missing) stalled.add(member.session);
+        for (const member of missing) {
+          stalled.add(member.session);
+          if (room.failed) unattributed?.add(member.session);
+        }
       }
     }
     if (renew.size) this.sync([...this.rooms.values()].flatMap(room => room.members), renew);
@@ -182,6 +191,15 @@ export class NativeRooms {
         for (const member of room.members) this.grant(member, room);
       }
       return;
+    }
+    // Only the leader validates key packages. It names the device whose
+    // package failed, so that member is released rather than the leader.
+    if (request.op === this.scope + ".reject" && session === leader.session && !room.welcome &&
+        room.packages.size === room.members.length) {
+      const offender = rest.find((m) => m.device === request.device);
+      if (!offender) return refuse("invalid", "That device isn't in this group.");
+      room.failed = true;
+      return this.reject(channelId, offender.session, leader.session);
     }
     refuse("invalid", "Unexpected group request.");
   }

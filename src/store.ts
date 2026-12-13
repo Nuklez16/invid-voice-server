@@ -1035,7 +1035,7 @@ export class Store {
         message.replyTo = {
           id: message.replyTo.id,
           author: { id: Number(row.author_id), username: String(row.username) },
-          body: deleted ? "" : String(row.body).slice(0, REPLY_PREVIEW),
+          body: deleted ? "" : Array.from(String(row.body).toWellFormed()).slice(0, REPLY_PREVIEW).join(""),
           sealed: deleted ? null : parseSealed(row.sealed),
           deleted,
           attachments: deleted ? 0 : counts.get(message.replyTo.id) ?? 0,

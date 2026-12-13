@@ -145,10 +145,14 @@ test("the app's port describes the server and refuses a bad pass", { skip }, asy
   assert.equal(app.voice.state, "running");
 
   const stranger = makeIssuer();
-  const bad = await call(`${client}/api/session`, { body: { pass: stranger.pass(serverId, { id: 1, name: "x" }) } });
+  const bad = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(1).deviceId, pass: stranger.pass(serverId, { id: 1, name: "x" }) } });
   assert.equal(bad.status, 401);
   assert.equal(bad.body.error, "bad_pass");
-  assert.equal((await call(`${client}/api/session`, { body: {} })).status, 401);
+  assert.equal((await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(1).deviceId } })).status, 401);
+  // A request that can't succeed is refused before the pass's single use is spent.
+  const pass = issuer.pass(serverId, { id: 9, name: "late" });
+  assert.equal((await call(`${client}/api/session`, { body: { pass } })).status, 409);
+  assert.equal((await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(9).deviceId, pass } })).status, 200);
   assert.equal((await call(`${client}/nope`)).status, 404);
 });
 
@@ -282,6 +286,36 @@ test("a channel file uploads and downloads over HTTP with a session, and the pin
   ana.socket.stdin.end();
   ben.socket.stdin.end();
 });
+
+test("the relay outlives malformed commands and lone surrogates, and a burst of requests is slowed, not dropped", { skip }, async () => {
+  const ana = await connect({ id: 1, name: "ana" });
+  const lobby = ana.hello.channels[0].id;
+  // A long name cut across an emoji used to leave half of it, which the relay refused, taking everyone down.
+  const name = "a".repeat(117) + "😀😀😀" + ".txt";
+  const upload = await request(`${client}/api/files?token=${ana.token}&channel=${lobby}&name=${encodeURIComponent(name)}`, {
+    method: "POST", body: "x", headers: { "Content-Length": "1", "Content-Type": "application/octet-stream" }, dispatcher: insecure,
+  });
+  assert.equal(upload.status, 200, await upload.text());
+  const listed = await ana.ask({ op: "files.list", channelId: lobby });
+  assert.equal(listed.files[0].name, "a".repeat(116) + ".txt");
+  assert.equal(listed.files[0].name.isWellFormed(), true);
+
+  // Lines the relay can't use are logged and skipped; sessions carry on.
+  const relay = (app.voice as unknown as { child: { stdin: NodeJS.WritableStream } }).child;
+  relay.stdin.write("not json\n");
+  relay.stdin.write(`{"op":"deliver","session":"x","text":false,"record":{"bad":"\\ud83d"}}\n`);
+  relay.stdin.write(`{"op":"issue","ticket":"short","grant":{}}\n`);
+  assert.equal((await ana.ask({ op: "e2ee.keys", channelId: lobby })).ok, true);
+  assert.equal(app.voice.state, "running");
+
+  const replies = await Promise.all(Array.from({ length: 100 }, () => ana.ask({ op: "e2ee.keys", channelId: lobby })));
+  assert.ok(replies.some((reply) => reply.error === "busy"), "some requests are refused as busy");
+  assert.ok(replies.some((reply) => reply.ok === true));
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal((await ana.ask({ op: "e2ee.keys", channelId: lobby })).ok, true, "the connection survives");
+  ana.socket.stdin.end();
+});
+
 
 test("the panel needs the setup code, then starts and stops voice and manages the server", { skip }, async () => {
   assert.deepEqual((await call(`${panel}/api/state`)).body, { setup: true, signedIn: false, version: (await call(`${client}/api/info`)).body.version });

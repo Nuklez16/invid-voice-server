@@ -73,11 +73,13 @@ export function startClientServer(options: {
       if (attempts.blocked(who)) throw new HttpError(429, "slow_down", "Too many failed attempts. Try again in a few minutes.");
       const body = await readJson(request);
       try {
-        const identity = await verifyPass(body.pass, serverId, keys);
+        // Refuse what can't succeed before the pass's single use is spent.
         if (body.protocol !== 2) {
           throw new HttpError(409, "protocol", "This server does not support the requested protocol.");
         }
         const device = b64(body.deviceId, SIZES.deviceId, "The device id");
+        if (!options.relay.available) throw new Refusal("unavailable", "Native transport unavailable.");
+        const identity = await verifyPass(body.pass, serverId, keys);
         const session = hub.createSession(identity, body.password, device);
         const native = options.relay.issue(session.token, identity.id, device);
         return sendJson(response, 200, { ok: true, ...session, ...native }, CORS);

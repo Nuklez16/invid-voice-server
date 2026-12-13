@@ -5,7 +5,7 @@ Protocol 2 is a coordinated development upgrade. See [Native communications](nat
 | Area | Implementation and limits |
 | --- | --- |
 | Transport | Dual-stack QUIC over UDP where supported for live traffic with separate control and text streams. HTTPS for bootstrap and files. Same TLS 1.3 hybrid group and certificate on both. No TCP fallback for live sessions. |
-| Encryption | AES-256-GCM preferred in TLS with ChaCha20-Poly1305 also available. MLS uses the draft hybrid ML-KEM-768/X25519 suite. Separate text and voice groups. SFrame protects encoded media. |
+| Encryption | AES-256-GCM preferred in TLS with ChaCha20-Poly1305 also available. QUIC also lists AES-128-GCM last, which RFC 9001 requires for Initial packets; the server's order keeps AES-256 in use. MLS uses the draft hybrid ML-KEM-768/X25519 suite. Separate text and voice groups. SFrame protects encoded media. |
 | Authentication | Signed pass, single-use ticket, signed device proof and exact roster checks. Membership changes replace online groups. No publication until all members confirm. |
 | Voice | Windows WASAPI and Rust processing at 48 kHz with 10 ms or 5 ms Opus, per-channel bitrate, RNNoise, echo cancellation, gain control and adaptive playout. Opus DTX and in-band FEC use 10 ms mode. |
 | Sharing | Windows Graphics Capture, Media Foundation H.264 and process loopback Opus via encrypted datagrams. No media transcoding or retransmission at the relay. |

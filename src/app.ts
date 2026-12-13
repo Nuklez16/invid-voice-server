@@ -50,11 +50,12 @@ export class App {
     this.hub = new Hub(store, VERSION, join(dataDir, "files"));
     await this.loadCertificate();
     this.voice = new NativeRelay(this.hub, this.options.nativeBinary ?? findBinary(), Number(setting("clientPort")), this.certificate);
+    // Keep the panel reachable when the relay can't start (a busy UDP port,
+    // a bad certificate) so the port can be changed. The relay keeps retrying.
     try {
       await this.voice.online();
     } catch (error) {
-      this.voice.close();
-      throw error;
+      log.error("server", `The QUIC relay did not start: ${error instanceof Error ? error.message : error}`);
     }
     this.client = await startClientServer({
       port: Number(setting("clientPort")),

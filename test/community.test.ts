@@ -1038,6 +1038,8 @@ test("a full voice channel refuses newcomers with full, except channel.manage, a
   hub.detach(ben.connection, 1006);
   await refused(cy.ask({ op: "channel.join", channelId: gaming.id }), "full");
   const again = hub.attach(ben.token, { send() {}, close() {} })!;
+  // The app registers its encryption device on every connect.
+  await hub.handle(again, { op: "device.register", bundle: ben.device.bundle });
   await hub.handle(again, { op: "channel.join", channelId: gaming.id });
   assert.equal(again.channelId, gaming.id);
 

@@ -7,7 +7,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 async fn read(mut stream: quinn::RecvStream) -> Result<()> {
     loop {
-        let n = stream.read_u32().await? as usize;
+        // A stream the relay finished (revoked and drained) ends cleanly.
+        let n = match stream.read_u32().await {
+            Ok(n) => n as usize,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
         if n > 16 * 1024 * 1024 {
             return Err("oversized frame".into());
         }
@@ -59,7 +64,8 @@ async fn main() -> Result<()> {
         }
         Ok::<(), Box<dyn Error>>(())
     };
-    tokio::select! {r=read(a)=>r?,r=read(b)=>r?,r=write=>r?}
+    let reads = async { tokio::try_join!(read(a), read(b)).map(|_| ()) };
+    tokio::select! {r=reads=>r?,r=write=>r?}
     conn.close(0u32.into(), b"closed");
     ep.wait_idle().await;
     Ok(())
