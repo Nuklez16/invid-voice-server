@@ -23,7 +23,7 @@ Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP 
 
 **Session lifetime.** Sessions are per connection. While its WebSocket is open a session does not expire. It ends when the app closes the socket cleanly (close codes 1000, 1001, or a close frame without a code), when a connection with a different session replaces it (same device), and on a kick or ban (which end all of the person's sessions and close all their connections). When the connection drops without a clean close, the same token can reconnect for two minutes; after that the app needs a new voice pass. A token that cannot attach gets close code 4003.
 
-**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
+**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`, `/api/category-icons`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
 
 HTTP errors are `{ ok: false, error, message }`; `message` is written for people.
 
@@ -34,6 +34,8 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `categories` | Categories (`hello.categories`, the `categories` event, `category.*` requests) and a channel's `categoryId` |
 | `channel.description` | A channel's `description` |
 | `channel.limit` | A voice channel's `userLimit`, enforced on `channel.join` |
+| `members.list` | The `member.list` request and the `member.known` event: everyone the server knows, connected or not |
+| `category.image` | A category's `image`, a custom icon uploaded in the panel |
 
 ## Live connection
 
@@ -63,6 +65,8 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `quality` | `members` | Everyone's connection, `[{ id, ping, loss }]`: `ping` in milliseconds (null until measured), `loss` the worse of their send and receive packet loss in percent (null outside a channel). Sent on connect, then every 5 seconds when it changes |
 | `typing` | `channelId`, `userId` | Someone is typing in that channel. Not sent to any of the typist's devices. Show it for about 6 seconds, or until their message arrives |
 | `emojis` | `emojis` | The server's custom emoji changed (always the whole list of `{ id, name }`) |
+| `member.known` | `member` | Someone was first seen (their first sign-in), their name changed (names come from Invid.au at sign-in), their roles changed, or they were unbanned. `member` is one entry as in `member.list`; replace the entry with that `userId`. To everyone. Never sent of a banned person |
+| `member.forgotten` | `userId` | Someone left the server's roster (they were banned): drop them from your `member.list`. To everyone still connected |
 | `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
 | `message.updated` | `message` | A message was edited or deleted (`deleted: true`, empty `body`, `sealed: null`) |
@@ -78,7 +82,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 
 Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault, slowmode, categoryId, description, userLimit }`; `codec` is `"opus"`. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. `slowmode` is seconds between one person's messages (0 is off). The default channel is always a voice channel. `parentId` is null except on threads. `categoryId` is the category it is listed under, or null. `description` is up to 2000 characters and may hold line breaks (`""` for none). `userLimit` is the most people in a voice channel at once, 0 to 99, 0 meaning no limit; it is always 0 on a text channel.
 
-A **category** is `{ id, name, icon, position }`: `name` is 1 to 40 characters, `icon` a Material Symbols name, one of `folder`, `sports_esports`, `emoji_events`, `campaign`, `groups`, `shield`, `school`, `videocam`, `mic`, `star`, `bolt`, `local_fire_department`, `military_tech`, `calendar_month`, `coffee`, `lock`. Lower `position` comes first. A server has at most 50. People without `channel.manage` are only told of categories that hold a channel they can view. Categories only group the channel list: `channel.reorder` still orders the channels as one flat list, and permissions do not depend on them.
+A **category** is `{ id, name, icon, position, image }`: `name` is 1 to 40 characters, `icon` a Material Symbols name, one of `folder`, `sports_esports`, `emoji_events`, `campaign`, `groups`, `shield`, `school`, `videocam`, `mic`, `star`, `bolt`, `local_fire_department`, `military_tech`, `calendar_month`, `coffee`, `lock`. Lower `position` comes first. `image` is null, or the path of a custom icon uploaded in the panel (`/api/category-icons/{id}?v={n}`, fetched like an emoji; `n` goes up with each upload, so a cached copy is never stale); show it in place of `icon`, and fall back to `icon` if it does not load. It is set and removed only in the panel, which sends `categories`. A server has at most 50. People without `channel.manage` are only told of categories that hold a channel they can view. Categories only group the channel list: `channel.reorder` still orders the channels as one flat list, and permissions do not depend on them.
 
 A **thread** is a channel with `kind: "thread"`, `parentId` (its text or voice channel), without `categoryId`, `description` and `userLimit`, and also `originId` (the message it started from, or null), `creatorId`, `archived`, `locked`, `count` (messages, not counting deleted ones), `lastAt` (the last message's time, or null) and `createdAt`; its `slowmode` is its channel's. Threads are not in `channels`; list them with `threads.list`. A thread id works wherever a channel id does for text (history, send, typing, pins, files, keys, read markers); it has no voice.
 
@@ -130,6 +134,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `member.ban` / `member.unban` | `userId`, `reason?` | | `member.ban` (+ rank for a ban). Sends `bans` |
 | `bans.list` | | `bans` | `member.ban` |
 | `member.info` | `userId` | `info` | Anyone |
+| `member.list` | `after?` (a user id) | `members`, `more` | Anyone. Everyone the server knows (who has ever signed in), banned people left out, by `userId`, at most 1000 a reply: while `more` is true, ask again with `after` set to the last `userId` you got. Each is `{ userId, name, roleIds, lastSeen }`: `roleIds` their roles, not counting everyone, as in `presence`; `lastSeen` when their last connection closed (a hang-up, a dropped connection, a kick, a ban or the server shutting down; not while another of their connections is still open), in ms, or null if that has never happened. There is no presence here: who is online is `presence`. `member.known` and `member.forgotten` keep the list current. Not counted as activity |
 | `activity` | | | Anyone; sent while the person talks, so they do not read as idle |
 | `stats.report` | `bytesSent`, `bytesReceived`, `rateSent`, `rateReceived`, `lossSent`, `lossReceived`, `voiceBitrate` | | Anyone; the app's own media figures, every second while in a channel |
 | `files.list` | `channelId` | `files` (newest first), `limit` | Anyone who can view it |
@@ -194,12 +199,13 @@ Images, video and sound can be sent in a channel's chat, encrypted by the app (d
 | `POST /api/attachments?channel=&kind=` | Stores the body (ciphertext) for a message about to be sent. `Content-Type` must be `application/octet-stream` (anything else is refused with 415); `kind` (`image`, `video` or `audio`) decides which size limit applies. Nothing else is checked: the bytes cannot be read. Replies `{ ok, attachment }` |
 | `GET /api/attachments/{id}` | Sends it as `application/octet-stream`, `Content-Disposition: attachment`, `nosniff`, a sandboxing `Content-Security-Policy` and `Cache-Control: no-store`, for the app to decrypt. Supports `Range` |
 | `GET /api/emojis/{id}` | Sends a custom emoji's image as the type its bytes proved, inline, with `nosniff` and the sandboxing CSP |
+| `GET /api/category-icons/{id}` | Sends a category's custom icon the same way, only of a category you are told of (otherwise `not_found`). Take the path, with its `?v=`, from the category's `image` |
 
-All three authenticate with `Authorization: Bearer <token>` or `?token=`.
+All four authenticate with `Authorization: Bearer <token>` or `?token=`.
 
 The largest image, video and sound are set in the panel (**Chat uploads**) and count towards the file storage limit. An attachment can be sent once, by its uploader, in the channel it was uploaded to; one never sent is removed after an hour. Deleting a message or channel deletes its attachments.
 
-**Custom emoji** are added and removed in the panel. Each has a shortcut name of 2 to 32 lowercase letters, numbers and underscores, typed in messages as `:name:`; the server stores the text and apps draw the picture. Images are PNG, GIF, WebP or JPEG, up to 256 KB.
+**Custom emoji** are added and removed in the panel. Each has a shortcut name of 2 to 32 lowercase letters, numbers and underscores, typed in messages as `:name:`; the server stores the text and apps draw the picture. Images are PNG, GIF, WebP or JPEG, up to 256 KB. **Category icons** follow the same rules.
 
 ## End-to-end encryption
 

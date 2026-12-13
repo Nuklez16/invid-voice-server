@@ -9,6 +9,7 @@ Type=simple
 User=invid-voice
 Group=invid-voice
 Environment=INVID_VOICE_DATA=/var/lib/invid-voice
+Environment=INVID_VOICE_RUN=service
 ExecStart=/opt/invid-voice/invid-voice
 Restart=on-failure
 RestartSec=5

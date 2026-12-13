@@ -38,8 +38,8 @@ export function sniff(bytes: Buffer, claimed: string): string | null {
 export const kindOf = (type: string): MediaKind | null =>
   (Object.keys(MEDIA_TYPES) as MediaKind[]).find((kind) => MEDIA_TYPES[kind].includes(type)) ?? null;
 
-/** Custom emoji are small images. */
-export const EMOJI_TYPES = ["image/png", "image/gif", "image/webp", "image/jpeg"];
-export const EMOJI_MAX_BYTES = 256 * 1024;
+/** Custom emoji and category icons are small images. */
+export const ICON_TYPES = ["image/png", "image/gif", "image/webp", "image/jpeg"];
+export const ICON_MAX_BYTES = 256 * 1024;
 /** What goes between colons: `:gg:` for an emoji named gg. */
 export const EMOJI_NAME = /^[a-z0-9_]{2,32}$/;

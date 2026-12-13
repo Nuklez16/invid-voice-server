@@ -124,7 +124,7 @@ test("the app's port describes the server and refuses a bad pass", { skip }, asy
   assert.equal(info.status, 200);
   assert.equal(info.body.serverId, serverId);
   assert.equal(info.body.protocol, 1);
-  assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit"]);
+  assert.deepEqual(info.body.features, ["categories", "channel.description", "channel.limit", "members.list", "category.image"]);
   assert.equal(info.headers.get("access-control-allow-origin"), "*");
   assert.equal(app.voice.state, "running");
 
@@ -340,6 +340,33 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   assert.equal((await call(`${panel}/api/categories`, { body: { name: "Odd", icon: "nope" }, cookie })).status, 400);
   const placed = await call(`${panel}/api/channels/${made.body.channel.id}`, { method: "PATCH", body: { categoryId: category.body.category.id, description: "Hi\nthere", userLimit: 3 }, cookie });
   assert.deepEqual([placed.body.channel.categoryId, placed.body.channel.description, placed.body.channel.userLimit], [category.body.category.id, "Hi\nthere", 3]);
+  // A category icon: uploaded in the panel, served to the app with a session at the path it is given.
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+  const iconPath = `${panel}/api/categories/${category.body.category.id}/image`;
+  assert.equal((await call(iconPath, { method: "PUT", body: { data: "PHN2Zz4=" }, cookie })).status, 400, "an SVG is refused");
+  const withIcon = await call(iconPath, { method: "PUT", body: { data: png.toString("base64") }, cookie });
+  const image = withIcon.body.category.image as string;
+  assert.equal(image, `/api/category-icons/${category.body.category.id}?v=1`);
+  await ana.next((frame) => frame.event === "categories" && frame.categories[0]?.image === image);
+  const icon = await request(`${client}${image}`, { dispatcher: insecure, headers: { Authorization: `Bearer ${ana.token}` } });
+  assert.equal(icon.status, 200);
+  assert.equal(icon.headers.get("content-type"), "image/png");
+  assert.equal(icon.headers.get("x-content-type-options"), "nosniff");
+  assert.match(String(icon.headers.get("content-security-policy")), /sandbox/);
+  assert.ok(Buffer.from(await icon.arrayBuffer()).equals(png));
+  const signedOut = await request(`${client}${image}`, { dispatcher: insecure });
+  assert.equal(signedOut.status, 401);
+  await signedOut.arrayBuffer();
+  const inPanel = await request(`${panel}${image}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([inPanel.status, inPanel.headers.get("content-type"), inPanel.headers.get("x-content-type-options")], [200, "image/png", "nosniff"]);
+  await inPanel.arrayBuffer();
+  const noCookie = await request(`${panel}${image}`);
+  assert.equal(noCookie.status, 401);
+  await noCookie.arrayBuffer();
+  assert.equal((await call(iconPath, { method: "DELETE", cookie })).body.category.image, null);
+  const gone = await request(`${client}${image}`, { dispatcher: insecure, headers: { Authorization: `Bearer ${ana.token}` } });
+  assert.equal(gone.status, 404);
+  await gone.arrayBuffer();
   assert.equal((await call(`${panel}/api/categories/${category.body.category.id}`, { method: "PATCH", body: { name: "Gaming" }, cookie })).body.category.name, "Gaming");
   assert.equal((await call(`${panel}/api/categories/${category.body.category.id}`, { method: "DELETE", cookie })).status, 200);
   assert.deepEqual((await call(`${panel}/api/categories`, { cookie })).body.categories, []);

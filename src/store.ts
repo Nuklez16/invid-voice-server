@@ -48,6 +48,24 @@ export interface Category {
   /** A Material Symbols name from CATEGORY_ICONS. */
   icon: string;
   position: number;
+  /** The icon uploaded in the panel, as a path on the app's port with a version so caches refresh; null when none. */
+  image: string | null;
+}
+
+/** An uploaded icon (a custom emoji or a category icon), as kept in the files folder. */
+export interface StoredImage {
+  /** The file's name in the files folder. */
+  file: string;
+  type: string;
+  size: number;
+}
+
+/** Someone the server knows: in member.list, whether connected or not. */
+export interface KnownMember {
+  userId: number;
+  name: string;
+  /** When their last connection closed (ms), or null if it never has. */
+  lastSeen: number | null;
 }
 
 /** A thread: a channel of kind "thread" with a few more fields, but no category, description or user limit. */
@@ -494,6 +512,14 @@ export const SCHEMA = [
    ALTER TABLE channels ADD COLUMN description TEXT NOT NULL DEFAULT '';
    ALTER TABLE channels ADD COLUMN user_limit INTEGER NOT NULL DEFAULT 0;
    CREATE INDEX channels_category ON channels (category_id);`,
+  // A category's icon uploaded in the panel: the file it is kept in, its
+  // type and size, and a version that goes up with each upload. And when a
+  // member's last connection closed, for member.list (last_seen is their last sign-in).
+  `ALTER TABLE categories ADD COLUMN image_file TEXT;
+   ALTER TABLE categories ADD COLUMN image_type TEXT;
+   ALTER TABLE categories ADD COLUMN image_size INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE categories ADD COLUMN image_version INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE members ADD COLUMN left_at INTEGER;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
@@ -602,6 +628,8 @@ function toMember(row: Row): Member {
     timeoutUntil: nullableNumber(row.timeout_until),
   };
 }
+
+const toKnown = (row: Row): KnownMember => ({ userId: Number(row.id), name: String(row.username), lastSeen: nullableNumber(row.left_at) });
 
 function toMessage(row: Row): Message {
   const deleted = row.deleted_at !== null;
@@ -857,8 +885,13 @@ export class Store {
   // Categories
 
   categories(): Category[] {
-    return this.all("SELECT id, name, icon, position FROM categories ORDER BY position, created_at")
-      .map((row) => ({ id: String(row.id), name: String(row.name), icon: String(row.icon), position: Number(row.position) }));
+    return this.all("SELECT id, name, icon, position, image_file, image_version FROM categories ORDER BY position, created_at").map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      icon: String(row.icon),
+      position: Number(row.position),
+      image: row.image_file === null ? null : `/api/category-icons/${String(row.id)}?v=${Number(row.image_version)}`,
+    }));
   }
 
   category(id: string): Category | undefined {
@@ -877,6 +910,21 @@ export class Store {
     if (!current) return undefined;
     this.run("UPDATE categories SET name = ?, icon = ? WHERE id = ?", change.name ?? current.name, change.icon ?? current.icon, id);
     return this.category(id);
+  }
+
+  categoryImage(id: string): StoredImage | undefined {
+    const row = this.one("SELECT image_file, image_type, image_size FROM categories WHERE id = ? AND image_file IS NOT NULL", id);
+    return row && { file: String(row.image_file), type: String(row.image_type), size: Number(row.image_size) };
+  }
+
+  /** Sets or (with null) clears a category's icon. Returns the one it replaced, whose file the caller removes. */
+  setCategoryImage(id: string, image: StoredImage | null): StoredImage | undefined {
+    const previous = this.categoryImage(id);
+    this.run(
+      "UPDATE categories SET image_file = ?, image_type = ?, image_size = ?, image_version = image_version + ? WHERE id = ?",
+      image?.file ?? null, image?.type ?? null, image?.size ?? 0, image ? 1 : 0, id,
+    );
+    return previous;
   }
 
   /** Deletes a category; its channels stay, with no category. */
@@ -898,11 +946,12 @@ export class Store {
   }
 
   /** Bytes held across every channel. */
-  /** Bytes held on disk: channel files, chat attachments and emoji. */
+  /** Bytes held on disk: channel files, chat attachments, emoji and category icons. */
   filesSize(): number {
     return Number(this.one(`SELECT (SELECT COALESCE(SUM(size), 0) FROM files)
       + (SELECT COALESCE(SUM(size), 0) FROM attachments)
-      + (SELECT COALESCE(SUM(size), 0) FROM emojis) AS total`)?.total ?? 0);
+      + (SELECT COALESCE(SUM(size), 0) FROM emojis)
+      + (SELECT COALESCE(SUM(image_size), 0) FROM categories) AS total`)?.total ?? 0);
   }
 
   // Chat attachments
@@ -1064,6 +1113,24 @@ export class Store {
 
   members(): Member[] {
     return this.all(`${MEMBER_SELECT} ORDER BY m.last_seen DESC`).map(toMember);
+  }
+
+  /** A page of the people the server knows, banned ones left out, by id after `after`. */
+  knownMembers(after: number, limit: number): KnownMember[] {
+    return this.all(
+      "SELECT id, username, left_at FROM members WHERE id > ? AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?",
+      after, limit,
+    ).map(toKnown);
+  }
+
+  knownMember(id: number): KnownMember | undefined {
+    const row = this.one("SELECT id, username, left_at FROM members WHERE id = ?", id);
+    return row && toKnown(row);
+  }
+
+  /** Records that someone's last connection closed. */
+  markLeft(id: number): void {
+    this.run("UPDATE members SET left_at = ? WHERE id = ?", Date.now(), id);
   }
 
   setServerMuted(id: number, muted: boolean): void {

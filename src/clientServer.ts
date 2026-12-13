@@ -126,12 +126,21 @@ export function startClientServer(options: {
         throw failure;
       }
     }
-    const media = /^\/api\/(attachments|emojis)\/([\w-]+)$/.exec(pathname);
+    const media = /^\/api\/(attachments|emojis|category-icons)\/([\w-]+)$/.exec(pathname);
     if (media && (request.method === "GET" || request.method === "HEAD")) {
       const url = new URL(request.url ?? "/", "https://server");
       const connection = hub.sessionConnection(requestToken(request, url));
-      // Emoji are public server assets, shown as the image their bytes proved.
-      // Attachments are ciphertext, only ever handed over to be decrypted.
+      // Emoji and category icons are server assets, shown as the image their
+      // bytes proved. Attachments are ciphertext, only ever handed over to be decrypted.
+      if (media[1] === "category-icons") {
+        // A new upload changes the ?v= of the path the app is given, so a cached copy is never stale.
+        const { image, path } = hub.openCategoryImage(media[2], connection);
+        return sendMedia(request, response, { path, size: image.size }, {
+          "Content-Type": image.type,
+          "Content-Disposition": "inline",
+          "Cache-Control": "private, max-age=86400, immutable",
+        });
+      }
       if (media[1] === "emojis") {
         const { emoji, path } = hub.openEmoji(media[2]);
         return sendMedia(request, response, { path, size: emoji.size }, {
@@ -298,7 +307,7 @@ export function startClientServer(options: {
 }
 
 /**
- * Sends an attachment or emoji with `typed` (its type, disposition and
+ * Sends an attachment, emoji or category icon with `typed` (its type, disposition and
  * caching): never as anything a browser would run, and in ranges.
  */
 function sendMedia(request: IncomingMessage, response: ServerResponse, file: { path: string; size: number }, typed: Record<string, string>): void {

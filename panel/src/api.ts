@@ -74,6 +74,8 @@ export interface Category {
   /** A Material Symbols name, from the server's list. */
   icon: string;
   position: number;
+  /** The uploaded icon the app shows instead of `icon`, as a path (it works on the panel's port too); null when none. */
+  image: string | null;
 }
 
 export interface Role {
@@ -181,4 +183,22 @@ export interface AuditEntry {
   actor: string;
   action: string;
   detail: string;
+}
+
+/** How the server is run (src/service.ts). */
+export interface ServiceInfo {
+  platform: "windows" | "linux" | "other";
+  /** How this server process was started. */
+  running: "service" | "tray" | "manual";
+  packaged: boolean;
+  /** Windows: the mode chosen at install or by the last switch. */
+  mode: "service" | "tray" | null;
+  /** Windows: the account whose tray runs or controls the server. */
+  user: string | null;
+  service: { installed: boolean; state: "running" | "starting" | "stopping" | "stopped" | "failed" | "paused" | "unknown"; startAtBoot: boolean | null };
+  /** Moving to the other mode: whether the panel can do it, else the command to run. */
+  switchTo: { mode: "service" | "tray"; available: boolean; reason: string; command: string } | null;
+  /** Linux: starting at boot. */
+  boot: { canChange: boolean; enableCommand: string; disableCommand: string } | null;
+  lastSwitch: { state: "requested" | "working" | "done" | "failed"; target: "service" | "tray"; message: string; at: number } | null;
 }

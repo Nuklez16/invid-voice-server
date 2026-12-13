@@ -1,4 +1,6 @@
-<!-- The Windows service, run by WinSW (invid-voice-service.exe beside this file). -->
+<!-- The Windows service, run by WinSW (invid-voice-service.exe beside this file).
+     `invid-voice service install` registers it and then runs it as the virtual
+     account NT SERVICE\InvidVoiceServer rather than LocalSystem (src/service.ts). -->
 <service>
   <id>InvidVoiceServer</id>
   <name>Invid Voice Server</name>
@@ -7,6 +9,7 @@
   <arguments>"%BASE%\app\src\main.ts"</arguments>
   <workingdirectory>%BASE%</workingdirectory>
   <env name="INVID_VOICE_DATA" value="%ProgramData%\InvidVoice" />
+  <env name="INVID_VOICE_RUN" value="service" />
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>
   <onfailure action="restart" delay="10 sec" />

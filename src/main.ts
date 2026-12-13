@@ -7,6 +7,8 @@
 //   reset-panel-password   forget the panel password and print a new setup code
 //   settings               print the settings
 //   set <name> <value>     change a setting without the panel, e.g. set panelHost 0.0.0.0
+//   service <action>       how the server is run: status, start, stop, restart,
+//                          enable, disable, mode, install, uninstall (src/service.ts)
 
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -16,6 +18,7 @@ import { randomToken } from "./auth.ts";
 import { HttpError } from "./http.ts";
 import { log } from "./log.ts";
 import { saveSettings, settingsView } from "./panelServer.ts";
+import { currentRun, SERVICE_HELP, serviceCommand } from "./service.ts";
 import { Store } from "./store.ts";
 
 function defaultDataDir(): string {
@@ -31,6 +34,10 @@ const { values, positionals } = parseArgs({
     keys: { type: "string" },
     livekit: { type: "string" },
     "livekit-port": { type: "string" },
+    json: { type: "boolean" },
+    mode: { type: "string" },
+    user: { type: "string" },
+    pause: { type: "boolean" },
     version: { type: "boolean", short: "v" },
     help: { type: "boolean", short: "h" },
   },
@@ -55,6 +62,7 @@ if (values.help) {
     "  reset-panel-password   forget the panel password and print a new setup code",
     "  settings               print the settings",
     "  set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)",
+    ...SERVICE_HELP,
   ].join("\n"));
   process.exit(0);
 }
@@ -62,7 +70,30 @@ if (values.help) {
 const dataDir = resolve(values.data ?? defaultDataDir());
 const [command, ...rest] = positionals;
 
-if (command) {
+if (command === "service") {
+  // Does not open the database unless a mode is put in place: status works for
+  // accounts that may not read the data folder.
+  const clientPort = () => {
+    const store = new Store(join(dataDir, "voice.db"));
+    try {
+      return Number(store.setting("clientPort"));
+    } finally {
+      store.close();
+    }
+  };
+  try {
+    process.exitCode = await serviceCommand(rest, { dataDir, json: Boolean(values.json), mode: values.mode, user: values.user, clientPort });
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exitCode = 1;
+  }
+  // Run from the tray's elevated window: keep it open to read.
+  if (values.pause) {
+    process.stdout.write("\nPress Enter to close this window.");
+    await new Promise((done) => process.stdin.once("data", done));
+  }
+  process.exit();
+} else if (command) {
   mkdirSync(dataDir, { recursive: true });
   const store = new Store(join(dataDir, "voice.db"));
   if (command === "setup-code") {
@@ -108,6 +139,14 @@ if (command) {
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  // The tray runs the server with a pipe on stdin and closes it to stop the
+  // server; it also closes when the tray exits for any reason, so the server
+  // never outlives it.
+  if (currentRun() === "tray") {
+    process.stdin.on("end", stop);
+    process.stdin.on("error", stop);
+    process.stdin.resume();
+  }
   app.start().catch((error: Error) => {
     log.error("server", `Could not start: ${error.message}`);
     void app.stop().finally(() => process.exit(1));

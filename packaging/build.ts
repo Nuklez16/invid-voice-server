@@ -1,6 +1,6 @@
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
-//   invid-voice-server-<version>-win-x64.zip        Windows Server 2019+
+//   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
 // Each holds the Node runtime, livekit-server, this app with its production
 // dependencies and the built panel, and an installer script.
 //
@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { download, fromTar, livekitBinary, NODE_VERSION, root } from "./fetch.ts";
+import { writeTrayIcons } from "./icons.ts";
 import { zip, type Entry } from "./zip.ts";
 
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -66,6 +67,9 @@ if (targets.includes("win")) {
   for (const script of ["install.ps1", "uninstall.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
     cpSync(join(root, "packaging", "windows", script), join(stage, script));
   }
+  // The tray icon: its script and its icons, drawn from the panel's logo.
+  cpSync(join(root, "packaging", "windows", "tray", "tray.ps1"), join(stage, "tray", "tray.ps1"));
+  writeTrayIcons(join(root, "panel", "src", "logo.svg"), join(stage, "tray"));
   writeFileSync(join(stage, "VERSION"), `${version}\r\n`);
   writeFileSync(join(dist, `${name}.zip`), zip(files(stage).map((entry) => ({ ...entry, name: `${name}/${entry.name}` }))));
   console.log(`dist/${name}.zip`);
