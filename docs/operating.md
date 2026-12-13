@@ -92,7 +92,28 @@ Both modes use the same data folder, `C:\ProgramData\InvidVoice`, so switching k
 
 ## Updating and removing
 
-Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights and the panel's switch task only warn if they fail. To remove: `sudo /opt/invid-voice/uninstall.sh`, or on Windows `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks), the firewall rules and the program files. Add `--purge` (`-Purge` on Windows) to delete the data too.
+### Automatic updates
+
+From 0.5.2 the server updates itself. Every 6 hours, and 15 minutes after the machine starts, a privileged check reads `https://updates.invid.au/voice-server/latest.json`:
+
+- On Linux, the systemd timer `invid-voice-update.timer` starts `invid-voice-update.service`, which runs `invid-voice update run` as root.
+- On Windows, the scheduled task `\Invid Voice Server\Update` runs `update.ps1` from the program folder as SYSTEM.
+
+The feed is signed with an Ed25519 key whose public half is built into the server (`src/updater.ts`). The check refuses a feed whose signature doesn't match, a version that isn't newer than the one running, and a package that isn't under `voice-server/<version>/`. It downloads the package for this platform, checks its size and SHA-256 against the signed feed, unpacks it and checks the `VERSION` inside. Only then does it run that package's own installer, as you would by hand (below). The installer stops the server, swaps the program files, starts the new version, and puts the old one back if the new one doesn't answer. Everyone connected drops for a moment while it restarts.
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Status | `/var/lib/invid-voice/update-status.json` | `state\update.json` in the program folder |
+| Log | `journalctl -u invid-voice-update` | `C:\ProgramData\InvidVoice\logs\update.log` |
+| Check by hand | `sudo invid-voice update run` | the tray's **Check for updates…** |
+
+**Settings > Updates** in the web panel shows the version, what the last check found, and **Install updates automatically** (on by default). With it off, a newer version is only offered: **Install** there, or the tray's menu, installs it. **Check now** checks at once: on Linux through the path unit `invid-voice-update.path`, which watches `update-request.json` in the data folder, and on Windows in service mode by starting the task. In tray mode the panel's server runs without administrator rights, so use the tray's **Check for updates…**, which asks Windows for them. An update that fails is tried again a day later, or straight away when you ask. `invid-voice update check` says whether there is a newer version without installing it.
+
+Servers before 0.5.2 don't update themselves: install 0.5.2 by hand once.
+
+### By hand
+
+Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights, the panel's switch task and the update task only warn if they fail. The update task is made once and kept by later installs, because replacing it would stop an update that is running it. To remove: `sudo /opt/invid-voice/uninstall.sh` (which also removes the update timer and units), or on Windows `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks, the update task among them), the firewall rules and the program files. Add `--purge` (`-Purge` on Windows) to delete the data too.
 
 ## Capacity
 

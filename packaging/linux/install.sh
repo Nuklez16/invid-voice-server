@@ -44,6 +44,11 @@ rm -rf "$PREFIX.old"
 ln -sf "$PREFIX/invid-voice" /usr/local/bin/invid-voice
 
 install -m 0644 "$here/invid-voice.service" "/etc/systemd/system/$SERVICE.service"
+# Updates: a timer and the panel's requests start a root check that installs
+# newer signed versions (invid-voice update run).
+for unit in invid-voice-update.service invid-voice-update.timer invid-voice-update.path; do
+  install -m 0644 "$here/$unit" "/etc/systemd/system/$unit"
+done
 
 # Voice is many small UDP packets; the default receive buffer drops them under load.
 cat > /etc/sysctl.d/60-invid-voice.conf <<SYSCTL
@@ -55,6 +60,10 @@ sysctl -q --system >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl enable -q "$SERVICE"
 systemctl start "$SERVICE"
+# The timer and the request watcher; the update unit itself is left alone,
+# as this may be running inside it.
+systemctl enable -q invid-voice-update.timer invid-voice-update.path
+systemctl start invid-voice-update.timer invid-voice-update.path
 
 echo
 echo "Invid Voice Server $(cat "$PREFIX/VERSION") is running."

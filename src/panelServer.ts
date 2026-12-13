@@ -18,6 +18,7 @@ import { requestModeSwitch, serviceInfo, setStartAtBoot } from "./service.ts";
 import { BITRATES, DEFAULT_SETTINGS, type SettingKey, type Store } from "./store.ts";
 import type { Certificate } from "./tls.ts";
 import { tlsPolicy } from "./tlsPolicy.ts";
+import { requestUpdate, syncAutoUpdate, updateInfo } from "./updater.ts";
 
 const SESSION_TTL_MS = 12 * 3600_000;
 /** The label of the privilege key made on first start. */
@@ -40,6 +41,8 @@ const SECURITY_HEADERS = {
 
 export interface PanelContext {
   store: Store;
+  /** The data folder: the update request and, on Linux, the update status live there. */
+  dataDir: string;
   hub: Hub;
   voice: Pick<NativeRelay, "state" | "startedAt" | "lastError" | "start" | "restart" | "stop">;
   version: string;
@@ -106,6 +109,7 @@ export function settingsView(store: Store) {
     maxAudioMb: Number(store.setting("maxAudioMb")),
     filesQuotaMb: Number(store.setting("filesQuotaMb")),
     historyEscrow: store.setting("historyEscrow") === "1",
+    autoUpdate: store.setting("autoUpdate") === "1",
     spamMessages: Number(store.setting("spamMessages")),
     spamMentions: Number(store.setting("spamMentions")),
     spamAttachments: Number(store.setting("spamAttachments")),
@@ -167,6 +171,11 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     if (!Number.isInteger(mb) || mb < 0 || mb > 4096) throw new HttpError(400, "invalid", `The ${label} size limit must be between 0 (off) and 4096 MB.`);
     next[key] = String(mb);
   }
+  if (input.autoUpdate !== undefined) {
+    const on = input.autoUpdate;
+    if (![true, false, "1", "0", "true", "false"].includes(on as never)) throw new HttpError(400, "invalid", "autoUpdate is on or off.");
+    next.autoUpdate = on === true || on === "1" || on === "true" ? "1" : "0";
+  }
   if (input.historyEscrow !== undefined) {
     const on = input.historyEscrow;
     if (![true, false, "1", "0", "true", "false"].includes(on as never)) throw new HttpError(400, "invalid", "historyEscrow is on or off.");
@@ -217,7 +226,7 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "nameColour", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
+  const live: SettingKey[] = ["serverName", "nameColour", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "autoUpdate", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
   let restart = false;
   let renamed = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
@@ -365,6 +374,17 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       return;
     }
 
+    // Updates: the status the privileged side wrote, and the admin's requests.
+    if (reads && path === "/update") return sendJson(response, 200, updateInfo(context.dataDir, store.setting("autoUpdate") === "1"));
+    if (method === "POST" && path === "/update") {
+      const install = body.action === "install";
+      if (body.action !== "check" && !install) throw new HttpError(400, "invalid", "action is check or install.");
+      await requestUpdate(context.dataDir, install);
+      store.audit(PANEL.name, install ? "update.install" : "update.check");
+      log.info("panel", install ? "Install update now" : "Check for updates now");
+      return sendJson(response, 200, { ok: true, update: updateInfo(context.dataDir, store.setting("autoUpdate") === "1") });
+    }
+
     // How the server is run (service, tray or by hand). The panel sends only a
     // mode's name; the switch itself runs in an elevated helper (src/service.ts).
     if (reads && path === "/service") return sendJson(response, 200, await serviceInfo());
@@ -509,6 +529,7 @@ export function startPanelServer(context: PanelContext): Promise<PanelServer> {
       store.audit(PANEL.name, "settings.update", Object.keys(body).filter((name) => !/password/i.test(name)).join(", "));
       if (result.renamed) hub.renamed();
       hub.syncHistory();
+      syncAutoUpdate(context.dataDir, store.setting("autoUpdate") === "1");
       return sendJson(response, 200, { ok: true, restartNeeded: result.restart, settings: settingsView(store) });
     }
     if (reads && path === "/logs") return sendJson(response, 200, { lines: recentLogs(300) });

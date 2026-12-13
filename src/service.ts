@@ -30,6 +30,8 @@ export const SERVICE_ID = "InvidVoiceServer";
 export const UNIT = "invid-voice";
 export const TASK_FOLDER = "\\Invid Voice Server\\";
 export const SWITCH_TASK = `${TASK_FOLDER}Switch mode`;
+/** Checks for and installs updates (src/updater.ts) as SYSTEM, every 6 hours and after boot. */
+export const UPDATE_TASK = `${TASK_FOLDER}Update`;
 /** Start, stop and query the service; nothing that changes its configuration. */
 export const SERVICE_CONTROL_RIGHTS = "CCLCSWRPWPLORC";
 const SYSTEM_SID = "S-1-5-18";
@@ -112,6 +114,7 @@ export interface WindowsLayout {
   stateDir: string;
   switchFile: string;
   trayScript: string;
+  updateScript: string;
 }
 
 export function windowsLayout(prefix: string): WindowsLayout {
@@ -126,6 +129,7 @@ export function windowsLayout(prefix: string): WindowsLayout {
     stateDir: at("state"),
     switchFile: at("state", "switch.json"),
     trayScript: at("tray", "tray.ps1"),
+    updateScript: at("update.ps1"),
   };
 }
 
@@ -274,9 +278,11 @@ export interface TaskDefinition {
   workingDirectory: string;
   /** ISO 8601 duration; PT0S is no limit. */
   timeLimit: string;
+  /** Also run on a schedule: after boot, then every few hours. Without it, only when asked. */
+  schedule?: { bootDelay: string; every: string; randomDelay: string };
 }
 
-/** A Task Scheduler definition (written as UTF-16 for `schtasks /create /xml`). No triggers: it runs when asked. */
+/** A Task Scheduler definition (written as UTF-16 for `schtasks /create /xml`). Without a schedule, no triggers: it runs when asked. */
 export function taskXml(task: TaskDefinition): string {
   if ("sid" in task.runAs && !isSid(task.runAs.sid)) throw new Error(`Not a SID: ${task.runAs.sid}`);
   // Only SYSTEM (the service, in service mode) and administrators may see, change or run it.
@@ -288,12 +294,19 @@ export function taskXml(task: TaskDefinition): string {
     `<?xml version="1.0" encoding="UTF-16"?>`,
     `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
     `  <RegistrationInfo><Description>${xml(task.description)}</Description><SecurityDescriptor>${sddl}</SecurityDescriptor></RegistrationInfo>`,
+    ...(task.schedule ? [
+      `  <Triggers>`,
+      `    <BootTrigger><Delay>${task.schedule.bootDelay}</Delay></BootTrigger>`,
+      `    <TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Repetition><Interval>${task.schedule.every}</Interval></Repetition><RandomDelay>${task.schedule.randomDelay}</RandomDelay></TimeTrigger>`,
+      `  </Triggers>`,
+    ] : []),
     `  <Principals><Principal id="Author">${principal}</Principal></Principals>`,
     `  <Settings>`,
     `    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
     `    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`,
     `    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`,
     `    <AllowStartOnDemand>true</AllowStartOnDemand>`,
+    ...(task.schedule ? [`    <StartWhenAvailable>true</StartWhenAvailable>`, `    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>`] : []),
     `    <AllowHardTerminate>true</AllowHardTerminate>`,
     `    <Enabled>true</Enabled>`,
     `    <ExecutionTimeLimit>${task.timeLimit}</ExecutionTimeLimit>`,
@@ -334,6 +347,23 @@ export function switchTask(layout: WindowsLayout): TaskDefinition {
     arguments: `"${layout.main}" service run-switch`,
     workingDirectory: layout.prefix,
     timeLimit: "PT15M",
+  };
+}
+
+/**
+ * Runs update.ps1 from outside the program folder's processes: the installer
+ * it starts stops everything running from there. Working in System32, so the
+ * program folder is free to be moved aside.
+ */
+export function updateTask(layout: WindowsLayout, env: NodeJS.ProcessEnv = process.env): TaskDefinition {
+  return {
+    description: "Checks for Invid Voice Server updates and installs them. Runs every 6 hours, after boot, and when the panel or tray asks.",
+    runAs: { system: true },
+    command: win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    arguments: `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${layout.updateScript}"`,
+    workingDirectory: win32.join(env.SystemRoot || "C:\\Windows", "System32"),
+    timeLimit: "PT1H",
+    schedule: { bootDelay: "PT15M", every: "PT6H", randomDelay: "PT1H" },
   };
 }
 
@@ -894,6 +924,11 @@ export async function serviceCommand(args: string[], options: CliOptions): Promi
     try {
       if (target === "service") await applyService(context, next, previous);
       else await applyTray(context, next, previous, false);
+      // Updates, in every mode. Made once and then left: replacing a task ends
+      // the copy that is running, and the update task runs this installer.
+      if ((await run(windows.schtasks("/Query", "/TN", UPDATE_TASK), 30_000)).code !== 0) {
+        await createTask(UPDATE_TASK, updateTask(layout)).catch((error) => console.log(`Warning: ${(error as Error).message}. The server will not update itself; install new versions by hand.`));
+      }
       // The tray watches (service mode) or runs (tray mode) the server for its account.
       if (target === "service" && next.userSid && (await isSignedIn(next.userSid))) await startTray(layout, next.userSid).catch(() => undefined);
     } catch (error) {

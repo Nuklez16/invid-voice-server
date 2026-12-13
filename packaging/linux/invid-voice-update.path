@@ -1,0 +1,12 @@
+# The web panel's Check now and Install now, and its automatic updates
+# setting: the server (which runs without root) writes this file, and that
+# starts the update check as root.
+[Unit]
+Description=Invid Voice Server update requests
+
+[Path]
+PathModified=/var/lib/invid-voice/update-request.json
+Unit=invid-voice-update.service
+
+[Install]
+WantedBy=multi-user.target

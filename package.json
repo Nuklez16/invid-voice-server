@@ -17,7 +17,8 @@
     "pretest": "cargo build --locked --manifest-path native/Cargo.toml --target-dir native/target --example peer",
     "test": "node --test --test-force-exit 'test/*.test.ts'",
     "build:relay": "node packaging/relay.ts",
-    "package": "npm run build:panel && node packaging/build.ts"
+    "package": "npm run build:panel && node packaging/build.ts",
+    "publish:update": "node packaging/publish.ts"
   },
   "dependencies": {
     "@peculiar/x509": "^1.14.0",

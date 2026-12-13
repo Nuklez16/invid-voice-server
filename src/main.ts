@@ -9,6 +9,7 @@
 //   set <name> <value>     change a setting without the panel, e.g. set panelHost 0.0.0.0
 //   service <action>       how the server is run: status, start, stop, restart,
 //                          enable, disable, mode, install, uninstall (src/service.ts)
+//   update <action>        signed updates: check, run, finish (src/updater.ts)
 
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,6 +21,7 @@ import { log } from "./log.ts";
 import { saveSettings, settingsView } from "./panelServer.ts";
 import { currentRun, SERVICE_HELP, serviceCommand } from "./service.ts";
 import { Store } from "./store.ts";
+import { compareVersions, currentVersion, fetchManifest, finishUpdate, packageKey, runUpdate } from "./updater.ts";
 
 function defaultDataDir(): string {
   if (process.env.INVID_VOICE_DATA) return process.env.INVID_VOICE_DATA;
@@ -37,6 +39,9 @@ const { values, positionals } = parseArgs({
     mode: { type: "string" },
     user: { type: "string" },
     pause: { type: "boolean" },
+    install: { type: "boolean" },
+    target: { type: "string" },
+    result: { type: "string" },
     version: { type: "boolean", short: "v" },
     help: { type: "boolean", short: "h" },
   },
@@ -62,6 +67,9 @@ if (values.help) {
     "  settings               print the settings",
     "  set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)",
     ...SERVICE_HELP,
+    "  update check             say whether a newer version is published",
+    "  update run [--install]   root or SYSTEM: install a newer version if one is due",
+    "                           (--install: even with automatic updates off)",
   ].join("\n"));
   process.exit(0);
 }
@@ -90,6 +98,27 @@ if (command === "service") {
   if (values.pause) {
     process.stdout.write("\nPress Enter to close this window.");
     await new Promise((done) => process.stdin.once("data", done));
+  }
+  process.exit();
+} else if (command === "update") {
+  const [action] = rest;
+  try {
+    if (action === "check") {
+      const manifest = await fetchManifest();
+      const key = packageKey();
+      const newer = key && manifest.packages[key] && compareVersions(manifest.version, currentVersion()) > 0;
+      console.log(newer ? `Version ${manifest.version} is available (this is ${currentVersion()}).` : `Invid Voice Server ${currentVersion()} is up to date.`);
+    } else if (action === "run") {
+      process.exitCode = await runUpdate({ dataDir, force: Boolean(values.install) });
+    } else if (action === "finish") {
+      process.exitCode = finishUpdate({ dataDir, target: values.target, result: values.result });
+    } else {
+      console.error("Usage: invid-voice update check | run [--install]");
+      process.exitCode = 2;
+    }
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exitCode = 1;
   }
   process.exit();
 } else if (command) {

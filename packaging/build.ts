@@ -71,7 +71,7 @@ if (targets.includes("linux")) {
   writeFileSync(join(stage, "app", "bin", "invid-relay"), relayBinary("linux"), { mode: 0o755 });
   mkdirSync(join(stage, "node", "bin"), { recursive: true });
   writeFileSync(join(stage, "node", "bin", "node"), await fromTar("node-linux-x64", `node-v${NODE_VERSION}-linux-x64/bin/node`), { mode: 0o755 });
-  for (const script of ["install.sh", "uninstall.sh", "invid-voice", "invid-voice.service"]) {
+  for (const script of ["install.sh", "uninstall.sh", "invid-voice", "invid-voice.service", "invid-voice-update.service", "invid-voice-update.timer", "invid-voice-update.path"]) {
     cpSync(join(root, "packaging", "linux", script), join(stage, script));
   }
   writeFileSync(join(stage, "VERSION"), `${version}\n`);
@@ -87,7 +87,7 @@ if (targets.includes("win")) {
   writeFileSync(join(stage, "app", "bin", "invid-relay.exe"), relayBinary("win"));
   writeFileSync(join(stage, "node.exe"), await download("node-win-x64"));
   writeFileSync(join(stage, "invid-voice-service.exe"), await download("winsw-win-x64"));
-  for (const script of ["install.ps1", "uninstall.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
+  for (const script of ["install.ps1", "uninstall.ps1", "update.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
     cpSync(join(root, "packaging", "windows", script), join(stage, script));
   }
   // The tray icon: its script and its icons, drawn from the panel's logo.

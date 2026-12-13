@@ -122,7 +122,7 @@ test("an exposed panel serves a renewed certificate, with the same TLS policy", 
   store.setSetting("panelPort", String(panelPort));
   const first = await certificate();
   const panel = await startPanelServer({
-    store, hub: {} as never, voice: {} as never, version: "test", assets: tempDir("assets"), certificate: () => first, restart() {},
+    store, dataDir: tempDir("panel-data"), hub: {} as never, voice: {} as never, version: "test", assets: tempDir("assets"), certificate: () => first, restart() {},
   });
   try {
     const hybrid = { minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", servername: "fingerprint" } as const;

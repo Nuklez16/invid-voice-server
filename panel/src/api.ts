@@ -157,6 +157,8 @@ export interface Settings {
   maxAudioMb: number;
   /** The server holds a history device so newcomers read text history straight away. */
   historyEscrow: boolean;
+  /** Install signed updates as soon as they are published. */
+  autoUpdate: boolean;
   /** Anti-spam; 0 switches each off. */
   spamMessages: number;
   spamMentions: number;
@@ -184,6 +186,24 @@ export interface AuditEntry {
   actor: string;
   action: string;
   detail: string;
+}
+
+/** Updates (src/updater.ts): what the privileged update check last found or did. */
+export interface UpdateInfo {
+  current: string;
+  /** Installed from a release package, so it can update itself. */
+  packaged: boolean;
+  auto: boolean;
+  status: {
+    state: "checking" | "current" | "available" | "downloading" | "installing" | "done" | "failed";
+    current: string;
+    latest: string | null;
+    target: string | null;
+    message: string;
+    checkedAt: number | null;
+    at: number;
+  } | null;
+  checkNow: { available: boolean; reason: string };
 }
 
 /** How the server is run (src/service.ts). */

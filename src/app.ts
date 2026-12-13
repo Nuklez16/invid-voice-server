@@ -13,6 +13,7 @@ import { log } from "./log.ts";
 import { FIRST_KEY_LABEL, startPanelServer, type PanelServer } from "./panelServer.ts";
 import { Store } from "./store.ts";
 import { loadCertificate, renewIn, type Certificate } from "./tls.ts";
+import { syncAutoUpdate } from "./updater.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 /** How soon a failed certificate renewal is tried again. */
@@ -65,8 +66,11 @@ export class App {
       keys: new PassKeys(this.options.keysSource, join(root, "keys", "invid-voice-keys.json")),
       serverId: store.serverId,
     });
+    // The privileged update side reads the panel's setting from a file.
+    syncAutoUpdate(dataDir, setting("autoUpdate") === "1");
     this.panel = await startPanelServer({
       store,
+      dataDir,
       hub: this.hub,
       voice: this.voice,
       version: VERSION,

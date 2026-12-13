@@ -16,6 +16,7 @@ import {
   type PrivilegeKey,
   type Role,
   type ServiceInfo,
+  type UpdateInfo,
   type Settings,
 } from "./api";
 import logo from "./logo.svg";
@@ -1205,6 +1206,14 @@ function SettingsTab({ onSignedOut }: TabProps) {
         </div>
       </Card>
 
+      <Card title="Updates">
+        <label class="check">
+          <input type="checkbox" checked={form.autoUpdate} onChange={(event) => setForm({ ...form, autoUpdate: event.currentTarget.checked })} /> Install updates automatically
+        </label>
+        <p class="muted">The server checks for a new version every 6 hours and after it starts. Each one is signed, and the server installs only what the signature allows. Installing restarts the server, so everyone connected drops for a moment. With this off, you install from here.</p>
+        <UpdateStatus onSignedOut={onSignedOut} />
+      </Card>
+
       <ServiceCard onSignedOut={onSignedOut} />
 
       <Notice>{error}</Notice>
@@ -1216,6 +1225,78 @@ function SettingsTab({ onSignedOut }: TabProps) {
         <button type="button" class="button" disabled={busy} onClick={() => void restart()}>Restart server</button>
       </div>
     </form>
+  );
+}
+
+/** How long the panel keeps checking after Check now or Install now. */
+const UPDATE_WAIT_MS = 10 * 60_000;
+
+/** The update check's last result, and Check now / Install now. */
+function UpdateStatus({ onSignedOut }: TabProps) {
+  const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [askedAt, setAskedAt] = useState(0);
+
+  const load = () => api<UpdateInfo>("/update").then((next) => {
+    setInfo(next);
+    setError("");
+  }, (failure) => {
+    if (failure instanceof ApiError && failure.status === 401) onSignedOut();
+    // While an update installs, the server is briefly away.
+  });
+  useEffect(() => void load(), []);
+  useEffect(() => {
+    if (!askedAt) return;
+    const timer = setInterval(() => {
+      if (Date.now() - askedAt > UPDATE_WAIT_MS) setAskedAt(0);
+      else void load();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [askedAt]);
+
+  async function ask(action: "check" | "install") {
+    if (action === "install" && !confirm("Install the update now? The server restarts, and everyone connected drops for a moment.")) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ update: UpdateInfo }>("/update", { body: { action } });
+      setInfo(result.update);
+      setAskedAt(Date.now());
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!info) return <p class="muted">Loading…</p>;
+  if (!info.packaged) return <p class="muted">This is version {info.current}. Updates install only on a server installed from a release package.</p>;
+  const status = info.status;
+  const working = status && ["checking", "downloading", "installing"].includes(status.state) && Date.now() - status.at < UPDATE_WAIT_MS;
+  const checked = status?.checkedAt ? ` Last checked ${when(status.checkedAt)}.` : "";
+  let line = `This is version ${info.current}. Not checked yet.`;
+  if (status?.state === "checking") line = `This is version ${info.current}. Checking for updates…`;
+  else if (status?.state === "downloading") line = `Downloading version ${status.target}…`;
+  else if (status?.state === "installing") line = `Installing version ${status.target}. The server restarts in a moment.`;
+  else if (status?.state === "available") line = `Version ${status.latest} is available; this is ${info.current}.${checked}`;
+  else if (status?.state === "done" && status.target === info.current) line = `Updated to version ${info.current} ${when(status.at)}.${checked}`;
+  else if (status?.state === "current" || status?.state === "done") line = `Version ${info.current} is up to date.${checked}`;
+  else if (status?.state === "failed") line = `This is version ${info.current}.${checked}`;
+  const offer = status?.latest && status.latest !== info.current && (status.state === "available" || status.state === "failed");
+
+  return (
+    <>
+      <p>{line}</p>
+      {status?.state === "failed" && status.message && <Notice tone="warn">{status.target && status.target !== info.current ? `The update to ${status.target} failed: ` : ""}{status.message}{status.target && status.target !== info.current ? " It is tried again a day later, or now with Install now." : ""}</Notice>}
+      {info.checkNow.available ? (
+        <div class="row">
+          <button type="button" class="button" disabled={busy || Boolean(working)} onClick={() => void ask("check")}>Check now</button>
+          {offer && <button type="button" class="button button--primary" disabled={busy || Boolean(working)} onClick={() => void ask("install")}>Install {status!.latest}</button>}
+        </div>
+      ) : <p class="muted">{info.checkNow.reason}</p>}
+      <Notice>{error}</Notice>
+    </>
   );
 }
 

@@ -484,6 +484,15 @@ test("the panel needs the setup code, then starts and stops voice and manages th
   assert.equal(badColour.status, 400);
   const plain = await call(`${panel}/api/settings`, { method: "PUT", body: { nameColour: null }, cookie });
   assert.equal(plain.body.settings.nameColour, "");
+  // Updates: shown, and refused here since this copy was not installed from a package.
+  const updates = await call(`${panel}/api/update`, { cookie });
+  assert.deepEqual([updates.body.packaged, updates.body.auto, /^\d+\.\d+\.\d+$/.test(updates.body.current)], [false, true, true]);
+  assert.equal((await call(`${panel}/api/update`, { method: "POST", body: { action: "check" }, cookie })).status, 409);
+  assert.equal((await call(`${panel}/api/update`, { method: "POST", body: { action: "reboot" }, cookie })).status, 400);
+  const manual = await call(`${panel}/api/settings`, { method: "PUT", body: { autoUpdate: false }, cookie });
+  assert.deepEqual([manual.body.restartNeeded, manual.body.settings.autoUpdate], [false, false]);
+  assert.equal((await call(`${panel}/api/update`, { cookie })).body.auto, false);
+  assert.equal((await call(`${panel}/api/settings`, { method: "PUT", body: { autoUpdate: "sometimes" }, cookie })).status, 400);
   assert.equal(JSON.stringify(saved.body).includes("scrypt"), false, "hashes never leave the server");
   const locked = await call(`${client}/api/session`, { body: { protocol: 2, deviceId: makeDevice(3).deviceId, pass: issuer.pass(serverId, { id: 3, name: "cy" }) } });
   assert.deepEqual([locked.status, locked.body.error], [403, "password_required"]);
