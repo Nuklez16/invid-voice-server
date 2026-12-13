@@ -31,7 +31,7 @@ Use the pinned OpenMLS 0.10.0-rc.2 and libcrux provider 0.5.0-rc.2 draft suite M
 
 Rotate active voice groups after 30 minutes and online text groups after 60 minutes. The archive epoch is independent. Revoke the previous generation before sending another roster. The `expired` field on a voice revocation and `generation` on `text.expired` identify the retired group. Ignore late responses to superseded exchanges.
 
-Each package, Welcome and confirmation stage has eight seconds with a one-second maintenance interval. Retry a stalled or inconsistent exchange once with a fresh generation. On a second timeout, revoke sessions missing packages, the leader missing a Welcome, or missing confirmers as appropriate. A repeated confirmation disagreement closes all affected sessions because the relay cannot determine who supplied an incorrect exporter. No partial roster receives a grant. Reconnection requires a new ticket.
+Each package, Welcome and confirmation stage has eight seconds with a one-second maintenance interval. Retry a stalled or inconsistent exchange once with a fresh generation. On a second voice timeout, release only voice seats missing packages, the leader missing a Welcome, or missing confirmers as appropriate. A repeated disagreement ends voice for that group because the relay cannot identify the incorrect exporter. Text failure emits `text.failed` with channelId and generation followed by `text.expired`. The next prepare rebuilds the full authorised roster. Neither failure closes unrelated sessions. No partial group receives a grant.
 
 The relay reserves 64 KiB of datagram queue space against video and 16 KiB against system audio to protect speech. These limits are queue policies, not latency guarantees.
 

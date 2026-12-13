@@ -52,3 +52,23 @@ test("a conflicting confirmation never grants a partial group", () => {
   assert.deepEqual(group.maintain(Infinity), []);
   assert.notEqual(group.current("room", "a")!.generation, context.generation);
 });
+
+test("failed text negotiation expires the complete generation without affecting other channels", () => {
+  const events: Array<[string, Record<string, unknown>]> = [];
+  const group = new NativeRooms(() => {}, (session, record) => events.push([session, record]), "text");
+  const members = [a, b, participant("c", 3)];
+  group.sync(members);
+  group.maintain(Infinity);
+  const generation = group.current("room", "a")!.generation;
+  group.handle("a", { op: "text.package", channelId: "room", generation });
+  assert.deepEqual(group.maintain(Infinity), ["b", "c"]);
+  group.failText();
+  for (const { session } of members) {
+    assert.equal(group.current("room", session), undefined);
+    assert.deepEqual(events.filter(([id, e]) => id === session && e.generation === generation)
+      .map(([, e]) => e.event), ["text.roster", "text.failed", "text.expired"]);
+  }
+  group.sync(members);
+  assert.notEqual(group.current("room", "a")!.generation, generation);
+  assert.throws(() => group.handle("a", { op: "text.package", channelId: "room", generation }));
+});

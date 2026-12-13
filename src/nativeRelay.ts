@@ -140,11 +140,13 @@ export class NativeRelay {
 
   private launch(): void {
     this.maintenance = setInterval(() => {
-      const stalled = new Set(this.rooms.maintain());
-      for (const group of [...this.text.values()]) {
-        for (const id of group.maintain()) stalled.add(id);
+      const stalled = this.rooms.maintain().flatMap(id => this.sessions.get(id)?.connection ?? []);
+      if (stalled.length) this.hub.endFailedVoice(stalled);
+      for (const [channel, group] of [...this.text]) {
+        if (!group.maintain().length) continue;
+        this.text.delete(channel);
+        group.failText();
       }
-      for (const id of stalled) this.drop(id);
     }, 1000).unref();
     const child = this.child = spawn(this.binary, [], { windowsHide: true });
     const deadline = setTimeout(() => child.kill(), 10_000);
@@ -275,7 +277,7 @@ export class NativeRelay {
           return;
         }
         const group = text ? this.text.get(id) : this.rooms;
-        if (!group) throw new Refusal("invalid", "The group has expired.");
+        if (!group) throw new Refusal("stale", "The group has expired.");
         group.handle(session, record);
         this.send(session, text, { re, ok: true });
       } catch (error) {

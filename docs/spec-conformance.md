@@ -11,5 +11,5 @@ Protocol 2 is a coordinated development upgrade. See [Native communications](nat
 | Sharing | Windows Graphics Capture, Media Foundation H.264 and process loopback Opus via encrypted datagrams. No media transcoding or retransmission at the relay. |
 | Text | MLS live messages and edits plus persistent signed, AES-GCM encrypted history. Existing hybrid archive wraps, encrypted attachments, files and optional operator history access are retained. |
 | Storage | Server metadata remains visible. Windows protects device private keys with current-user DPAPI inside encrypted IndexedDB. Archive epoch keys and pins retain WebCrypto protection. Retained history does not have per-message forward secrecy. |
-| Devices | One voice connection per person. Online text membership is per registered device. A stalled stage triggers one fresh group before unresponsive sessions are disconnected. |
+| Devices | One voice connection per person. Online text membership is per registered device. A stalled stage triggers one fresh group before releasing affected voice seats or retiring the failed text group. |
 | Verification | Windows device behaviour, packet loss, background performance, screen synchronisation, interoperability and security review need separate validation before release. |

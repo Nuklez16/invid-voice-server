@@ -650,6 +650,17 @@ export class Hub {
       microphone: grant.microphone && !connection.muted && !connection.deafened, screenshare: grant.screenshare };
   }
 
+  /** Release only the affected voice seats. Keep chat and other sessions alive. */
+  endFailedVoice(connections: Connection[]): void {
+    for (const connection of connections) {
+      if (!this.linked(connection) || !connection.channelId) continue;
+      connection.channelId = null;
+      this.seats.delete(connection.member.id);
+      this.tell(connection, "moved", { channelId: null, reason: "Voice encryption could not be confirmed. Check device security codes and rejoin." });
+    }
+    this.broadcastPresence();
+  }
+
   private grantFor(member: Member, channel: Channel) {
     const allowed = !member.serverMuted;
     return {
@@ -1487,7 +1498,8 @@ export class Hub {
     const memberId = connection.member.id;
     const bundle = parseBundle(value, memberId);
     const known = this.store.device(bundle.deviceId);
-    if (this.native && known && known.bundle.ed25519 !== bundle.ed25519) refuse("forbidden", "The registered device key changed.");
+    if (this.native && known && (known.bundle.ed25519 !== bundle.ed25519 ||
+        known.bundle.x25519 !== bundle.x25519 || known.bundle.mlkem !== bundle.mlkem)) refuse("forbidden", "The registered device key changed.");
     if (known && known.userId !== memberId) refuse("forbidden", "That device belongs to someone else.");
     if (!known && this.store.devicesOf(memberId).length >= DEVICES_MAX) {
       refuse("full", `A person can have up to ${DEVICES_MAX} devices on this server.`);

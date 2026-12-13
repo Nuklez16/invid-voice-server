@@ -69,7 +69,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `member.forgotten` | `userId` | Someone left the server's roster (they were banned): drop them from your `member.list`. To everyone still connected |
 | `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
-| `message.updated` | `message` | A message was edited or deleted (`deleted: true`, empty `body`, `sealed: null`) |
+| `message.updated` | `message`, `edited?` | An edit requires `edited: true` and fresh MLS content. Metadata changes preserve content. A message can also be deleted (`deleted: true`, empty `body`, `sealed: null`) |
 | `devices` | `devices` | Every device bundle of everyone not banned (always the whole list) |
 | `history` | `history` | The server's history device bundle, or null |
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |

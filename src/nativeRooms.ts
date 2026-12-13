@@ -86,6 +86,18 @@ export class NativeRooms {
     return [...stalled];
   }
 
+  // A failed text negotiation retires just this channel. The next prepare
+  // must include every authorised reader again, even those who timed out.
+  failText(): void {
+    if (this.scope !== "text") throw new Error("Expected a text group");
+    for (const [channelId, room] of this.rooms) {
+      for (const { session } of room.members) {
+        this.tell(session, { event: "text.failed", channelId, generation: room.generation });
+      }
+    }
+    this.sync([]);
+  }
+
   sync(members: Participant[], renew = new Map<string, boolean>()): void {
     const channels = new Map<string, Participant[]>();
     for (const member of members) {
@@ -135,7 +147,7 @@ export class NativeRooms {
     const [leader, ...rest] = room.members;
     const generation = room.generation;
     const channelId = leader.channelId;
-    if (request.op === this.scope + ".package" && !room.packages.has(session)) {
+    if (request.op === this.scope + ".package" && !room.welcome && !room.packages.has(session)) {
       room.packages.set(session, session === leader.session ? "" : b64(request.package, [1, 8192], "The MLS key package"));
       if (!rest.length) room.welcome = true;
       else if (room.packages.size === room.members.length) {
@@ -165,6 +177,8 @@ export class NativeRooms {
       room.confirmed.add(session);
       if (room.confirmed.size === room.members.length) {
         room.deadline = performance.now() + (this.scope === "voice" ? 30 : 60) * 60_000;
+        room.packages.clear();
+        room.confirmation = undefined;
         for (const member of room.members) this.grant(member, room);
       }
       return;

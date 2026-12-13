@@ -34,6 +34,8 @@ A **device bundle**:
 
 Apps check every bundle's signature, and **pin** each person's devices the first time they see them (trust on first use). A new or changed device for someone already pinned is shown in the server log and in that person's Client info, where both people can compare a **security code**: the first 30 bytes of SHA-384 over that person's device public keys (sorted by `deviceId`, each `ed25519 ‖ x25519 ‖ mlkem`), shown as 12 groups of 5 digits (each group: 20 bits as a number mod 100000). Binding devices to Invid accounts with a signature from Invid.au is planned; until then the server could add a device for someone, which the pinning and security codes reveal.
 
+The native server rejects changes to any of the three registered public keys for a device ID. Desktop keeps original pins and stores explicit security code confirmations per local account and server. A changed verified set requires renewed comparison. An invalid signature from a known device fails closed. An unavailable historical key can leave a readable archive with an unverified sender warning. Only authenticated live text can trigger message notifications.
+
 ## Epochs and keys
 
 Keys belong to a **scope** and a channel: `text` (one per channel, for messages, attachments and channel files) or `voice` (one per voice channel, for its media). Each scope has numbered **epochs**, starting at 1. An epoch has a random 32-byte **epoch secret**, from which the keys are derived:
