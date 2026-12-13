@@ -269,6 +269,8 @@ export { ADMIN_ROLE, EVERYONE_ROLE };
 /** Every setting, with its default. Stored as text. */
 export const DEFAULT_SETTINGS = {
   serverName: "Invid Voice Server",
+  /** Name colour (#rrggbb) for people whose roles have none; empty keeps the app's own text colour. */
+  nameColour: "",
   /** scrypt hash of the password people need to connect; empty means open. */
   serverPassword: "",
   maxUsers: "64",

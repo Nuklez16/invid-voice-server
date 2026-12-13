@@ -87,6 +87,7 @@ function sendImage(response: ServerResponse, type: string, file: string): void {
 export function settingsView(store: Store) {
   return {
     serverName: store.setting("serverName"),
+    nameColour: store.setting("nameColour"),
     hasServerPassword: Boolean(store.setting("serverPassword")),
     maxUsers: Number(store.setting("maxUsers")),
     clientPort: Number(store.setting("clientPort")),
@@ -133,6 +134,11 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     const name = String(input.serverName).trim();
     if (!name || name.length > 60) throw new HttpError(400, "invalid", "The server name must be 1 to 60 characters.");
     next.serverName = name;
+  }
+  if (input.nameColour !== undefined) {
+    const colour = input.nameColour === null ? "" : String(input.nameColour).trim().toLowerCase();
+    if (colour && !/^#[0-9a-f]{6}$/.test(colour)) throw new HttpError(400, "invalid", "The name colour must be #rrggbb, or empty for none.");
+    next.nameColour = colour;
   }
   if (input.maxUsers !== undefined) {
     const max = Number(input.maxUsers);
@@ -211,14 +217,17 @@ export function saveSettings(store: Store, input: Record<string, unknown>): { re
     throw new HttpError(400, "invalid", "A Let's Encrypt certificate needs a domain.");
   }
 
-  const live: SettingKey[] = ["serverName", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
+  const live: SettingKey[] = ["serverName", "nameColour", "maxUsers", "serverPassword", "panelPassword", "maxFileMb", "filesQuotaMb", "maxImageMb", "maxVideoMb", "maxAudioMb", "historyEscrow", "spamMessages", "spamMentions", "spamAttachments", "spamNewMemberMinutes"];
   let restart = false;
+  let renamed = false;
   for (const [key, value] of Object.entries(next) as [SettingKey, string][]) {
     if (store.setting(key) === value) continue;
     store.setSetting(key, value);
     if (!live.includes(key)) restart = true;
+    if (key === "serverName" || key === "nameColour") renamed = true;
   }
-  return { restart, renamed: next.serverName !== undefined };
+  // renamed: what connected apps are told of the server (its name, the name colour) changed.
+  return { restart, renamed };
 }
 
 export interface PanelServer {

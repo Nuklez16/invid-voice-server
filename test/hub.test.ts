@@ -98,6 +98,11 @@ test("connecting gives the server's state and tells everyone who is online", asy
   assert.deepEqual(ana.events("presence").at(-1)!.members.map((member: Frame) => member.username), ["ana", "ben"]);
   assert.equal(hub.info().online, 2);
   assert.equal(hub.attach("not-a-session", { send() {}, close() {} }), null);
+  assert.equal(hello.server.nameColour, null);
+  // A default name colour set in the panel reaches everyone connected.
+  store.setSetting("nameColour", "#3e63dd");
+  hub.renamed();
+  assert.equal(ana.events("server").at(-1)!.server.nameColour, "#3e63dd");
 });
 
 test("joining a channel authorises media and shows where people are", async () => {

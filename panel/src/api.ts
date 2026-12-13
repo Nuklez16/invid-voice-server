@@ -136,6 +136,8 @@ export interface PrivilegeKey {
 
 export interface Settings {
   serverName: string;
+  /** #rrggbb for names whose roles have no colour; "" for the app's own text colour. */
+  nameColour: string;
   hasServerPassword: boolean;
   maxUsers: number;
   clientPort: number;

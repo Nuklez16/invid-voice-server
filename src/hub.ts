@@ -916,7 +916,7 @@ export class Hub {
     this.tell(connection, "hello", {
       protocol: PROTOCOL,
       features: FEATURES,
-      server: { id: this.store.serverId, name: this.store.setting("serverName"), version: this.version },
+      server: this.serverView(),
       me,
       channels,
       categories,
@@ -2599,9 +2599,14 @@ export class Hub {
     this.removeStored(file.id);
   }
 
-  /** The server's name changed in the panel. */
+  /** What apps are told of the server. nameColour: for people whose roles have no colour, null for the app's own. */
+  private serverView() {
+    return { id: this.store.serverId, name: this.store.setting("serverName"), version: this.version, nameColour: this.store.setting("nameColour") || null };
+  }
+
+  /** The server's name or name colour changed in the panel. */
   renamed(): void {
-    this.broadcast("server", { server: { id: this.store.serverId, name: this.store.setting("serverName"), version: this.version } });
+    this.broadcast("server", { server: this.serverView() });
   }
 
   /** Closes every connection, for a shutdown or restart. */
