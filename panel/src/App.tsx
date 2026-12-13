@@ -306,6 +306,8 @@ function ChannelsTab({ onSignedOut }: TabProps) {
   if (!data) return <Notice>{loadError}</Notice>;
   const { channels, bitrates, limits } = data;
   const categories = categoryData?.categories ?? [];
+  // Without a default, a new voice channel becomes it, and the default has no user limit.
+  const hasDefault = channels.some((channel) => channel.isDefault);
   const categoryName = (id: string | null) => categories.find((category) => category.id === id)?.name ?? "None";
   const move = (index: number, by: number) => {
     const ids = channels.map((channel) => channel.id);
@@ -318,7 +320,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
       kind: form.kind,
       categoryId: form.categoryId || null,
       description: form.description,
-      ...(form.kind === "voice" && { userLimit: form.userLimit }),
+      ...(form.kind === "voice" && hasDefault && { userLimit: form.userLimit }),
     },
   });
 
@@ -363,7 +365,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
             <Field label="Category">
               <CategorySelect categories={categories} value={form.categoryId} onChange={(categoryId) => setForm({ ...form, categoryId })} />
             </Field>
-            {form.kind === "voice" && (
+            {form.kind === "voice" && hasDefault && (
               <Field label="User limit" hint="The most people in it at once. 0 is no limit.">
                 <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
               </Field>
@@ -479,7 +481,7 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
   const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare, userLimit: form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
         <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
@@ -496,14 +498,17 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
         </Field>
         {voice && (
           <>
-            <Field label="User limit" hint="The most people in it at once. 0 is no limit. People who can manage channels, and people moved in, still get in.">
-              <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
-            </Field>
+            {/* Everyone lands in the default channel, so it never has a limit. */}
+            {!form.isDefault && (
+              <Field label="User limit" hint="The most people in it at once. 0 is no limit. People who can manage channels, and people moved in, still get in. Lowering it below how many are in now removes nobody; it only keeps newcomers out.">
+                <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
+              </Field>
+            )}
             <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
               <input type="range" min={bitrates.min / 1000} max={bitrates.max / 1000} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
             </Field>
             <label class="check"><input type="checkbox" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} /> Allow screen sharing (up to 1080p)</label>
-            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel</label>
+            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel{!channel.isDefault && form.userLimit > 0 && " (removes its user limit)"}</label>
           </>
         )}
         <div class="row row--end">
