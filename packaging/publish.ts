@@ -3,8 +3,8 @@
 //   npm run package && node packaging/publish.ts [--github]
 //
 // Reads the release credentials from an env file (INVID_RELEASE_ENV, by
-// default /root/.config/invid/release.env): R2_ACCOUNT_ID, AWS_ACCESS_KEY_ID,
-// AWS_SECRET_ACCESS_KEY for the bucket behind updates.invid.au, and
+// default /root/.config/invid/release.env): R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
+// R2_SECRET_ACCESS_KEY for the bucket behind updates.invid.au, and
 // INVID_SERVER_UPDATE_KEY, the Ed25519 signing key (PKCS#8 PEM, base64).
 //
 // Each package goes to voice-server/<version>/ and is read back and checked;
@@ -35,11 +35,11 @@ function loadEnv(path: string): Record<string, string> {
     const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
     if (match && !line.trimStart().startsWith("#")) values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, "$2");
   }
-  // The GitHub secrets' names (UPDATE_R2_*) work too.
+  // An R2 API token's keys. The GitHub secrets' names (UPDATE_R2_*) and AWS_* work too.
   values.R2_ACCOUNT_ID ||= values.UPDATE_R2_ACCOUNT_ID ?? "";
-  values.AWS_ACCESS_KEY_ID ||= values.UPDATE_R2_ACCESS_KEY_ID ?? "";
-  values.AWS_SECRET_ACCESS_KEY ||= values.UPDATE_R2_SECRET_ACCESS_KEY ?? "";
-  for (const name of ["R2_ACCOUNT_ID", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "INVID_SERVER_UPDATE_KEY"]) {
+  values.R2_ACCESS_KEY_ID ||= values.UPDATE_R2_ACCESS_KEY_ID || values.AWS_ACCESS_KEY_ID || "";
+  values.R2_SECRET_ACCESS_KEY ||= values.UPDATE_R2_SECRET_ACCESS_KEY || values.AWS_SECRET_ACCESS_KEY || "";
+  for (const name of ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "INVID_SERVER_UPDATE_KEY"]) {
     if (!values[name]) throw new Error(`${name} is empty in ${path}.`);
   }
   return values;
@@ -48,7 +48,9 @@ function loadEnv(path: string): Record<string, string> {
 const sha256 = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
 
 const env = loadEnv(process.env.INVID_RELEASE_ENV || "/root/.config/invid/release.env");
-const awsEnv = { ...process.env, AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION: "auto", AWS_REQUEST_CHECKSUM_CALCULATION: "WHEN_REQUIRED", AWS_RESPONSE_CHECKSUM_VALIDATION: "WHEN_REQUIRED" };
+// R2 takes the S3 protocol, so uploads go through the AWS CLI pointed at R2,
+// which reads the keys as AWS_*. Nothing goes to Amazon.
+const awsEnv = { ...process.env, AWS_ACCESS_KEY_ID: env.R2_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.R2_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION: "auto", AWS_REQUEST_CHECKSUM_CALCULATION: "WHEN_REQUIRED", AWS_RESPONSE_CHECKSUM_VALIDATION: "WHEN_REQUIRED" };
 const endpoint = `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
 const aws = (...args: string[]) => execFileSync("aws", ["--endpoint-url", endpoint, ...args], { env: awsEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 

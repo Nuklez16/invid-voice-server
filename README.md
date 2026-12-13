@@ -59,7 +59,7 @@ Releases are built and published from a release machine, not GitHub Actions. Bui
 | Name | Value |
 | --- | --- |
 | `R2_ACCOUNT_ID` | Cloudflare account of the `invid-desktop-updates` bucket |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | An R2 S3 API token with Object Read & Write on that bucket |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | The Access Key ID and Secret Access Key of an R2 API token with Object Read & Write on that bucket. R2 takes the S3 protocol, so uploads go through the AWS CLI pointed at R2; nothing goes to Amazon. |
 | `INVID_SERVER_UPDATE_KEY` | The update signing key: Ed25519, PKCS#8 PEM, base64 on one line |
 
 Keep a backup of the signing key. Installed servers accept only updates it signs, and its public half is `UPDATE_PUBLIC_KEY` in `src/updater.ts`.
