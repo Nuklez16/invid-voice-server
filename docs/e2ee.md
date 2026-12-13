@@ -162,4 +162,4 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 
 ## Local storage
 
-Device private keys are kept in IndexedDB, encrypted with AES-256-GCM under a non-extractable WebCrypto key stored beside them, so the raw keys never sit in storage as plain bytes. Epoch secrets are kept the same way so history stays readable offline. Binding this to the Windows account (DPAPI) is planned.
+Windows desktop stores a current-user DPAPI credential in encrypted IndexedDB. Device key generation, signing, hybrid decapsulation and MLS credential use run in Rust. Legacy identities are imported once and checked against the signed public bundle before storage changes. The WebView can request device operations and sees derived wrapping keys and decrypted text. Epoch secrets retain the existing AES-GCM protection under a non-extractable WebCrypto key. A database backup alone cannot restore a Windows device identity to a different profile.

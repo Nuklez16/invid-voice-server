@@ -23,6 +23,9 @@ interface Room {
   welcome: boolean;
   confirmed: Set<string>;
   confirmation?: string;
+  deadline: number;
+  retry: boolean;
+  failed?: boolean;
 }
 
 export class NativeRooms {
@@ -38,29 +41,52 @@ export class NativeRooms {
     this.tell = tell;
   }
 
-  private grant(member: Participant, room?: Room): void {
+  private grant(member: Participant, room?: Room, expired?: string): void {
     const { session, device, user, sender, microphone, screenshare, bitrate, frameMs } = member;
     const ready = room && room.confirmed.size === room.members.length;
     if (this.scope === "text") {
       if (ready && this.grants.get(session) !== room.generation) {
         this.grants.set(session, room.generation);
         this.tell(session, { event: "text.ready", channelId: member.channelId, generation: room.generation });
-      } else if (!room) {
+      } else if (expired) {
         this.grants.delete(session);
-        this.tell(session, { event: "text.expired", channelId: member.channelId });
+        this.tell(session, { event: "text.expired", generation: expired, channelId: member.channelId });
       }
       return;
     }
+    // Tickets start closed. A permission refresh during negotiation must
+    // not reset a client that is already preparing the new generation.
+    if (!ready && !expired) return;
     const grant = { session, device, user, sender, room: ready ? room.generation : "", epoch: ready ? 1 : 0,
       microphone: !!ready && microphone, screenshare: !!ready && screenshare, bitrate, frameMs };
     const key = JSON.stringify(grant);
     if (this.grants.get(session) === key) return;
     this.grants.set(session, key);
     this.publish(grant);
-    this.tell(session, { event: "voice.grant", ...grant, session: undefined });
+    this.tell(session, { event: "voice.grant", expired, ...grant, session: undefined });
   }
 
-  sync(members: Participant[]): void {
+  // Deadlines apply to the whole stage. Duplicate requests cannot extend them.
+  maintain(now = performance.now()): string[] {
+    const stalled = new Set<string>();
+    const renew = new Map<string, boolean>();
+    for (const [id, room] of this.rooms) {
+      if (room.deadline > now) continue;
+      if (room.confirmed.size === room.members.length) renew.set(id, false);
+      else if (!room.retry) renew.set(id, true);
+      else {
+        const missing = room.failed ? room.members : room.packages.size !== room.members.length
+          ? room.members.filter(m => !room.packages.has(m.session))
+          : !room.welcome ? room.members.slice(0, 1)
+          : room.members.filter(m => !room.confirmed.has(m.session));
+        for (const member of missing) stalled.add(member.session);
+      }
+    }
+    if (renew.size) this.sync([...this.rooms.values()].flatMap(room => room.members), renew);
+    return [...stalled];
+  }
+
+  sync(members: Participant[], renew = new Map<string, boolean>()): void {
     const channels = new Map<string, Participant[]>();
     for (const member of members) {
       const list = channels.get(member.channelId) ?? [];
@@ -70,25 +96,26 @@ export class NativeRooms {
     // Revoke the old roster in full before assigning any new room.
     for (const [id, room] of this.rooms) {
       const next = channels.get(id);
-      if (next && next.length === room.members.length && next.every((m, i) =>
-        m.session === room.members[i].session && m.signingKey === room.members[i].signingKey)) {
+      if (!renew.has(id) && next && next.length === room.members.length && next.every((m, i) =>
+        m.session === room.members[i].session && m.signingKey === room.members[i].signingKey &&
+        m.user === room.members[i].user && m.sender === room.members[i].sender && m.device === room.members[i].device)) {
         room.members = next;
         for (const member of next) this.grant(member, room);
         channels.delete(id);
         continue;
       }
       for (const member of room.members) {
-        this.grant(member);
+        this.grant(member, undefined, room.generation);
         this.grants.delete(member.session);
       }
       this.rooms.delete(id);
     }
     for (const [channelId, list] of channels) {
       const generation = randomBytes(32).toString("base64url");
-      this.rooms.set(channelId, { generation, members: list, packages: new Map(), confirmed: new Set(), welcome: false });
+      this.rooms.set(channelId, { generation, members: list, retry: renew.get(channelId) ?? false,
+        deadline: performance.now() + 8000, packages: new Map(), confirmed: new Set(), welcome: false });
       const roster = list.map(({ device, user, signingKey, sender }) => ({ device, user, signingKey, sender }));
       for (const member of list) {
-        this.grant(member);
         this.tell(member.session, { event: this.scope + ".roster", channelId, generation, roster });
       }
     }
@@ -104,6 +131,7 @@ export class NativeRooms {
     const room = this.rooms.get(String(request.channelId));
     if (!room || room.generation !== request.generation ||
         !room.members.some((m) => m.session === session)) return refuse("stale", "Group membership has changed.");
+    if (room.failed) return refuse("stale", "The group is being replaced.");
     const [leader, ...rest] = room.members;
     const generation = room.generation;
     const channelId = leader.channelId;
@@ -111,6 +139,7 @@ export class NativeRooms {
       room.packages.set(session, session === leader.session ? "" : b64(request.package, [1, 8192], "The MLS key package"));
       if (!rest.length) room.welcome = true;
       else if (room.packages.size === room.members.length) {
+        room.deadline = performance.now() + 8000;
         const packages = rest.map((m) => room.packages.get(m.session));
         this.tell(leader.session, { event: this.scope + ".packages", channelId, generation, packages });
       }
@@ -119,15 +148,23 @@ export class NativeRooms {
     if (request.op === this.scope + ".welcome" && session === leader.session && !room.welcome && room.packages.size === room.members.length) {
       const welcome = b64(request.welcome, [1, 700_000], "The MLS welcome");
       room.welcome = true;
+      room.deadline = performance.now() + 8000;
       for (const member of rest) this.tell(member.session, { event: this.scope + ".welcome", channelId, generation, welcome });
       return;
     }
     if (request.op === this.scope + ".confirm" && room.welcome && !room.confirmed.has(session)) {
       const confirmation = b64(request.confirmation, 32, "The group confirmation");
-      if (room.confirmation && room.confirmation !== confirmation) return refuse("invalid", "Group encryption could not be confirmed.");
+      if (room.confirmation && room.confirmation !== confirmation) {
+        // A mismatch cannot identify the dishonest party. Never use first
+        // arrival as authority to expel all the other participants.
+        room.deadline = performance.now();
+        room.failed = true;
+        return refuse("stale", "Group encryption could not be confirmed.");
+      }
       room.confirmation = confirmation;
       room.confirmed.add(session);
       if (room.confirmed.size === room.members.length) {
+        room.deadline = performance.now() + (this.scope === "voice" ? 30 : 60) * 60_000;
         for (const member of room.members) this.grant(member, room);
       }
       return;

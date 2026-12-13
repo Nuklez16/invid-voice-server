@@ -216,7 +216,13 @@ impl Rooms {
             {
                 continue;
             }
-            if peer.conn.datagram_send_buffer_space() >= data.len() {
+            // Leave room for speech when a large keyframe is queued.
+            let reserve = match kind {
+                3 => 65536,
+                2 => 16384,
+                _ => 0,
+            };
+            if peer.conn.datagram_send_buffer_space() >= data.len() + reserve {
                 let _ = peer.conn.send_datagram(data.clone());
             }
         }
@@ -254,6 +260,21 @@ fn listen(setup: Setup) -> Result<Endpoint> {
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(1024 * 1024);
     server.transport_config(Arc::new(transport));
+    if setup.bind.ip().is_unspecified() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        if let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            && socket.set_only_v6(false).is_ok()
+        {
+            socket.set_nonblocking(true)?;
+            socket.bind(&SocketAddr::from(([0u16; 8], setup.bind.port())).into())?;
+            return Ok(Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server),
+                socket.into(),
+                std::sync::Arc::new(quinn::TokioRuntime),
+            )?);
+        }
+    }
     Ok(Endpoint::server(server, setup.bind)?)
 }
 

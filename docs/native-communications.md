@@ -12,7 +12,7 @@ Deploy both sides together after backing up the database, configuration and devi
 
 ## Session and reliable records
 
-Use TCP and UDP on the same configured port, default 9987. HTTPS still carries bootstrap, icons and file transfers. On QUIC stream 0 the client writes the 64 lowercase hexadecimal ASCII ticket bytes. After receiving a single byte with value 2, open the next bidirectional stream and write ASCII T. Wait for the same acknowledgement. Thereafter each record is a four-byte big-endian byte length followed by nonempty UTF-8 JSON. Requests are capped at 1 MiB. Server records allow up to 16 MiB for history pages and quoted replies. Use the second stream for text operations, live messages and their replies. Other operations use stream 0. Sequence records within a stream. Neither stream implies arrival order on the other.
+Use TCP and UDP on the same configured port, default 9987. The relay requests a dual-stack UDP socket and falls back to IPv4 when dual stack is unavailable. The client reuses the TLS probe peer address for QUIC. Allow traffic for each advertised address family. HTTPS still carries bootstrap, icons and file transfers. On QUIC stream 0 the client writes the 64 lowercase hexadecimal ASCII ticket bytes. After receiving a single byte with value 2, open the next bidirectional stream and write ASCII T. Wait for the same acknowledgement. Thereafter each record is a four-byte big-endian byte length followed by nonempty UTF-8 JSON. Requests are capped at 1 MiB. Server records allow up to 16 MiB for history pages and quoted replies. Use the second stream for text operations, live messages and their replies. Other operations use stream 0. Sequence records within a stream. Neither stream implies arrival order on the other.
 
 The server adds a random 32-byte base64url challenge to hello. Register before any other operation. Sign the UTF-8 bytes of `invid-device-proof-v2\n` followed by compact JSON of `[deviceId, challenge]` with the device's Ed25519 key. Send the unpadded base64url signature as `proof` alongside the signed bundle. The ticket and bundle must identify the same device. A connection loss invalidates its media grants and a new handshake requires a fresh ticket.
 
@@ -26,6 +26,14 @@ The operations below use a voice or text prefix. Each includes channelId and the
 4. A `voice.grant` has a sender, room generation, epoch, microphone and screenshare permissions, bitrate and frameMs. Epoch zero closes transmission. Every replacement starts a fresh MLS group at epoch one. The default microphone frame is 10 ms. A server can select 5 ms after a restart. Shared sound stays at 10 ms. AEC and denoising may still buffer 10 ms.
 
 Use the pinned OpenMLS 0.10.0-rc.2 and libcrux provider 0.5.0-rc.2 draft suite MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519 for development. Independent review of this suite and the integration is required before production. Sender keys come from the group exporter with a separate context per media kind and sender. SFrame uses AES-GCM-256 with SHA-512.
+
+## Group lifecycle
+
+Rotate active voice groups after 30 minutes and online text groups after 60 minutes. The archive epoch is independent. Revoke the previous generation before sending another roster. The `expired` field on a voice revocation and `generation` on `text.expired` identify the retired group. Ignore late responses to superseded exchanges.
+
+Each package, Welcome and confirmation stage has eight seconds with a one-second maintenance interval. Retry a stalled or inconsistent exchange once with a fresh generation. On a second timeout, revoke sessions missing packages, the leader missing a Welcome, or missing confirmers as appropriate. A repeated confirmation disagreement closes all affected sessions because the relay cannot determine who supplied an incorrect exporter. No partial roster receives a grant. Reconnection requires a new ticket.
+
+The relay reserves 64 KiB of datagram queue space against video and 16 KiB against system audio to protect speech. These limits are queue policies, not latency guarantees.
 
 ## Text and history
 

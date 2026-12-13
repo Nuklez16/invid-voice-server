@@ -136,7 +136,16 @@ export class NativeRelay {
     this.launch();
   }
 
+  private maintenance?: NodeJS.Timeout;
+
   private launch(): void {
+    this.maintenance = setInterval(() => {
+      const stalled = new Set(this.rooms.maintain());
+      for (const group of [...this.text.values()]) {
+        for (const id of group.maintain()) stalled.add(id);
+      }
+      for (const id of stalled) this.drop(id);
+    }, 1000).unref();
     const child = this.child = spawn(this.binary, [], { windowsHide: true });
     const deadline = setTimeout(() => child.kill(), 10_000);
     child.stderr.resume();
@@ -177,6 +186,7 @@ export class NativeRelay {
   }
 
   close(): void {
+    clearInterval(this.maintenance);
     clearTimeout(this.retry);
     const child = this.child;
     this.child = undefined;

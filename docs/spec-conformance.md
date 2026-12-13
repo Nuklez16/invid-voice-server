@@ -4,12 +4,12 @@ Protocol 2 is a coordinated development upgrade. See [Native communications](nat
 
 | Area | Implementation and limits |
 | --- | --- |
-| Transport | QUIC over UDP for live traffic with separate control and text streams. HTTPS for bootstrap and files. Same TLS 1.3 hybrid group and certificate on both. No TCP fallback for live sessions. |
+| Transport | Dual-stack QUIC over UDP where supported for live traffic with separate control and text streams. HTTPS for bootstrap and files. Same TLS 1.3 hybrid group and certificate on both. No TCP fallback for live sessions. |
 | Encryption | AES-256-GCM preferred in TLS with ChaCha20-Poly1305 also available. MLS uses the draft hybrid ML-KEM-768/X25519 suite. Separate text and voice groups. SFrame protects encoded media. |
 | Authentication | Signed pass, single-use ticket, signed device proof and exact roster checks. Membership changes replace online groups. No publication until all members confirm. |
 | Voice | Windows WASAPI and Rust processing at 48 kHz with 10 ms or 5 ms Opus, per-channel bitrate, RNNoise, echo cancellation, gain control and adaptive playout. Opus DTX and in-band FEC use 10 ms mode. |
 | Sharing | Windows Graphics Capture, Media Foundation H.264 and process loopback Opus via encrypted datagrams. No media transcoding or retransmission at the relay. |
 | Text | MLS live messages and edits plus persistent signed, AES-GCM encrypted history. Existing hybrid archive wraps, encrypted attachments, files and optional operator history access are retained. |
-| Storage | Server metadata remains visible. Local device keys and pins use encrypted IndexedDB. Retained history does not have per-message forward secrecy. |
-| Devices | One voice connection per person. Online text membership is per registered device. A device that fails to confirm can stall the group. |
+| Storage | Server metadata remains visible. Windows protects device private keys with current-user DPAPI inside encrypted IndexedDB. Archive epoch keys and pins retain WebCrypto protection. Retained history does not have per-message forward secrecy. |
+| Devices | One voice connection per person. Online text membership is per registered device. A stalled stage triggers one fresh group before unresponsive sessions are disconnected. |
 | Verification | Windows device behaviour, packet loss, background performance, screen synchronisation, interoperability and security review need separate validation before release. |
