@@ -59,6 +59,21 @@ export interface Channel {
   isDefault: boolean;
   /** Seconds between one person's messages; 0 is off. */
   slowmode: number;
+  /** The category it is listed under, or null. */
+  categoryId: string | null;
+  /** May hold line breaks. */
+  description: string;
+  /** The most people in a voice channel at once; 0 is no limit. */
+  userLimit: number;
+}
+
+/** A heading channels are grouped under in the app. */
+export interface Category {
+  id: string;
+  name: string;
+  /** A Material Symbols name, from the server's list. */
+  icon: string;
+  position: number;
 }
 
 export interface Role {

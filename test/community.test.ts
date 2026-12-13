@@ -12,7 +12,7 @@ import { Hub, PANEL, Refusal, THREAD_IDLE_MS, type Connection, type Socket } fro
 import type { Grant, Voice, VoiceState } from "../src/livekit.ts";
 import { silenceLogs } from "../src/log.ts";
 import { channelPermissions, CHANNEL_KEYS, type Override } from "../src/permissions.ts";
-import { Store } from "../src/store.ts";
+import { SCHEMA, Store } from "../src/store.ts";
 import { makeCommit, makeDevice, makeSealed, tempDir, type TestDevice } from "./helpers.ts";
 
 silenceLogs(true);
@@ -524,12 +524,12 @@ test("servers made before pokes give everyone member.poke once", () => {
   const dir = tempDir("migrate-poke");
   const file = joinPath(dir, "voice.db");
   try {
-    let store = new Store(file);
-    store.close();
+    // A database as it was before pokes: the first seven steps.
     const db = new DatabaseSync(file);
+    for (const step of SCHEMA.slice(0, 7)) db.exec(step);
     db.exec(`UPDATE roles SET permissions = '["channel.view","text.send"]' WHERE id = 'everyone'; PRAGMA user_version = 7;`);
     db.close();
-    store = new Store(file);
+    const store = new Store(file);
     assert.deepEqual(store.role("everyone")!.permissions, ["channel.view", "text.send", "member.poke"]);
     store.close();
     // A new server has it once, not twice.
@@ -896,4 +896,163 @@ test("history pages before, after and around a message, saying whether there is 
   await refused(page({ limit: 101 }), "invalid");
   await refused(page({ limit: 0 }), "invalid");
   await refused(page({ around: "x" }), "invalid");
+});
+
+// 10. Categories, channel descriptions and user limits
+
+test("servers from before categories keep their channels, text and roles, and gain the new fields", () => {
+  const dir = tempDir("migrate-categories");
+  const file = joinPath(dir, "voice.db");
+  try {
+    // A database as it was before categories: every step but the last.
+    const db = new DatabaseSync(file);
+    for (const step of SCHEMA.slice(0, SCHEMA.length - 1)) db.exec(step);
+    db.exec(`INSERT INTO settings (key, value) VALUES ('serverId', 'srv_old');
+      INSERT INTO channels (id, name, kind, topic, position, created_at, is_default, slowmode) VALUES ('ch_a', 'Lobby', 'voice', 'Hi', 0, 1, 1, 0), ('ch_b', 'Chat', 'text', '', 1, 2, 0, 30);
+      INSERT INTO members (id, username, first_seen, last_seen) VALUES (1, 'ana', 1, 1);
+      INSERT INTO messages (channel_id, author_id, body, created_at) VALUES ('ch_b', 1, 'hello', 3);
+      INSERT INTO channels (id, name, kind, topic, position, parent_id, created_at) VALUES ('th_a', 'A thread', 'thread', '', 0, 'ch_b', 4);
+      PRAGMA user_version = ${SCHEMA.length - 1};`);
+    db.close();
+    const store = new Store(file);
+    assert.equal(store.serverId, "srv_old");
+    assert.deepEqual(store.channels().map(({ id, name, topic, slowmode, categoryId, description, userLimit }) => ({ id, name, topic, slowmode, categoryId, description, userLimit })), [
+      { id: "ch_a", name: "Lobby", topic: "Hi", slowmode: 0, categoryId: null, description: "", userLimit: 0 },
+      { id: "ch_b", name: "Chat", topic: "", slowmode: 30, categoryId: null, description: "", userLimit: 0 },
+    ]);
+    assert.equal(store.history("ch_b", null, 10).messages[0].body, "hello");
+    assert.deepEqual(store.categories(), []);
+    // Threads never carry them.
+    const thread = store.channel("th_a")!;
+    assert.equal(thread.kind, "thread");
+    assert.ok(!("categoryId" in thread) && !("description" in thread) && !("userLimit" in thread));
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("categories: channel.manage makes, renames, re-icons and deletes them, everyone hears, the limits hold", async () => {
+  const { store, hub, join, refused, role } = setup();
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const staff = role("Staff", ["channel.manage"]);
+  hub.setMemberRoles(PANEL, 1, [staff.id]);
+  assert.deepEqual(ben.events("hello")[0].categories, []);
+
+  await refused(ben.ask({ op: "category.create", name: "Games", icon: "sports_esports" }), "forbidden");
+  const { category } = await ana.ask({ op: "category.create", name: "  Games ", icon: "sports_esports" });
+  assert.deepEqual(category, { id: category.id, name: "Games", icon: "sports_esports", position: 0 });
+  assert.match(category.id, /^ca_\w{12}$/);
+  assert.deepEqual(ben.events("categories").at(-1)!.categories, [category]);
+  const second = hub.createCategory(PANEL, { name: "Events", icon: "calendar_month" });
+  assert.equal(second.position, 1);
+
+  await refused(ana.ask({ op: "category.create", name: "", icon: "folder" }), "invalid");
+  await refused(ana.ask({ op: "category.create", name: "x".repeat(41), icon: "folder" }), "invalid");
+  await refused(ana.ask({ op: "category.create", name: "Odd", icon: "not_an_icon" }), "invalid");
+  await refused(ana.ask({ op: "category.create", name: "Odd" }), "invalid");
+
+  const { category: renamed } = await ana.ask({ op: "category.update", id: category.id, name: "Gaming", icon: "bolt" });
+  assert.deepEqual([renamed.name, renamed.icon], ["Gaming", "bolt"]);
+  assert.equal((await ana.ask({ op: "category.update", id: category.id, icon: "star" })).category.name, "Gaming");
+  await refused(ana.ask({ op: "category.update", id: category.id, icon: "nope" }), "invalid");
+  await refused(ana.ask({ op: "category.update", id: "ca_missing", name: "X" }), "not_found");
+  await refused(ben.ask({ op: "category.update", id: category.id, name: "Mine" }), "forbidden");
+  await refused(ben.ask({ op: "category.delete", id: category.id }), "forbidden");
+  assert.deepEqual(ben.events("categories").at(-1)!.categories.map((item: Frame) => [item.name, item.icon]), [["Gaming", "star"], ["Events", "calendar_month"]]);
+
+  // Deleting one leaves its channels, uncategorised, and everyone gets the channels again.
+  const [lobby] = store.channels();
+  await ana.ask({ op: "channel.update", channelId: lobby.id, categoryId: category.id });
+  assert.equal(ben.events("channels").at(-1)!.channels[0].categoryId, category.id);
+  await ana.ask({ op: "category.delete", id: category.id });
+  assert.equal(store.channels()[0].categoryId, null);
+  assert.equal(ben.events("channels").at(-1)!.channels[0].categoryId, null);
+  assert.deepEqual(ben.events("categories").at(-1)!.categories.map((item: Frame) => item.id), [second.id]);
+  await refused(ana.ask({ op: "category.delete", id: category.id }), "not_found");
+  assert.deepEqual(store.auditLog().filter((entry) => entry.action.startsWith("category.")).map((entry) => entry.action).reverse(),
+    ["category.create", "category.create", "category.update", "category.update", "category.delete"]);
+
+  // At most 50.
+  for (let index = store.categories().length; index < 50; index += 1) hub.createCategory(PANEL, { name: `C${index}`, icon: "folder" });
+  await refused(() => hub.createCategory(PANEL, { name: "One more", icon: "folder" }), "full");
+});
+
+test("channels take a category, a description and, voice only, a user limit", async () => {
+  const { store, hub, join, refused } = setup();
+  const ana = join(1, "ana");
+  store.grantRole(1, "admin", "test");
+  const games = hub.createCategory(PANEL, { name: "Games", icon: "sports_esports" });
+
+  const { channel } = await ana.ask({ op: "channel.create", name: "Raid", categoryId: games.id, description: " Line one\nLine two \u0007", userLimit: 5 });
+  assert.deepEqual([channel.categoryId, channel.description, channel.userLimit], [games.id, "Line one\nLine two", 5]);
+  const { channel: chat } = await ana.ask({ op: "channel.create", name: "chat", kind: "text" });
+  assert.deepEqual([chat.categoryId, chat.description, chat.userLimit], [null, "", 0]);
+  assert.equal(ana.events("hello")[0].channels[0].userLimit, 0);
+
+  await refused(ana.ask({ op: "channel.create", name: "Big", kind: "text", userLimit: 3 }), "invalid");
+  await refused(ana.ask({ op: "channel.update", channelId: chat.id, userLimit: 3 }), "invalid");
+  await ana.ask({ op: "channel.update", channelId: chat.id, userLimit: 0, description: "Rules\n\n1. Be nice" });
+  assert.equal(store.channels().find((item) => item.id === chat.id)!.description, "Rules\n\n1. Be nice");
+  for (const userLimit of [-1, 100, 2.5, "5"]) await refused(ana.ask({ op: "channel.update", channelId: channel.id, userLimit }), "invalid");
+  await refused(ana.ask({ op: "channel.update", channelId: channel.id, description: "x".repeat(2001) }), "invalid");
+  await ana.ask({ op: "channel.update", channelId: channel.id, description: "x".repeat(2000), userLimit: 99 });
+  await refused(ana.ask({ op: "channel.update", channelId: channel.id, categoryId: "ca_missing" }), "not_found");
+  await refused(ana.ask({ op: "channel.update", channelId: channel.id, categoryId: 7 }), "invalid");
+  const { channel: cleared } = await ana.ask({ op: "channel.update", channelId: channel.id, categoryId: null, userLimit: 0 });
+  assert.deepEqual([cleared.categoryId, cleared.userLimit, cleared.description.length], [null, 0, 2000]);
+  // Leaving them out changes nothing.
+  await ana.ask({ op: "channel.update", channelId: channel.id, categoryId: games.id });
+  assert.equal((await ana.ask({ op: "channel.update", channelId: channel.id, name: "Raid night" })).channel.categoryId, games.id);
+});
+
+test("a full voice channel refuses newcomers with full, except channel.manage, a moderator's move, and whoever is already in or reconnecting", async () => {
+  const { store, hub, join, refused, role } = setup();
+  const [lobby, gaming] = store.channels();
+  hub.updateChannel(PANEL, lobby.id, { userLimit: 2 });
+  const ana = join(1, "ana");
+  const ben = join(2, "ben");
+  const cy = join(3, "cy");
+  await ana.ask({ op: "channel.join", channelId: lobby.id });
+  await ben.ask({ op: "channel.join", channelId: lobby.id });
+  await assert.rejects(cy.ask({ op: "channel.join", channelId: lobby.id }), (error) => error instanceof Refusal && error.code === "full" && error.message === "This channel is full.");
+
+  // Joining again where you already are is fine, from this device or another.
+  await ana.ask({ op: "channel.join", channelId: lobby.id });
+  const second = join(1, "ana", { device: makeDevice(1) });
+  await second.ask({ op: "channel.join", channelId: lobby.id });
+  assert.equal(second.connection.channelId, lobby.id);
+
+  // A dropped connection keeps its seat while the session can come back.
+  hub.detach(ben.connection, 1006);
+  await refused(cy.ask({ op: "channel.join", channelId: lobby.id }), "full");
+  const again = hub.attach(ben.token, { send() {}, close() {} })!;
+  await hub.handle(again, { op: "channel.join", channelId: lobby.id });
+  assert.equal(again.channelId, lobby.id);
+
+  // Leaving frees a seat.
+  await hub.handle(again, { op: "channel.leave" });
+  await cy.ask({ op: "channel.join", channelId: lobby.id });
+  await cy.ask({ op: "channel.join", channelId: gaming.id });
+
+  // channel.manage (and so Admin) walks in; a moderator's move puts anyone in.
+  const dan = join(4, "dan");
+  await hub.handle(again, { op: "channel.join", channelId: lobby.id });
+  await refused(dan.ask({ op: "channel.join", channelId: lobby.id }), "full");
+  hub.setMemberRoles(PANEL, 4, [role("Builder", ["channel.manage"]).id]);
+  await dan.ask({ op: "channel.join", channelId: lobby.id });
+  const mover = role("Mover", ["member.move"]);
+  hub.setMemberRoles(PANEL, 1, [mover.id]);
+  await second.ask({ op: "member.move", userId: 3, channelId: lobby.id });
+  assert.equal(cy.connection.channelId, lobby.id);
+  assert.equal(hub.presence().filter((person) => person.channelId === lobby.id).length, 4);
+});
+
+test("the server lists its features in /api/info and hello", () => {
+  const { hub, join } = setup();
+  const features = ["categories", "channel.description", "channel.limit"];
+  assert.deepEqual(hub.info().features, features);
+  assert.deepEqual(join(1, "ana").events("hello")[0].features, features);
+  assert.equal(hub.info().protocol, 1);
 });

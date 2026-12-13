@@ -308,6 +308,12 @@ small {
   outline: none;
 }
 
+textarea.input {
+  padding: 8px 12px;
+  resize: vertical;
+  font: inherit;
+}
+
 .input:focus {
   border-color: var(--ui-accent);
   box-shadow: var(--ui-focus-ring);

@@ -14,7 +14,7 @@ Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP 
 
 ## Connecting
 
-1. `GET /api/info` returns `{ protocol, serverId, name, passwordRequired, online, maxUsers, version }`.
+1. `GET /api/info` returns `{ protocol, serverId, name, passwordRequired, online, maxUsers, version, features }`. See Features.
 2. The app asks Invid.au for a **voice pass** addressed to `serverId` (`POST https://invid.au/mobile/voice/pass`). The pass is an EdDSA JWT valid for 60 seconds with `iss`, `aud`, `sub` (account id), `name`, `avatar`, `iat`, `exp`, `jti`.
 3. `POST /api/session` with `{ pass, password? }` returns `{ ok, token, expiresAt }`. `expiresAt` is two minutes away: open the WebSocket before then. The server checks the signature against Invid's published keys (`https://invid.au/.well-known/invid-voice-keys.json`), that `aud` is its own id, the times, and that the pass was not used before. Failures: `401 bad_pass`, `403 banned`, `403 password_required`, `403 wrong_password`, `503 full`, `429 slow_down`.
 4. `WS /api/ws?token=<token>` opens the live connection. The server sends `hello` first. Then send `device.register` (see End-to-end encryption), which says which device this connection is.
@@ -27,6 +27,14 @@ Media goes directly between the app and LiveKit: UDP 7882, or TCP 7881 when UDP 
 
 HTTP errors are `{ ok: false, error, message }`; `message` is written for people.
 
+**Features.** Abilities added without a new protocol version are listed by name in `features`, in `/api/info` and `hello`. An app shows what a server lists and hides the rest; an older server has no `features` at all, which means none. An older app ignores fields and events it does not know, so these never break it.
+
+| Feature | What the server does |
+| --- | --- |
+| `categories` | Categories (`hello.categories`, the `categories` event, `category.*` requests) and a channel's `categoryId` |
+| `channel.description` | A channel's `description` |
+| `channel.limit` | A voice channel's `userLimit`, enforced on `channel.join` |
+
 ## Live connection
 
 Frames are JSON text. The app sends requests `{ id, op, … }` and gets `{ re: id, ok: true, … }` or `{ re: id, ok: false, error, message }`; some refusals add fields beside `error` (`retryAfter` in milliseconds for `slow_down` and `slow_mode`; `timeoutUntil` and `retryAfter` for `timed_out`). The server sends events `{ event, … }` at any time.
@@ -37,9 +45,10 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `protocol`, `server`, `me`, `channels`, `members`, `voice`, `limits`, `emojis`, `devices`, `history`, `roles`, `overrides`, `channelPermissions`, `reads` | Full state on connect. `limits` is `{ message, bitrate, file, attachments: { image, video, audio }, mentions: { users, roles, total }, pins, devices }` (`attachments` in bytes, 0 refuses that kind; `message` is the most characters of plain text before sealing; `mentions.users` 20 and `mentions.roles` 5 per message, `mentions.total` the server's anti-spam limit on people and roles together, 0 for none; `pins` 50 a channel; `devices` 5 at once). `channels` holds only channels you can view. `roles` is every role (as the `roles` event), `overrides` every override of the channels you can view, `channelPermissions` as the `permissions` event, `reads` your read markers `[{ channelId, lastReadId, mentions }]` (channels and threads without one are left out: treat them as `lastReadId: 0, mentions: 0`). `devices` and `history`: see End-to-end encryption |
+| `hello` | `protocol`, `features`, `server`, `me`, `channels`, `categories`, `members`, `voice`, `limits`, `emojis`, `devices`, `history`, `roles`, `overrides`, `channelPermissions`, `reads` | Full state on connect. `limits` is `{ message, bitrate, file, attachments: { image, video, audio }, mentions: { users, roles, total }, pins, devices }` (`attachments` in bytes, 0 refuses that kind; `message` is the most characters of plain text before sealing; `mentions.users` 20 and `mentions.roles` 5 per message, `mentions.total` the server's anti-spam limit on people and roles together, 0 for none; `pins` 50 a channel; `devices` 5 at once). `channels` holds only channels you can view; `categories` is every category, in order. `roles` is every role (as the `roles` event), `overrides` every override of the channels you can view, `channelPermissions` as the `permissions` event, `reads` your read markers `[{ channelId, lastReadId, mentions }]` (channels and threads without one are left out: treat them as `lastReadId: 0, mentions: 0`). `devices` and `history`: see End-to-end encryption |
 | `channels` | `channels` | The channels you can view changed (always the whole list, in order; threads are not in it). Sent only when your list differs from the last one you got |
 | `presence` | `members` | Who is online and where (always the whole list, each person once). Each is `{ id, username, avatar, channelId, muted, deafened, serverMuted, admin, away, awayMessage, roles, devices, timeoutUntil }`: `channelId`, `muted` and `deafened` come from the device in voice (else the most recently active one), `away` is true only when every device is away, `roles` are role ids (not `everyone`), `devices` how many devices are connected, `timeoutUntil` when a time-out ends (ms) or null |
+| `categories` | `categories` | A category was made, renamed, given another icon or deleted: every category, in order, to everyone. After a delete, `channels` follows with its channels' `categoryId` null |
 | `roles` | `roles` | The roles changed: every role, bottom (`everyone`, position 0) to top (`admin`) |
 | `overrides` | `channelId`, `overrides` | A channel's permission overrides changed (all of that channel's), to the people who can view it |
 | `permissions` | `permissions` | Your effective permissions per channel you can view, `{ [channelId]: string[] }` (channel keys; an Admin's list is every channel key). Re-sent whenever it changes: roles, overrides, channels. Threads use their channel's |
@@ -67,9 +76,11 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `replaced` | | You connected from somewhere else |
 | `closing` | `reason` | The server is shutting down or restarting |
 
-Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault, slowmode }`; `codec` is `"opus"`. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. `slowmode` is seconds between one person's messages (0 is off). The default channel is always a voice channel. `parentId` is null except on threads.
+Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault, slowmode, categoryId, description, userLimit }`; `codec` is `"opus"`. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. `slowmode` is seconds between one person's messages (0 is off). The default channel is always a voice channel. `parentId` is null except on threads. `categoryId` is the category it is listed under, or null. `description` is up to 2000 characters and may hold line breaks (`""` for none). `userLimit` is the most people in a voice channel at once, 0 to 99, 0 meaning no limit; it is always 0 on a text channel.
 
-A **thread** is a channel with `kind: "thread"`, `parentId` (its text or voice channel), and also `originId` (the message it started from, or null), `creatorId`, `archived`, `locked`, `count` (messages, not counting deleted ones), `lastAt` (the last message's time, or null) and `createdAt`; its `slowmode` is its channel's. Threads are not in `channels`; list them with `threads.list`. A thread id works wherever a channel id does for text (history, send, typing, pins, files, keys, read markers); it has no voice.
+A **category** is `{ id, name, icon, position }`: `name` is 1 to 40 characters, `icon` a Material Symbols name, one of `folder`, `sports_esports`, `emoji_events`, `campaign`, `groups`, `shield`, `school`, `videocam`, `mic`, `star`, `bolt`, `local_fire_department`, `military_tech`, `calendar_month`, `coffee`, `lock`. Lower `position` comes first. A server has at most 50. Categories only group the channel list: `channel.reorder` still orders the channels as one flat list, and permissions do not depend on them.
+
+A **thread** is a channel with `kind: "thread"`, `parentId` (its text or voice channel), without `categoryId`, `description` and `userLimit`, and also `originId` (the message it started from, or null), `creatorId`, `archived`, `locked`, `count` (messages, not counting deleted ones), `lastAt` (the last message's time, or null) and `createdAt`; its `slowmode` is its channel's. Threads are not in `channels`; list them with `threads.list`. A thread id works wherever a channel id does for text (history, send, typing, pins, files, keys, read markers); it has no voice.
 
 A **message** is `{ id, channelId, author: { id, username, avatar }, body, sealed, createdAt, editedAt, deleted, attachments, replyTo, reactions, mentions, pinnedAt, pinnedBy, thread }`: `sealed` is `{ epoch, device, iv, ct }` (null for messages from before encryption, whose plain text is in `body`, and for deleted ones); `body` is empty for every sealed message. `mentions` is the mention metadata it was sent or last edited with, `{ users: number[], roles: string[], everyone: boolean, here: boolean }`, or null. `pinnedAt` (ms) and `pinnedBy` (user id) are null unless pinned. `thread` is `{ id, name, count, lastAt }` for the thread started from it, or null; it is kept current with `message.updated` (new messages in the thread, renames).
 
@@ -81,7 +92,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 
 | `op` | Fields | Reply | Who |
 | --- | --- | --- | --- |
-| `channel.join` | `channelId` | `channelId`, `token` | `voice.connect` (`forbidden`); refused (`invalid`) for a text channel or thread. Joining from another of your devices takes voice over from it (`voice.elsewhere`) |
+| `channel.join` | `channelId` | `channelId`, `token` | `voice.connect` (`forbidden`); refused (`invalid`) for a text channel or thread. Joining from another of your devices takes voice over from it (`voice.elsewhere`). A voice channel holding `userLimit` people refuses newcomers with `full` ("This channel is full."), except people with `channel.manage` (so Admins); joining again where you already are, from any device, is never refused, nor is coming back within two minutes after your connection dropped or was replaced while in it (the seat is kept that long). `member.move` puts people in regardless |
 | `channel.leave` | | | Anyone |
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |
 | `typing` | `channelId` | | Anyone who can view it; passed on at most every 2 seconds per connection, and again at once after they send. Ignored without `text.send` or while timed out |
@@ -97,10 +108,13 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `thread.update` | `threadId`, any of `name`, `archived`, `locked` | `thread` | Whoever started it may rename and archive or unarchive it (not when locked); `text.manage` may do anything, and only it locks. Threads archive by themselves after 7 days without a message |
 | `threads.list` | `channelId`, `archived?` | `threads` | Anyone who can view it. Open threads, or with `archived: true` the archived ones; most recently active first |
 | `key.redeem` | `key` | | Anyone; gives the Admin role once |
-| `channel.create` | `name`, `kind?` (`"voice"`, the default, or `"text"`), `topic?`, `bitrate?`, `screenshare?`, `slowmode?` | `channel` | `channel.manage` |
-| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true`, `slowmode` (seconds, 0 to 21600) | `channel` | `channel.manage`; a different `kind` is refused (`invalid`), as is `isDefault` on a text channel and any thread (use `thread.update`) |
+| `channel.create` | `name`, `kind?` (`"voice"`, the default, or `"text"`), `topic?`, `bitrate?`, `screenshare?`, `slowmode?`, `categoryId?`, `description?`, `userLimit?` | `channel` | `channel.manage` |
+| `channel.update` | `channelId`, any of `name`, `topic`, `bitrate`, `screenshare`, `isDefault: true`, `slowmode` (seconds, 0 to 21600), `categoryId` (null for none), `description` (up to 2000 characters, line breaks kept, trimmed), `userLimit` (a whole number, 0 to 99) | `channel` | `channel.manage`; a different `kind` is refused (`invalid`), as is `isDefault` or a non-zero `userLimit` on a text channel, and any thread (use `thread.update`). A `categoryId` that is not a category is `not_found` |
 | `channel.delete` | `channelId` | | `channel.manage`, which deletes its threads too; a thread also with `text.manage` in its channel (sends `thread.deleted`) |
 | `channel.reorder` | `ids` | | `channel.manage` |
+| `category.create` | `name`, `icon` | `category` | `channel.manage`. It goes last. More than 50 is `full`; a name out of range or an icon not in the list is `invalid`. Sends `categories` |
+| `category.update` | `id`, any of `name`, `icon` | `category` | `channel.manage`. Sends `categories` |
+| `category.delete` | `id` | | `channel.manage`. Its channels stay, with `categoryId` null. Sends `categories`, then `channels` |
 | `channel.permissions` | `channelId`, `target` (`"everyone"` or a role id), `allow`, `deny` (channel keys; both empty removes the override) | | `channel.manage`. Not on threads. A key in both lists, or a server key, is `invalid`; an unknown target `not_found`. Sends `overrides` |
 | `role.create` | `name` (up to 32), `colour?`, `permissions?`, `mentionable?`, `hoist?` | `role` | `role.manage` and a role of your own; it goes in just above everyone |
 | `role.update` | `roleId`, any of `name`, `colour`, `permissions`, `mentionable`, `hoist` | `role` | `role.manage` + rank. everyone can't be renamed; Admin's permissions can't change |
@@ -125,7 +139,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `e2ee.commit` | `commit` | `created`, `stored` | Anyone, from their own device |
 | `e2ee.keys` | `channelId` | `latest`, `epochs` | Anyone with a registered device |
 
-Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `slow_mode`, `timed_out`, `too_many_devices`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `server_error`.
+Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `slow_mode`, `timed_out`, `too_many_devices`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `server_error`. `full` means something has reached its limit: the server (on `POST /api/session`), a voice channel (on `channel.join`), or a count such as pins, reactions, devices, categories or file storage.
 
 `info` is `{ id, username, admin, channelId, connectedMs, idleMs, ping, stats, devices }` (`connectedMs` since their first connection, `idleMs` since the last activity on any of them, the rest from the device in voice, else the most recently active). `ping` is the server's measured round trip to that app in milliseconds (null until measured). `idleMs` is the time since the person last did anything or spoke. `stats` is what that person's app last sent in `stats.report` plus `at`, or null when they are not in a channel: rates are bytes a second, losses are percentages, and none of it is measured by the server.
 
