@@ -68,6 +68,11 @@ try {
     const signed = pass();
     assert.equal(check({pass:signed}), "Hello");
     assert.equal(check({pass:signed}), "BadPass");
+    if (process.env.INVID_TEST_PROTECTED === "1") {
+      assert.equal(check({protected: [pass()]}), "Hello");
+      assert.equal(check({protected: [], account: 9}), "Credential");
+      assert.equal(check({protected: []}), "Registration");
+    }
   }
   if (!legacy) {
     const login = (extra = {}, type = "application/json") => new Promise((resolve, reject) => {

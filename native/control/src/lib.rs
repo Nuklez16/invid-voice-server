@@ -34,6 +34,7 @@ fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::
     Ok(())
 }
 pub mod admission;
+mod device;
 pub mod discovery;
 pub mod lease;
 pub mod pass;

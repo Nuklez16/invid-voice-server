@@ -23,6 +23,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) struct Security {
+    pub registry: Mutex<crate::device::Registry>,
     pub keys: Keys,
     pub password: Option<Zeroizing<String>>,
     pub banned: HashSet<u64>,
@@ -33,8 +34,9 @@ struct Entry {
     name: String,
     avatar: Option<String>,
     challenge: String,
+    device: String,
     joined: bool,
-    deadline: Instant,
+    deadline: Option<Instant>,
     _lease: Lease,
 }
 
@@ -81,7 +83,7 @@ impl Sessions {
             .lock()
             .expect("sessions")
             .values()
-            .filter(|e| e.joined && e.deadline > Instant::now())
+            .filter(|e| e.joined && e.deadline.is_none_or(|d| d > Instant::now()))
             .map(|e| e.user)
             .collect::<HashSet<_>>()
             .len()
@@ -151,12 +153,13 @@ impl Sessions {
                 body,
             )
             .await?;
+        let device = B64.encode(checked.device());
         let user = checked.identity().id;
         let name = checked.identity().username.clone();
         let avatar = checked.identity().avatar.clone();
         let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
         let at = Instant::now();
-        entries.retain(|_, entry| entry.deadline > at);
+        entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
         // Reserve capacity before issuing a ticket. Parallel requests cannot
         // both take the final place, even before their QUIC connections arrive.
         let held = entries.values().filter(|e| e.user == user).count();
@@ -196,8 +199,9 @@ impl Sessions {
                 name,
                 avatar,
                 challenge,
+                device,
                 joined: false,
-                deadline: at + Duration::from_secs(30),
+                deadline: Some(at + Duration::from_secs(30)),
                 _lease: lease,
             },
         );
@@ -209,7 +213,7 @@ impl Sessions {
         self.entries
             .lock()
             .expect("sessions")
-            .retain(|_, e| e.deadline > now);
+            .retain(|_, e| e.deadline.is_none_or(|d| d > now));
     }
 
     pub(super) fn event(&self, event: Value) {
@@ -220,7 +224,61 @@ impl Sessions {
         let Some(entry) = entries.get_mut(id) else {
             return;
         };
-        if entry.deadline <= Instant::now() {
+        if entry.deadline.is_some_and(|d| d <= Instant::now()) {
+            entries.remove(id);
+            return;
+        }
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.joined
+            && entry.deadline.is_some()
+        {
+            let record = &event["record"];
+            let user = entry.user;
+            let device = entry.device.clone();
+            let challenge = entry.challenge.clone();
+            let valid_id = record["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && id.len() <= 128)
+                || record["id"].is_u64();
+            let other = entries
+                .iter()
+                .find(|(_, e)| e.deadline.is_none() && e.device == device && e.user == user)
+                .map(|(id, _)| id.clone());
+            if valid_id
+                && record["op"] == "device.register"
+                && (other.is_some()
+                    || entries
+                        .values()
+                        .filter(|e| e.user == user && e.deadline.is_none())
+                        .count()
+                        < 5)
+                && self
+                    .security
+                    .registry
+                    .lock()
+                    .expect("device registry")
+                    .register(user, &device, &challenge, record)
+                    .is_some()
+                && self
+                    .relay
+                    .apply(Command::Deliver {
+                        session: Some(id.to_owned()),
+                        sessions: vec![],
+                        record: json!({"re":record["id"],"ok":true}),
+                        text: false,
+                    })
+                    .is_ok()
+            {
+                if let Some(old) = other {
+                    entries.remove(&old);
+                }
+                if let Some(registered) = entries.get_mut(id) {
+                    registered.deadline = None;
+                    registered.challenge.clear();
+                }
+                return;
+            }
             entries.remove(id);
             return;
         }
@@ -240,7 +298,7 @@ impl Sessions {
                     .is_ok()
                 {
                     entry.joined = true;
-                    entry.deadline = Instant::now() + Duration::from_secs(30);
+                    entry.deadline = Some(Instant::now() + Duration::from_secs(30));
                     return;
                 }
             }

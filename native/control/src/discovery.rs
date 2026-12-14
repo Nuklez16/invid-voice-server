@@ -84,6 +84,7 @@ fn snapshot(
             .map(|id| Ok(u64::try_from(id?)?))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         Some(Security {
+            registry: std::sync::Mutex::new(crate::device::Registry::load(&tx)?),
             password,
             banned,
             keys,
