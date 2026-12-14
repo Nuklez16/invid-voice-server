@@ -49,3 +49,132 @@ fn protocol_two_pass_lifecycle() {
         Err(Refusal::Expired)
     ));
 }
+
+#[tokio::test]
+async fn admission_preserves_ordering_and_limits() {
+    use invid_control::admission::{Admission, Error, Policy};
+    use serde_json::json;
+    use std::collections::HashSet;
+    #[derive(Deserialize)]
+    struct Login {
+        keys: String,
+        password: String,
+        logins: Vec<String>,
+    }
+    let output = Command::new("node").arg("tests/pass.mjs").output().unwrap();
+    assert!(output.status.success());
+    let f: Login = serde_json::from_slice(&output.stdout).unwrap();
+    let keys = Keys::from_jwks(f.keys.as_bytes()).unwrap();
+    let admission = Admission::new(Passes::new("srv_test".to_owned(), 32));
+    let peer = "127.0.0.1".parse().unwrap();
+    let mapped = "::ffff:127.0.0.1".parse().unwrap();
+    let banned = HashSet::from([7]);
+    let empty = HashSet::new();
+    let policy = || Policy {
+        keys: &keys,
+        banned: &empty,
+        password_record: Some(&f.password),
+        relay_available: true,
+    };
+    let body = |index: usize, password: &str| {
+        serde_json::to_vec(&json!({
+            "deviceId":"AAAAAAAAAAAAAAAAAAAAAA", "pass":f.logins[index],
+            "protocol":2,"password":password
+        }))
+        .unwrap()
+    };
+    let now = 1_000_000;
+    let login = body(0, "sample");
+    for (key, bad, expected) in [
+        ("protocol", json!(1), Error::Protocol),
+        ("deviceId", json!("AAAAAAAAAAAAAAAAAAAAAB"), Error::Invalid),
+    ] {
+        let mut bad_login: serde_json::Value = serde_json::from_slice(&login).unwrap();
+        bad_login[key] = bad;
+        assert_eq!(
+            admission
+                .check(
+                    peer,
+                    now,
+                    policy(),
+                    &serde_json::to_vec(&bad_login).unwrap()
+                )
+                .await
+                .err(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        admission
+            .check(
+                peer,
+                now,
+                Policy {
+                    relay_available: false,
+                    ..policy()
+                },
+                &login
+            )
+            .await
+            .err(),
+        Some(Error::Unavailable)
+    );
+    let checked = admission.check(peer, now, policy(), &login).await.unwrap();
+    assert_eq!(checked.identity.id, 7);
+    assert_eq!(checked.device, [0; 16]);
+    assert_eq!(
+        admission
+            .check(
+                peer,
+                now,
+                Policy {
+                    banned: &banned,
+                    ..policy()
+                },
+                &body(1, "")
+            )
+            .await
+            .err(),
+        Some(Error::Banned)
+    );
+    assert_eq!(
+        admission
+            .check(peer, now, policy(), &body(2, ""))
+            .await
+            .err(),
+        Some(Error::PasswordRequired)
+    );
+    let wrong = body(3, "incorrect");
+    assert_eq!(
+        admission.check(peer, now, policy(), &wrong).await.err(),
+        Some(Error::WrongPassword)
+    );
+    for _ in 0..7 {
+        assert_eq!(
+            admission.check(mapped, now, policy(), &wrong).await.err(),
+            Some(Error::Pass(Refusal::Replay))
+        );
+    }
+    let other = "127.0.0.2".parse().unwrap();
+    assert_eq!(
+        admission
+            .check(peer, now, policy(), &body(4, ""))
+            .await
+            .err(),
+        Some(Error::SlowDown)
+    );
+    assert!(
+        admission
+            .check(
+                other,
+                now,
+                Policy {
+                    password_record: None,
+                    ..policy()
+                },
+                &body(4, "")
+            )
+            .await
+            .is_ok()
+    );
+}
