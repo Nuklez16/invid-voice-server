@@ -62,3 +62,9 @@ Run the following only inside a clean, disposable Windows x64 VM with an interac
 ```
 
 Repeat from a clean snapshot with `-Mode Tray`. The second installation must inherit the original mode, user and certificate. Check the panel, service, relay and private backup automatically, then inspect tray interaction, firewall rules, scheduled tasks, mode switching and a restart manually. The scripts parsed under PowerShell 7.7.1 on Linux. No Windows execution is claimed. Private Actions run 49340180372 was refused before starting due to the account billing or spending limit. No self-hosted runner was available in this repository.
+
+## Rebuilt Debian package measurements
+
+The Debian 12 compatible package tested above has a different relay from the original baseline. On the Debian 13 x64 host with four available CPUs, Node 24.22.1, kernel 6.12.107+deb13-amd64 and concurrent browser tests, [the rebuilt package](../benchmarks/bridge-debian12-compatible.json) reached the panel in 586.13 ms on its first start. The three warm restarts had medians of 510.19 ms, 117928 KiB private and 127448 KiB summed RSS. The median sampled idle CPU rounded to 0.0% of one core. These samples include the bundled Node runtime.
+
+In [eight alternating fresh starts per package](../benchmarks/bridge-debian12-paired.json) on the same loaded host, the legacy median was 673.80 ms and the rebuilt median was 672.83 ms. Variation between runs exceeded the difference between versions. No startup improvement is established. Use the same commands as the earlier comparison, with the rebuilt archive verified against the SHA-256 above. These are panel availability measurements under variable load, separate from real voice readiness.
