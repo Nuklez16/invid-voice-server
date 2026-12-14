@@ -26,7 +26,7 @@ On a failed start the installer attempts to stop the candidate, retain the chang
 - In a disposable root-capable environment, run `bash test/bridge-linux.sh <trusted-0.5.4.tar.gz> <trusted-1.0.0.tar.gz>`. The test ran real application and relay binaries on loopback with simulated systemd and account management. It passed a failed start, restoration and retry. The certificate and server ID were retained. A database table and file created during the failed start survived only in the recovery copy.
 - The desktop engine ran 12 encrypted integration tests against each packaged server. This used synthetic voice input. No hardware latency conclusion follows.
 
-Windows service and tray upgrades, power interruption recovery, full archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
+For the bridge, Windows client editions, Server 2019, sudden power loss and final release verification remain open. For 1.1.0, native operation, full archive migration, permissions and panel parity, hardware and 512-client validation remain outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
 
 ## Bridge measurements
 
@@ -61,7 +61,7 @@ Run the following only inside a clean, disposable Windows x64 VM with an interac
 .\test\windows-bridge.ps1 -LegacyZip $old -CandidateZip $new -CandidateSHA256 $verifiedDigest -Mode Service -DisposableGuest
 ```
 
-Repeat from a clean snapshot with `-Mode Tray`. The second installation must inherit the original mode, user and certificate. The script uses the same fixture as the Debian test to compare a populated legacy database, server ID, file contents and certificate with the upgraded installation and private backup. Check the panel, service, relay and private backup automatically, then inspect tray interaction, firewall rules, scheduled tasks, mode switching and a restart manually. The scripts parsed under PowerShell 7.7.1 on Linux. No Windows execution is claimed. Private Actions run 49365618368 was refused before starting due to the account billing or spending limit. No self-hosted runner was available in this repository.
+Repeat from a clean snapshot with `-Mode Tray`. The second installation must inherit the original mode, user and certificate. The script uses the same fixture as the Debian test to compare a populated legacy database, server ID, file contents and certificate with the upgraded installation and private backup. Check the panel, service, relay and private backup automatically, then inspect tray interaction, firewall rules, scheduled tasks, mode switching and a restart manually. The hosted results below cover service restarts and tray mode switching. Operator interaction with the notification area and scheduled execution after a real reboot still need inspection.
 
 ## Rebuilt Debian package measurements
 
@@ -79,9 +79,19 @@ Keep both program trees and all data. Move the candidate aside on its own filesy
 
 ### Manual build checks
 
-An owner dispatch of Release packages on develop builds the two 1.0.0 archives, verifies their checksums after download and runs the Linux interruption test and Windows Server 2025 service test in separate disposable hosted guests. Each test pins its 0.5.4 input. Only a version tag can reach the separate draft job. The build and installation jobs have read-only repository access. The workflow does not publish an update feed.
+The owner can dispatch Release packages on develop. The default builds both archives and the installer. Each guest checks the candidate checksums and pins the 0.5.4 input. Only a tag can reach the draft job. Installation jobs have read-only repository access. Use disposable guests only.
 
-The workflow passed actionlint and the inline Windows step passed PowerShell syntax validation. GitHub declined the earlier private package run before starting a runner because of account billing or spending controls. No hosted Windows service result is available. Tray integration still needs the interactive guest test above. Do not assign destructive installer tests to a persistent runner.
+On 15 December 2026 (Melbourne) GitHub accepted [the private package build](https://github.com/Nuklez16/invid-voice-server/actions/runs/49370316189) at b920b76. The original Windows test failed because it looked for run-mode.json in ProgramData. Both installers put it in the program directory. The first signed test also looked in the Linux location for update status. Windows keeps it at state/update.json under the program directory. Both test paths were corrected. These fixes leave the packaged product unchanged.
+
+| File from run 49370316189 | SHA-256 |
+|---|---|
+| Windows ZIP | `94bfc1e5f9b006ed5df8686c3308e05499dc4b0d333f551489c6c8e45a975861` |
+| Windows setup | `accb40da515dc08eece57912368814aafbbd9b21e84091b280687c59f1c34b04` |
+| Debian TAR.GZ | `ded7f775a901a2473b352cd34e23292e6a57454c1a5fdff595e116f7bbdc9596` |
+
+[ZIP installation](https://github.com/Nuklez16/invid-voice-server/actions/runs/49371643660) and [signed update](https://github.com/Nuklez16/invid-voice-server/actions/runs/49372497965) passed on Server 2022 and 2025 in service mode and Server 2025 in tray mode. The signed run used the installed 0.5.4 update.ps1 and a loopback TLS fixture. It rejected a modified ZIP, installed the intact archive, verified the server ID, stored records, certificate and private backup and exercised service restart or tray-to-service-to-tray switching. This does not exercise the setup wizard. Both Debian 12 and 13 passed the signed systemd rehearsal with the exact hosted archive, including failed startup recovery and both backup comparisons.
+
+To repeat while the reviewed artifact is retained, dispatch with recheck_bridge enabled. Supply only previously signed fixture JSON in signed_fixture for the signed path. The input is visible to workflow readers. Never include keys, tokens or operator data. The test uses a disposable TLS certificate scoped to child Node processes. No production feed is written. For a different artifact first review the run, commit, package hashes and fixture together and update the pinned run ID.
 
 ### Parent-first stop on Debian
 
@@ -98,3 +108,17 @@ Earlier Linux archives inherited checkout permissions. Two builds differed in th
 On 15 December 2026 two Linux builds from the same staged panel, Debian 12 sysroot and locked dependencies under umasks 002 and 022 produced identical SHA-256 `fc7384ad107f5191c51cfc309632e6aa469c253fe6acc008991dc463ef281b62`. The archive contained 232 directories at 0755, six executable files at 0755 and 1,302 regular files at 0644. This comparison covers these build inputs and host only.
 
 The exact archive above passed the locally signed 0.5.4 upgrade rehearsal on Debian 12 and 13, including tampered download rejection, failed startup recovery, both backup digests, retry and restart. The separate SIGKILL installer test with simulated service management passed. The new mode check rejected the earlier group-writable archive. Type checking and all 140 server tests passed without skips. The signed fixture stayed local. No production manifest was published. Recheck any subsequently built release candidate.
+
+### Windows failure recovery
+
+[Run 49373349302](https://github.com/Nuklez16/invid-voice-server/actions/runs/49373349302) passed on Server 2022 and 2025 service installations and Server 2025 tray mode. Before the signed updater test, a separate disposable copy of the installer wrote a marker and threw an error just before commit. The original ZIP was left intact. The test required the expected error, restored 0.5.4 panel and relay, matching mode, account, data and certificate, and a marker exclusively in the quarantined failed-data tree. After a successful signed retry both private snapshots passed integrity, ACL and content checks. This simulates a handled installer failure. A power cut can prevent the recovery handler from running.
+
+### Rebuilt Windows setup and candidate files
+
+In [the initial setup rehearsal](https://github.com/Nuklez16/invid-voice-server/actions/runs/49373577789) Server 2022 returned zero from setup without reaching the expected panel version. The precise cause of that installer failure was not captured. The NSIS failure branch displayed an error but could return success. Commit e99d29c sets exit status 1 when the child installer fails. Treat the earlier setup file in the table above as superseded.
+
+[Run 49374162697](https://github.com/Nuklez16/invid-voice-server/actions/runs/49374162697) built the replacement. The test created a staging conflict, required failure status 1 and verified that 0.5.4 still served the original data. After removing the empty conflict directory, silent setup updated the installed server. Service restart on Server 2022 and 2025 and both mode switches on Server 2025 passed. The checks included the scheduled updater account and script, TCP and UDP 9987 firewall rules, certificate, stored data and backup. They did not cover clicking through the installer screens.
+
+The pinned recheck workflow now uses this second run. The TAR.GZ hash was unchanged. The Windows setup SHA-256 is `5b7e2d3025fe4faf11ed8d3d6097e67a7173481aa38e0b363eb4b5f4b03939e7`. The ZIP SHA-256 is `063b23af17de4e29098d68351c721a195ce8cf726629042dd3a860c86d7717a4`. Use test_setup for the wizard test or signed_fixture for the independent updater and recovery test. Run these separately.
+
+[Run 49375427565](https://github.com/Nuklez16/invid-voice-server/actions/runs/49375427565) repeated the signed updater, forced recovery and both backup comparisons against the replacement ZIP. All three Windows guests passed, including task and firewall checks and restart or mode switching. The isolated Linux interruption test passed as well. The signed fixture was provided to the private verification workflow. Neither the signing key nor a live manifest was part of the workflow.
