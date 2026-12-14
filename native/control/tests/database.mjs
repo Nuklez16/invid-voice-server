@@ -43,6 +43,23 @@ try {
     const db = new DatabaseSync(path);
     try { db.exec(sql); } finally { db.close(); }
   }
+  // Each rejected copy still has schema version 11 and a valid server ID.
+  for (const sql of [
+    "DROP TABLE epoch_wraps",
+    "ALTER TABLE channel_overrides RENAME COLUMN target TO other",
+    "ALTER TABLE messages DROP COLUMN sealed",
+    "ALTER TABLE devices RENAME TO original_devices; CREATE VIEW devices AS SELECT * FROM original_devices"
+  ]) {
+    edit(sql);
+    const changed = readFileSync(path);
+    bridge(1);
+    check(1);
+    assert.deepEqual(readFileSync(path), changed);
+    writeFileSync(path, before);
+    bridge(0);
+  }
+  edit("CREATE TABLE operator_notes (note TEXT)");
+  bridge(0);
   edit("PRAGMA user_version=12");
   bridge(1);
   check(1);

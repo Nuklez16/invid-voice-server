@@ -13,6 +13,7 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if version != 11 {
         return Err("expected voice database schema 11".into());
     }
+    schema::check(&tx)?;
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" || tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
@@ -28,6 +29,7 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 pub mod pass;
 pub mod permissions;
+mod schema;
 pub mod update;
 
 /// Check the administrator-owned installation and a stopped database copy

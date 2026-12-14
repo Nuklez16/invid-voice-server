@@ -130,3 +130,9 @@ The pinned recheck workflow now uses this second run. The TAR.GZ hash was unchan
 In all three cases the original setup executable refused to proceed and retained both trees. Recovery at this exact point was manual. The test confirmed that the normal path was absent, .old contained 0.5.4 and .new contained 1.0.0. It moved the staged tree aside, restored .old, reinstated the original run mode and account, then checked panel health, relay, certificate and stored data before retrying setup. Both private backup copies passed the data and access checks. The Linux interruption test also passed.
 
 This procedure assumes the new program has never run. If that cannot be established, preserve the live data, both program trees and the backup for reconciliation before attempting recovery. Never overwrite newer writes with a snapshot. Process termination does not cover power loss or storage failure.
+
+### Native 1.1.0 database preflight
+
+The read-only control command checks the 20 application tables in the same transaction as the integrity, foreign-key and identity checks. The fixture in `native/control/src/schema-11.json` comes from a fresh 1.0.0 Store. Each tuple records the column name, declared type, NOT NULL flag and primary-key position in SQLite column order. The application tables must be ordinary strict rowid tables. Unrelated operator tables are allowed. Do not repair the database by changing user_version or recreating a missing archive table.
+
+Run `cargo build --locked --manifest-path native/Cargo.toml -p invid-control` followed by `node native/control/tests/database.mjs native/target/debug/invid-control`. The fixture checks intact databases and rejects a missing epoch table, renamed override field, missing sealed messages field and a view substituted for devices. This check cannot prove that every historical record is present, validate all constraints or authenticate the installation.
