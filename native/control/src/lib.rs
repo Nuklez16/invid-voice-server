@@ -28,3 +28,4 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 pub mod pass;
 pub mod permissions;
+pub mod update;

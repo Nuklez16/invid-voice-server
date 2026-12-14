@@ -139,3 +139,11 @@ This component has no live HTTP integration or key refresh task. Preserve the bu
     unshare -n bash -c 'ip link set lo up && runuser -u nobody -- env -i PATH=/usr/bin:/bin python3 benchmarks/legacy.py --package native/target/reference'
 
 Fresh panel response at 328.68 ms, warm median 315.18 ms. Warm medians for Node plus relay were 122904 KiB private and 128268 KiB summed RSS. Idle CPU measured 0 to 0.1% of one core. Compare future packaged builds to this run. Executable page sharing and host activity can affect private and startup figures. The extracted package does not exercise systemd or the installer.
+
+## Offline update compatibility
+
+Build from native with cargo build --locked -p invid-control --example check_package. Run target/debug/examples/check_package with the package key, simulated installed version, a local copy of the signed feed and the archive. This reads files only. The example accepts a test version on the command line. A production updater must obtain the actual installed version from a trusted installation.
+
+On Debian 13 the embedded Ed25519 key verified the existing signed 0.5.4 manifest. Using a simulated source version 0.5.3, the native verifier accepted the Linux x64 tar.gz and Windows x64 ZIP from dist after streaming size and SHA-256 verification. It refused the same version and rejected the Windows ZIP against the Linux entry. Unit tests cover tampering, traversal, malformed versions, incorrect hashes, truncation and trailing bytes. The native parser requires exact versioned filenames, stricter than the 0.5.4 prefix rule. Future filename changes need compatibility review.
+
+This validates neither Windows execution nor installation. A privileged updater still needs protected staging, safe archive extraction, version rechecks, database and file backups, gated writes, health checks and rollback. No signing material, production manifest or binary is included here.
