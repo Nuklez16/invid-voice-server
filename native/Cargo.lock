@@ -391,6 +391,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "invid-relay",
+ "quinn",
  "rusqlite",
  "rustls",
  "scrypt",

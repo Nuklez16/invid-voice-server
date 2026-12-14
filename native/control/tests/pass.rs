@@ -120,8 +120,8 @@ async fn admission_preserves_ordering_and_limits() {
         Some(Error::Unavailable)
     );
     let checked = admission.check(peer, now, policy(), &login).await.unwrap();
-    assert_eq!(checked.identity.id, 7);
-    assert_eq!(checked.device, [0; 16]);
+    assert_eq!(checked.identity().id, 7);
+    assert_eq!(*checked.device(), [0; 16]);
     assert_eq!(
         admission
             .check(

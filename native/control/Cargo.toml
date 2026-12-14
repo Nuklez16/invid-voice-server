@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+invid-relay = { path = ".." }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,3 +20,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs","
 scrypt = { version = "0.12", default-features = false, features = ["alloc"] }
 subtle = "2.6"
 zeroize = "1"
+
+[dev-dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

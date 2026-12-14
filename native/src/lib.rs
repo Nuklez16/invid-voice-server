@@ -245,7 +245,11 @@ impl Rooms {
         // the connection closes when they are done or after a short wait.
         if let Some(p) = self.remove(id) {
             let conn = p.conn;
-            tokio::spawn(async move {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                conn.close(1u32.into(), b"revoked");
+                return;
+            };
+            runtime.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 conn.close(1u32.into(), b"revoked");
             });
@@ -644,7 +648,10 @@ impl Relay {
                 .set_server_config(Some(server_config(&cert, &key)?));
             return Ok(());
         }
-        self.state.lock().unwrap().command(command)
+        self.state
+            .lock()
+            .map_err(|_| "relay state unavailable")?
+            .command(command)
     }
 
     pub fn sweep(&self) {

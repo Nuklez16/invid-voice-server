@@ -104,8 +104,8 @@ struct Request {
 }
 
 pub struct Checked {
-    pub identity: Identity,
-    pub device: [u8; 16],
+    pub(crate) identity: Identity,
+    pub(crate) device: [u8; 16],
 }
 
 /// Supplied by the server, never deserialised from the request. None denotes
@@ -196,6 +196,15 @@ impl Admission {
             }
         }
         Ok(Checked { identity, device })
+    }
+}
+
+impl Checked {
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    pub fn device(&self) -> &[u8; 16] {
+        &self.device
     }
 }
 
