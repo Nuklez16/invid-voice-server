@@ -213,6 +213,8 @@ Section "Invid Voice Server"
   Pop $0
   ${If} $0 != 0
     StrCpy $Failed 1
+    ; Silent callers must be able to distinguish a failed upgrade.
+    SetErrorLevel 1
     DetailPrint "Setup failed (exit code $0). The lines above say why."
     StrCpy $FinishTitle "Invid Voice Server wasn't installed"
     StrCpy $FinishText "Setup stopped. The details on the previous page say what happened and what is running now.$\r$\n$\r$\nThe server's logs are in ProgramData\InvidVoice\logs."

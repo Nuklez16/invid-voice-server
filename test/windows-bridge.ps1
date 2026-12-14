@@ -52,7 +52,10 @@ function Assert-BridgeState([string]$version, [string]$expectedMode = $Mode) {
     } catch { Start-Sleep -Milliseconds 500 }
     Start-Sleep -Milliseconds 500
   }
-  if (-not $running) { throw 'Panel did not return the expected version.' }
+  if (-not $running) {
+    $installed = (Get-Content -LiteralPath (Join-Path $program VERSION) -Raw).Trim()
+    throw "Panel version check failed. Expected $version, installed $installed, observed $($state.version)."
+  }
   $config = Get-Content -LiteralPath (Join-Path $program 'run-mode.json') -Raw | ConvertFrom-Json
   if ($config.mode -ne $expectedMode -or $config.userSid -ne $account) { throw 'Installation mode or account changed.' }
   $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
@@ -110,11 +113,24 @@ if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
   & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program
 } elseif ($env:CHECK_SETUP -eq 'true') {
   $setup = Join-Path (Split-Path $CandidateZip) 'invid-voice-server-1.0.0-win-x64-setup.exe'
-  if ((Get-FileHash -LiteralPath $setup).Hash -ne 'accb40da515dc08eece57912368814aafbbd9b21e84091b280687c59f1c34b04') {
+  $name = [regex]::Escape((Split-Path $setup -Leaf))
+  $hash = @(Select-String -Path (Join-Path (Split-Path $setup) 'SHA256SUMS') -Pattern ("^([a-f0-9]{64})  " + $name + '$'))
+  if ($hash.Count -ne 1 -or (Get-FileHash -LiteralPath $setup).Hash -ne $hash[0].Matches[0].Groups[1].Value) {
     throw 'Unexpected setup executable.'
   }
-  $setupRun = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -PassThru
-  if (!$setupRun.WaitForExit(300000) -or $setupRun.ExitCode -ne 0) { throw 'Silent setup failed.' }
+  function Invoke-SetupFixture {
+    $setupRun = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -PassThru
+    if (!$setupRun.WaitForExit(300000)) { throw 'Setup did not exit.' }
+    return $setupRun.ExitCode
+  }
+  # Simulate an interrupted staging tree. It must not be silently replaced.
+  $blocked = New-Item -ItemType Directory -Path "$program.new"
+  if ((Invoke-SetupFixture) -ne 1) { throw 'Setup did not report the staging conflict.' }
+  Assert-BridgeState '0.5.4'
+  if ((Get-BridgeDigest) -cne $expected) { throw 'Preflight changed legacy data.' }
+  [IO.Directory]::Delete($blocked.FullName)
+  Write-Output 'Silent setup refused a staging conflict and retained 0.5.4.'
+  if ((Invoke-SetupFixture) -ne 0) { throw 'Silent setup failed.' }
   Write-Output 'Setup exited. Checking installed state.'
 } else {
   Install-BridgeFixture $CandidateZip '1.0.0'
