@@ -76,6 +76,31 @@ $expected = Get-BridgeDigest seed
 $cert = Join-Path $data 'tls\self-signed.crt'
 $before = (Get-FileHash -LiteralPath $cert).Hash
 if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
+  # Before the independent signed retry, fault only a throwaway copy of
+  # the installer after it starts the new program. The ZIP stays intact.
+  $fault = Join-Path $root 'rollback'
+  Expand-Archive -LiteralPath $CandidateZip -DestinationPath $fault
+  $script = Join-Path $fault 'invid-voice-server-1.0.0-win-x64\install.ps1'
+  $source = [IO.File]::ReadAllText($script)
+  $mark = '  # Last: nothing after this can fail and need the old version back.'
+  if ([regex]::Matches($source, [regex]::Escape($mark)).Count -ne 1) { throw 'Unknown installer commit point.' }
+  $interrupt = @'
+  Set-Content -LiteralPath (Join-Path $data 'failed-write') -Value 'quarantine' -Encoding ASCII
+  throw 'Simulated failure before committing the upgrade.'
+'@
+  [IO.File]::WriteAllText($script, $source.Replace($mark, $interrupt), [Text.Encoding]::UTF8)
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $script *> $null
+  if ($LASTEXITCODE -eq 0) { throw 'Faulted installer reported success.' }
+  Assert-BridgeState '0.5.4'
+  $failed = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
+  if ($failed.Count -ne 1) { throw 'Expected a rollback snapshot.' }
+  $quarantine = Join-Path $failed[0].FullName 'failed-data\failed-write'
+  if ((Get-Content -LiteralPath $quarantine -Raw).Trim() -ne 'quarantine' -or
+      (Test-Path -LiteralPath (Join-Path $data 'failed-write')) -or
+      (Get-FileHash $cert).Hash -ne $before -or (Get-BridgeDigest) -cne $expected) {
+    throw 'Windows recovery did not restore the original state and isolate later writes.'
+  }
+  Write-Output 'Pre-commit failure restored 0.5.4 and quarantined new writes.'
   & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program
 } else {
   Install-BridgeFixture $CandidateZip '1.0.0'
@@ -84,21 +109,24 @@ Assert-BridgeState '1.0.0'
 if ((Get-FileHash -LiteralPath $cert).Hash -ne $before) { throw 'Certificate changed.' }
 if ((Get-BridgeDigest) -cne $expected) { throw 'Server identity or stored data changed during upgrade.' }
 $snapshots = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
-if ($snapshots.Count -ne 1) { throw 'Expected one pre-upgrade backup.' }
-$backup = $snapshots[0].FullName
-$acl = Get-Acl -LiteralPath $backup
-if (-not $acl.AreAccessRulesProtected) { throw 'Backup inherits permissions.' }
-foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-  if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544')) {
-    throw 'Unexpected backup access.'
+$expectedCount = if ($env:CHECK_SIGNED_UPDATE -eq 'true') { 2 } else { 1 }
+if ($snapshots.Count -ne $expectedCount) { throw 'Unexpected number of backups.' }
+foreach ($snapshot in $snapshots) {
+  $backup = $snapshot.FullName
+  $acl = Get-Acl -LiteralPath $backup
+  if (-not $acl.AreAccessRulesProtected) { throw 'Backup inherits permissions.' }
+  foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544')) {
+      throw 'Unexpected backup access.'
+    }
   }
+  & (Join-Path $program 'node.exe') (Join-Path $program 'app\src\upgrade.ts') data (Join-Path $backup 'data')
+  if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
+  if ((Get-FileHash -LiteralPath (Join-Path $backup 'data\tls\self-signed.crt')).Hash -ne $before) {
+    throw 'Backup certificate changed.'
+  }
+  if ((Get-BridgeDigest backup $backup) -cne $expected) { throw 'Stored data differs in backup.' }
 }
-& (Join-Path $program 'node.exe') (Join-Path $program 'app\src\upgrade.ts') data (Join-Path $backup 'data')
-if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
-if ((Get-FileHash -LiteralPath (Join-Path $backup 'data\tls\self-signed.crt')).Hash -ne $before) {
-  throw 'Backup certificate changed.'
-}
-if ((Get-BridgeDigest backup $backup) -cne $expected) { throw 'Stored data differs in backup.' }
 Write-Output "Bridge install and backup checks passed in $Mode mode."
 
 if ($Mode -eq 'Tray') {
