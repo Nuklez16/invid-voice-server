@@ -53,7 +53,7 @@ function Assert-BridgeState([string]$version, [string]$expectedMode = $Mode) {
     Start-Sleep -Milliseconds 500
   }
   if (-not $running) { throw 'Panel did not return the expected version.' }
-  $config = Get-Content -LiteralPath (Join-Path $data 'run-mode.json') -Raw | ConvertFrom-Json
+  $config = Get-Content -LiteralPath (Join-Path $program 'run-mode.json') -Raw | ConvertFrom-Json
   if ($config.mode -ne $expectedMode -or $config.userSid -ne $account) { throw 'Installation mode or account changed.' }
   $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
   if (($expectedMode -eq 'Service') -ne ($svc -and $svc.Status -eq 'Running')) { throw 'Unexpected service state.' }
