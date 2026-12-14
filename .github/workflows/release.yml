@@ -7,6 +7,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      signed_fixture:
+        description: Optional signed JSON fixture for the pinned private package run. Never supply a key.
+        type: string
+        required: false
       recheck_bridge:
         description: Recheck the reviewed b920b76 packages on disposable guests
         type: boolean
@@ -112,6 +116,8 @@ jobs:
       - name: Upgrade the Windows installation and verify the private backup
         if: runner.os == 'Windows'
         shell: powershell
+        env:
+          CHECK_SIGNED_UPDATE: ${{ inputs.recheck_bridge && inputs.signed_fixture != '' }}
         run: |
           $zip = 'invid-voice-server-1.0.0-win-x64.zip'
           $line = Select-String -Path candidate/SHA256SUMS -Pattern ('^([a-f0-9]{64})  ' + [regex]::Escape($zip) + '$')

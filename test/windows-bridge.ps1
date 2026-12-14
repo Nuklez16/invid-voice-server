@@ -75,7 +75,11 @@ Assert-BridgeState '0.5.4'
 $expected = Get-BridgeDigest seed
 $cert = Join-Path $data 'tls\self-signed.crt'
 $before = (Get-FileHash -LiteralPath $cert).Hash
-Install-BridgeFixture $CandidateZip '1.0.0'
+if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
+  & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program -DataDir $data
+} else {
+  Install-BridgeFixture $CandidateZip '1.0.0'
+}
 Assert-BridgeState '1.0.0'
 if ((Get-FileHash -LiteralPath $cert).Hash -ne $before) { throw 'Certificate changed.' }
 if ((Get-BridgeDigest) -cne $expected) { throw 'Server identity or stored data changed during upgrade.' }
