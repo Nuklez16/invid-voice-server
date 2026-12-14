@@ -1,0 +1,14 @@
+{
+  "sqlite_setting": {
+    "median_ns_per_call": 8589.236000000028,
+    "p99_batch_ns_per_call": 51425.51099999997
+  },
+  "cached": {
+    "median_ns_per_call": 106.78900000016256,
+    "p99_batch_ns_per_call": 319.8339999999007
+  },
+  "fresh_snapshot": {
+    "median_ns_per_call": 2605.399000000034,
+    "p99_batch_ns_per_call": 8242.224999999962
+  }
+}
