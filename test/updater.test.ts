@@ -190,5 +190,6 @@ test("legacy clients must receive the signed bridge before native updates", asyn
     assert.throws(() => offer("0.5.4", "1.1.0", true), /1.0.0/);
     assert.throws(() => offer("0.5.4", "1.1.0"), /1.0.0/);
     assert.throws(() => offer("1.0.0", "1.0.1"));
+    assert.throws(() => offer("1.0.1", "1.1.0", true));
   }
 });

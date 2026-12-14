@@ -93,7 +93,8 @@ fn parse(
     let manifest: Manifest = serde_json::from_str(&envelope.signed).map_err(|_| Error::Manifest)?;
     let from = version(current)?;
     let to = version(&manifest.version)?;
-    if to <= from || (to > [1, 0, 0] && (from < [1, 0, 0] || to < [1, 1, 0])) {
+    if to <= from || (to > [1, 0, 0] && ((from != [1, 0, 0] && from < [1, 1, 0]) || to < [1, 1, 0]))
+    {
         return Err(Error::Version);
     }
     if manifest.published.is_empty() {
@@ -237,6 +238,10 @@ mod tests {
             sign(&serde_json::from_str(&value.to_string().replace("1.0.0", "1.1.0")).unwrap());
         assert!(matches!(check(&native), Err(Error::Version)));
         assert!(parse(&native, key, Platform::LinuxX64, "1.0.0").is_ok());
+        assert!(matches!(
+            parse(&native, key, Platform::LinuxX64, "1.0.1"),
+            Err(Error::Version)
+        ));
         let tampered = String::from_utf8(bytes)
             .unwrap()
             .replace("fixture", "changed");

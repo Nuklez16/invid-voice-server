@@ -36,7 +36,7 @@ export function publicationTargets(version: string): string[] {
 }
 
 export function checkUpgradePath(current: string, target: string): void {
-  if (compareVersions(target, BRIDGE) > 0 && compareVersions(current, BRIDGE) < 0)
+  if (compareVersions(target, BRIDGE) > 0 && current !== BRIDGE && compareVersions(current, NATIVE) < 0)
     throw new Error("Install Invid Voice Server 1.0.0 before upgrading to the native server.");
   if (compareVersions(target, BRIDGE) > 0 && compareVersions(target, NATIVE) < 0)
     throw new Error("Unsupported bridge version.");
