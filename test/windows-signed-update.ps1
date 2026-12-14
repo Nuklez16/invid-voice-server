@@ -1,6 +1,6 @@
 # Called by windows-bridge.ps1 in a disposable GitHub VM. Only Node processes
 # launched here receive the extra trust anchor. Never install it on the system.
-param([string]$Zip, [string]$ProgramDir, [string]$DataDir)
+param([string]$Zip, [string]$ProgramDir)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-voice-server' -or
     $env:GITHUB_REF -ne 'refs/heads/develop' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
@@ -25,13 +25,13 @@ try {
   if (([Net.Dns]::GetHostAddresses('updates.invid.au').IPAddressToString -join ',') -ne '127.0.0.1') { throw 'Unexpected resolution' }
   $env:NODE_EXTRA_CA_CERTS = "$PWD\server.pem"
   if ((Invoke-InstalledUpdate) -eq 0) { throw 'Update accepted corrupted bytes' }
-  $status = Get-Content (Join-Path $DataDir 'update-status.json') -Raw | ConvertFrom-Json
+  $status = Get-Content (Join-Path $ProgramDir 'state\update.json') -Raw | ConvertFrom-Json
   if (!(Test-Path corrupt) -or $status.message -notmatch 'does not match the SHA-256' -or
       (Get-Content (Join-Path $ProgramDir VERSION) -Raw).Trim() -ne '0.5.4') { throw 'Expected intact legacy version after ZIP digest failure' }
   Write-Output 'Installed updater rejected modified ZIP.'
   New-Item retry -ItemType File | Out-Null
   if ((Invoke-InstalledUpdate) -ne 0 -or !(Test-Path valid)) { throw 'Signed retry failed' }
-  $status = Get-Content (Join-Path $DataDir 'update-status.json') -Raw | ConvertFrom-Json
+  $status = Get-Content (Join-Path $ProgramDir 'state\update.json') -Raw | ConvertFrom-Json
   if ($status.state -ne 'done') { throw 'Upgrade did not commit' }
   Write-Output 'Installed updater verified and committed signed package.'
 } finally {

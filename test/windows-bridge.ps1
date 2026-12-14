@@ -76,7 +76,7 @@ $expected = Get-BridgeDigest seed
 $cert = Join-Path $data 'tls\self-signed.crt'
 $before = (Get-FileHash -LiteralPath $cert).Hash
 if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
-  & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program -DataDir $data
+  & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program
 } else {
   Install-BridgeFixture $CandidateZip '1.0.0'
 }
