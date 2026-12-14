@@ -1,6 +1,6 @@
 # Voice Server upgrade path
 
-[Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23) covers two releases. Both are unreleased. Keep the signed update keys, platform paths and Protocol 2.
+[Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23) covers two releases. [Voice Server 1.0.0](https://github.com/Nuklez16/invid-voice-server/releases/tag/v1.0.0) was published on 15 December 2026 (Melbourne). The native successor remains in development. Keep the signed update keys, platform paths and Protocol 2.
 
 | Stage | Existing installation | Required result |
 |---|---|---|
@@ -138,3 +138,9 @@ This procedure assumes the new program has never run. If that cannot be establis
 The read-only control command checks the 20 application tables in the same transaction as the integrity, foreign-key and identity checks. The fixture in `native/control/src/schema-11.json` comes from a fresh 1.0.0 Store. Each tuple records the column name, declared type, NOT NULL flag and primary-key position in SQLite column order. The application tables must be ordinary strict rowid tables. Unrelated operator tables are allowed. Do not repair the database by changing user_version or recreating a missing archive table.
 
 Run `cargo build --locked --manifest-path native/Cargo.toml -p invid-control` followed by `node native/control/tests/database.mjs native/target/debug/invid-control`. The fixture checks intact databases and rejects a missing epoch table, renamed override field, missing sealed messages field and a view substituted for devices. This check cannot prove that every historical record is present, validate all constraints or authenticate the installation.
+
+### Production bridge verification
+
+The v1.0.0 tag resolves to a16ae0e78dfdc41bc900488e369f6c9cc902dab1. The four release assets came from [master build 49380221739](https://github.com/Nuklez16/invid-voice-server/actions/runs/49380221739). The merged Windows relay differed from the earlier candidate. Both [setup and recovery](https://github.com/Nuklez16/invid-voice-server/actions/runs/49381498637) and [signed update and rollback](https://github.com/Nuklez16/invid-voice-server/actions/runs/49381543461) passed again against the actual release packages. The signed public latest.json and stable-v1.json were identical. Both public archives matched the signed lengths and digests and the original build bytes.
+
+The installed updater checks periodically. Updates may be disabled or held on individual installations. Check the panel version and logs before concluding an upgrade succeeded. Keep the original data and any pre-upgrade backup until server identity, channels, certificates and encrypted history have been verified.
