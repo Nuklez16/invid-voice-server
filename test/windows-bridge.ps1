@@ -130,6 +130,37 @@ if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
   if ((Get-BridgeDigest) -cne $expected) { throw 'Preflight changed legacy data.' }
   [IO.Directory]::Delete($blocked.FullName)
   Write-Output 'Silent setup refused a staging conflict and retained 0.5.4.'
+  # Kill a disposable installer between directory renames. At this exact
+  # point no new program has run, so only the program tree needs recovery.
+  $crash = Join-Path $root 'crash'
+  Expand-Archive -LiteralPath $CandidateZip -DestinationPath $crash
+  $script = Join-Path $crash 'invid-voice-server-1.0.0-win-x64\install.ps1'
+  $source = [IO.File]::ReadAllText($script)
+  $swap = '  Move-Item -LiteralPath $staged -Destination $prefix'
+  if ([regex]::Matches($source, [regex]::Escape($swap)).Count -ne 1) { throw 'Unknown directory swap.' }
+  [IO.File]::WriteAllText($script, $source.Replace($swap, '  [Diagnostics.Process]::GetCurrentProcess().Kill()'), [Text.Encoding]::UTF8)
+  $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -ArgumentList "-NoProfile -NonInteractive -File `"$script`"" -PassThru `
+    -RedirectStandardError (Join-Path $crash 'failure.log') -RedirectStandardOutput (Join-Path $crash 'install.log')
+  if (!$child.WaitForExit(300000) -or $child.ExitCode -eq 0) { throw 'Installer termination failed.' }
+  function Assert-InterruptedSwap {
+    if ((Test-Path -LiteralPath $program) -or
+        (Get-Content -LiteralPath "$program.old\VERSION" -Raw).Trim() -ne '0.5.4' -or
+        (Get-Content -LiteralPath "$program.new\VERSION" -Raw).Trim() -ne '1.0.0') {
+      throw 'Expected both interrupted installation trees.'
+    }
+  }
+  Assert-InterruptedSwap
+  if ((Invoke-SetupFixture) -ne 1) { throw 'Setup ignored an interrupted upgrade.' }
+  Assert-InterruptedSwap
+  Move-Item -LiteralPath "$program.new" -Destination (Join-Path $crash 'staged')
+  Move-Item -LiteralPath "$program.old" -Destination $program
+  $env:INVID_VOICE_DATA = $data
+  & (Join-Path $program 'node.exe') (Join-Path $program 'app\src\main.ts') service install --mode $Mode.ToLowerInvariant() --user $account *> $null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not restart the original installation.' }
+  Assert-BridgeState '0.5.4'
+  if ((Get-BridgeDigest) -cne $expected -or (Get-FileHash $cert).Hash -ne $before) { throw 'Interrupted swap changed legacy data.' }
+  Write-Output 'Terminated installer between renames. Setup refused retry and manual recovery restored 0.5.4.'
   if ((Invoke-SetupFixture) -ne 0) { throw 'Silent setup failed.' }
   Write-Output 'Setup exited. Checking installed state.'
 } else {
@@ -139,7 +170,7 @@ Assert-BridgeState '1.0.0'
 if ((Get-FileHash -LiteralPath $cert).Hash -ne $before) { throw 'Certificate changed.' }
 if ((Get-BridgeDigest) -cne $expected) { throw 'Server identity or stored data changed during upgrade.' }
 $snapshots = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
-$expectedCount = if ($env:CHECK_SIGNED_UPDATE -eq 'true') { 2 } else { 1 }
+$expectedCount = if ($env:CHECK_SIGNED_UPDATE -eq 'true' -or $env:CHECK_SETUP -eq 'true') { 2 } else { 1 }
 if ($snapshots.Count -ne $expectedCount) { throw 'Unexpected number of backups.' }
 foreach ($snapshot in $snapshots) {
   $backup = $snapshot.FullName
