@@ -16,7 +16,7 @@ on:
         type: string
         required: false
       recheck_bridge:
-        description: Recheck the reviewed b920b76 packages on disposable guests
+        description: Recheck the reviewed e99d29c packages on disposable guests
         type: boolean
         default: false
 
@@ -102,7 +102,7 @@ jobs:
           name: packages
           path: candidate
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.recheck_bridge && '49370316189' || github.run_id }}
+          run-id: ${{ inputs.recheck_bridge && '49374162697' || github.run_id }}
       - name: Verify candidate and fetch legacy packages
         shell: bash
         env:
