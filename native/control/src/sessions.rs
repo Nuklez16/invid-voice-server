@@ -160,7 +160,9 @@ impl Sessions {
             .submit(None)
             .ok_or(Error::Busy)?
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
+            .is_some()
         {
             return Err(Error::Unavailable);
         }
@@ -228,12 +230,22 @@ impl Sessions {
             .retain(|_, e| e.deadline.is_none_or(|d| d > now));
     }
 
-    fn complete(&self, id: &str, re: Value, saved: bool) {
+    fn complete(&self, id: &str, re: Value, events: Option<Vec<Value>>) {
         let mut entries = self.entries.lock().expect("sessions");
         let Some(entry) = entries.get(id) else { return };
-        if saved
+        if let Some(events) = events
             && entry.saving
             && entry.deadline.is_some_and(|end| end > Instant::now())
+            && events.into_iter().all(|record| {
+                self.relay
+                    .apply(Command::Deliver {
+                        session: Some(id.to_owned()),
+                        sessions: vec![],
+                        record,
+                        text: false,
+                    })
+                    .is_ok()
+            })
             && self
                 .relay
                 .apply(Command::Deliver {
@@ -312,7 +324,7 @@ impl Sessions {
                 let id = id.to_owned();
                 let re = record["id"].clone();
                 tokio::spawn(async move {
-                    owner.complete(&id, re, done.await.unwrap_or(false));
+                    owner.complete(&id, re, done.await.ok().flatten());
                 });
                 return;
             }

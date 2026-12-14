@@ -94,7 +94,11 @@ impl Registration {
         Some((bundle, pin))
     }
 
-    fn save(&self, db: &mut Connection, version: i64) -> Result<(), Box<dyn std::error::Error>> {
+    fn save(
+        &self,
+        db: &mut Connection,
+        version: i64,
+    ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
         let (bundle, pin) = self.verified().ok_or("invalid device")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // An external writer may have revoked access or changed server policy.
@@ -143,8 +147,12 @@ impl Registration {
             serde_json::to_string(&bundle)?,
             now
         ])?;
+        let events = crate::permissions::sidebar(&tx, user)?;
+        if self.deadline <= Instant::now() {
+            return Err("expired challenge".into());
+        }
         tx.commit()?;
-        Ok(())
+        Ok(events)
     }
 }
 
@@ -155,7 +163,7 @@ fn unchanged(db: &Connection, version: i64) -> bool {
 
 struct Work {
     request: Option<Registration>,
-    done: oneshot::Sender<bool>,
+    done: oneshot::Sender<Option<Vec<Value>>>,
 }
 
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
@@ -172,15 +180,18 @@ impl Worker {
                         continue;
                     }
                     let ok = match work.request {
-                        Some(request) => request.save(&mut db, version).is_ok(),
-                        None => unchanged(&db, version),
+                        Some(request) => request.save(&mut db, version).ok(),
+                        None => unchanged(&db, version).then(Vec::new),
                     };
                     let _ = work.done.send(ok);
                 }
             })?;
         Ok(Self(tx))
     }
-    pub fn submit(&self, request: Option<Registration>) -> Option<oneshot::Receiver<bool>> {
+    pub fn submit(
+        &self,
+        request: Option<Registration>,
+    ) -> Option<oneshot::Receiver<Option<Vec<Value>>>> {
         let (done, rx) = oneshot::channel();
         self.0.try_send(Work { request, done }).ok()?;
         Some(rx)

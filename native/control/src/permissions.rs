@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
     #[serde(rename = "channel.view")]
     View,
@@ -290,4 +290,139 @@ pub(crate) fn read_rules(
     }
     Access::new(&roles, held, &overrides, channels, parents)
         .map_err(|_| "invalid stored permission policy".into())
+}
+
+/// Protocol 2 sidebar events for a verified member. Build the entire view
+/// from the registration transaction before sending any part of it.
+pub(crate) fn sidebar(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    use Permission::*;
+    use serde_json::{Value, json};
+    let mut access = read_access(tx, user)?;
+    let mut channels = Vec::new();
+    let mut permissions = serde_json::Map::new();
+    let mut used = HashSet::new();
+    let mut stmt = tx.prepare_cached("SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit FROM channels WHERE kind != 'thread' ORDER BY position,created_at")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let grants = access.channel(&id).ok_or("missing channel")?;
+        if !grants.contains(View) {
+            continue;
+        }
+        let category: Option<String> = r.get(10)?;
+        if let Some(id) = &category {
+            used.insert(id.clone());
+        }
+        let allowed: Vec<_> = [
+            View,
+            Connect,
+            Speak,
+            Share,
+            Send,
+            Attach,
+            React,
+            MentionEveryone,
+            ManageText,
+            BypassSlowmode,
+            CreateThread,
+        ]
+        .into_iter()
+        .filter(|p| grants.contains(*p))
+        .collect();
+        permissions.insert(id.clone(), serde_json::to_value(allowed)?);
+        channels.push(json!({
+            "id":id,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
+            "topic":r.get::<_,String>(3)?,"position":r.get::<_,i64>(4)?,
+            "parentId":r.get::<_,Option<String>>(5)?,"codec":"opus","bitrate":r.get::<_,i64>(6)?,
+            "screenshare":r.get::<_,bool>(7)?,"isDefault":r.get::<_,bool>(8)?,
+            "slowmode":r.get::<_,i64>(9)?,"categoryId":category,
+            "description":r.get::<_,String>(11)?,"userLimit":r.get::<_,i64>(12)?
+        }));
+    }
+    let mut categories = Vec::new();
+    let mut stmt=tx.prepare_cached("SELECT id,name,icon,position,image_file IS NOT NULL,image_version FROM categories ORDER BY position,created_at")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        if !access.server().contains(ManageChannels) && !used.contains(&id) {
+            continue;
+        }
+        let image = if r.get::<_, bool>(4)? {
+            Value::String(format!(
+                "/api/category-icons/{id}?v={}",
+                r.get::<_, i64>(5)?
+            ))
+        } else {
+            Value::Null
+        };
+        categories.push(json!({"id":id,"name":r.get::<_,String>(1)?,"icon":r.get::<_,String>(2)?,"position":r.get::<_,i64>(3)?,"image":image}));
+    }
+    let events = vec![
+        json!({"event":"channels","channels":channels}),
+        json!({"event":"categories","categories":categories}),
+        json!({"event":"permissions","permissions":permissions}),
+    ];
+    if serde_json::to_vec(&events)?.len() > 4 * 1024 * 1024 {
+        return Err("sidebar too large".into());
+    }
+    Ok(events)
+}
+
+#[test]
+fn sidebar_matches_store_and_rechecks_role_changes() {
+    use serde_json::{Value, json};
+    let fixture = std::process::Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+      import { Store } from '../../src/store.ts';
+      import { seedSidebar } from './tests/sidebar.mjs';
+      import { mkdtempSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+      const dir=mkdtempSync(join(tmpdir(),'invid-sidebar-'));
+      const store=new Store(join(dir,'fixture.db'));
+      store.touchMember(7,'Sam',null);
+      const expected=seedSidebar(store);
+      const all=store.channels();
+      const categories=store.categories();
+      store.close();
+      console.log(JSON.stringify({dir,expected,all,categories}));
+    "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let data: Value = serde_json::from_slice(&fixture.stdout).unwrap();
+    let dir = std::path::Path::new(data["dir"].as_str().unwrap());
+    let mut db = rusqlite::Connection::open(dir.join("fixture.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let expected = &data["expected"];
+    let normal = vec![
+        json!({"event":"channels","channels":expected["channels"]}),
+        json!({"event":"categories","categories":expected["categories"]}),
+        json!({"event":"permissions","permissions":expected["channelPermissions"]}),
+    ];
+    assert!(sidebar(&tx, 99).is_err());
+    assert_eq!(sidebar(&tx, 7).unwrap(), normal);
+    tx.execute("INSERT INTO member_roles(member_id,role_id,granted_by,granted_at) VALUES(7,'admin','test',1)",[]).unwrap();
+    let admin = sidebar(&tx, 7).unwrap();
+    assert_eq!(admin[0]["channels"], data["all"]);
+    assert_eq!(admin[1]["categories"], data["categories"]);
+    assert_ne!(admin, normal);
+    tx.execute("DELETE FROM member_roles WHERE member_id=7", [])
+        .unwrap();
+    assert_eq!(sidebar(&tx, 7).unwrap(), normal);
+    tx.rollback().unwrap();
+    drop(db);
+    std::fs::remove_file(dir.join("fixture.db")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

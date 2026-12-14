@@ -10,6 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir, networkInterfaces } from "node:os";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { seedSidebar } from "./sidebar.mjs";
 import { Store } from "../../../src/store.ts";
 import { hashPassword } from "../../../src/auth.ts";
 import { makeSelfSigned } from "../../../src/tls.ts";
@@ -34,6 +35,7 @@ try {
   store.touchMember(8, "Removed", null);
   store.ban(8, "Removed", "Test", "Fixture");
   store.setSetting("maxUsers", "1");
+  const sidebar = seedSidebar(store);
   store.close();
   const before = readFileSync(db);
   const pair = await makeSelfSigned(["127.0.0.1"]);
@@ -66,7 +68,7 @@ try {
   const pass = () => issuer.pass(server, { id: 7, name: "Sam" });
   function check(extra) {
     return execFileSync(probe, { input: JSON.stringify({server, port, password, pin,
-      account: 7, pass: pass(), ...extra}), timeout: 20000, encoding: "utf8" }).trim();
+      account: 7, pass: pass(), sidebar, ...extra}), timeout: 20000, encoding: "utf8" }).trim();
   }
   if (probe !== "-") {
     for (let i = 0; i < 100 && check({password: null}) === "Discovery"; i++) await sleep(100);
