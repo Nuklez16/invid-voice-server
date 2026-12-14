@@ -128,3 +128,25 @@ jobs:
           $line = Select-String -Path candidate/SHA256SUMS -Pattern ('^([a-f0-9]{64})  ' + [regex]::Escape($zip) + '$')
           if (@($line).Count -ne 1) { throw 'Missing or ambiguous ZIP checksum.' }
           .\test\windows-bridge.ps1 -LegacyZip "legacy\invid-voice-server-0.5.4-win-x64.zip" -CandidateZip "candidate\$zip" -CandidateSHA256 $line.Matches[0].Groups[1].Value -Mode '${{ matrix.mode }}' -DisposableGuest
+
+  native-windows:
+    if: >-
+      inputs.recheck_bridge && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/develop' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo build --locked --manifest-path native/Cargo.toml --workspace
+      - run: cargo test --locked --manifest-path native/Cargo.toml --workspace
+      - run: node native/control/tests/database.mjs native/target/debug/invid-control.exe
+      - run: node native/control/tests/discovery.mjs native/target/debug/invid-control.exe
