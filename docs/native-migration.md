@@ -107,3 +107,15 @@ Run from the 0.5.4 source tree with locked dependencies and the benchmark script
 Use an isolated Linux host with network namespace privileges. One fresh default data directory then three restarts. Time to first successful panel state response including process launch, polling every 5 ms. No cache flush or media readiness assertion. One second settle then ten seconds idle, summed Node and relay private clean plus dirty and RSS, process ticks as percentage of one core. Zero is below sampling resolution. Control test uses a fresh seeded database and synthetic thread override. Discard ten warmup batches, time 100 batches of 1000 calls each. Percentiles apply to batch averages.
 
 136 Node tests passed including the native peer example. Retain test/*.test.ts, native unit tests, ci.yml and manual release.yml for comparison. Still outstanding are production package measurements, connected and realistic encrypted workloads through 512 clients, relay latency, resource recovery, Windows and Debian service validation, upgrade rehearsals and all production release gates.
+
+## Read-only control tool
+
+From the repository root run the following commands against synthetic or consistent staged copies. The existing default relay build is unchanged.
+
+    cargo build --locked --manifest-path native/Cargo.toml -p invid-control
+    node native/control/tests/database.mjs native/target/debug/invid-control
+    native/target/debug/invid-control check-database /path/to/snapshot.db
+
+The check requires user_version 11, SQLite integrity, valid foreign keys and a nonempty serverId. It cannot establish archive decryptability, certificate continuity or complete schema equivalence. Never treat this check alone as an upgrade authorisation. An older or future schema needs separate handling. The harness verifies the legacy Store can produce a readable database, unchanged database bytes, refusal of version 10 and 12, orphan role assignment, missing ID and missing path.
+
+Deferred hosting work is tracked in #24 and platform work in #22.

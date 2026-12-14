@@ -12,3 +12,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
 socket2 = "0.6"
+
+[workspace]
+resolver = "3"
+members = ["control"]
+default-members = ["."]
