@@ -188,6 +188,19 @@ impl Worker {
             })?;
         Ok(Self(tx))
     }
+    // The watchdog waits for queue space instead of treating a busy
+    // registration queue as evidence that the policy has changed.
+    pub async fn check_policy(&self) -> bool {
+        let (done, rx) = oneshot::channel();
+        self.0
+            .send(Work {
+                request: None,
+                done,
+            })
+            .await
+            .is_ok()
+            && matches!(rx.await, Ok(Some(_)))
+    }
     pub fn submit(
         &self,
         request: Option<Registration>,

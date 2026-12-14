@@ -94,8 +94,36 @@ try {
         rollback.close();
         await restart();
       }
-      assert.equal(check({protected: [pass()]}), "Hello");
-      if (!legacy) await restart();
+      if (legacy) {
+        assert.equal(check({protected: [pass()]}), "Hello");
+      } else {
+        const watcher = spawn(probe, [], {stdio:["pipe","pipe","inherit"]});
+        const exit = once(watcher, "exit");
+        const signal = AbortSignal.timeout(20000);
+        try {
+          const output = watcher.stdout.iterator({destroyOnReturn:false});
+          watcher.stdin.end(JSON.stringify({server,port,password,pin,account:7,sidebar,
+            pass:pass(),protected:[pass()],observe:true}));
+          const line = async () => {
+            const result = await Promise.race([output.next(), sleep(20000, null, {signal,ref:false})]);
+            assert(result && !result.done);
+            return String(result.value).trim();
+          };
+          assert.equal(await line(), "Watching");
+          // A registered connection must remain open until the policy changes.
+          await sleep(1500);
+          assert.equal(watcher.exitCode,null);
+          const writer = new DatabaseSync(db);
+          writer.prepare("INSERT OR REPLACE INTO settings (key,value) VALUES('serverName',?)").run("Changed");
+          writer.close();
+          assert.equal(await line(), "Hello");
+          assert.equal((await exit)[0],0);
+        } finally {
+          if (watcher.exitCode===null) watcher.kill();
+        }
+        assert.equal(check({}), "Unavailable");
+        await restart();
+      }
       assert.equal(check({protected: [], account: 9}), "Credential");
       assert.equal(check({protected: []}), "Registration");
     }

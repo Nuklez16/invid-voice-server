@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -47,6 +50,7 @@ pub(super) struct Sessions {
     security: Security,
     server: Value,
     max_users: usize,
+    invalid: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
 }
 
@@ -74,9 +78,39 @@ impl Sessions {
             server: json!({"id":info.server_id,"name":info.name,"version":info.version}),
             max_users: info.max_users as usize,
             entries: Mutex::default(),
+            invalid: AtomicBool::new(false),
             security,
             relay,
         }
+    }
+
+    // External edits invalidate the whole staged policy snapshot. Never
+    // keep existing grants alive until a subsequent login happens to check.
+    fn invalidate(&self) {
+        let mut entries = self.entries.lock().expect("sessions");
+        self.invalid.store(true, Ordering::Release);
+        entries.clear(); // Dropping every lease revokes tickets and peers.
+    }
+
+    pub(super) async fn monitor(&self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !self.invalid.load(Ordering::Acquire) {
+            tick.tick().await;
+            if self.entries.lock().expect("sessions").is_empty() {
+                continue;
+            }
+            let check = self.security.database.check_policy();
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), check).await,
+                Ok(true)
+            ) {
+                self.invalidate();
+                break;
+            }
+        }
+        // A stale service must continue refusing logins until restart.
+        std::future::pending::<()>().await;
     }
 
     pub(super) fn online(&self) -> usize {
@@ -84,7 +118,7 @@ impl Sessions {
             .lock()
             .expect("sessions")
             .values()
-            .filter(|e| e.joined && e.deadline.is_none_or(|d| d > Instant::now()))
+            .filter(|e| e.joined && e.deadline.is_none())
             .map(|e| e.user)
             .collect::<HashSet<_>>()
             .len()
@@ -136,6 +170,9 @@ impl Sessions {
     }
 
     async fn create(&self, peer: IpAddr, body: &[u8]) -> Result<Bytes, Error> {
+        if self.invalid.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
@@ -154,7 +191,7 @@ impl Sessions {
                 body,
             )
             .await?;
-        if !self
+        if self
             .security
             .database
             .submit(None)
@@ -162,8 +199,9 @@ impl Sessions {
             .await
             .ok()
             .flatten()
-            .is_some()
+            .is_none()
         {
+            self.invalidate();
             return Err(Error::Unavailable);
         }
         let device = B64.encode(checked.device());
@@ -171,6 +209,9 @@ impl Sessions {
         let name = checked.identity().username.clone();
         let avatar = checked.identity().avatar.clone();
         let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
+        if self.invalid.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
         let at = Instant::now();
         entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
         // Reserve capacity before issuing a ticket. Parallel requests cannot

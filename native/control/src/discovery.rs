@@ -271,6 +271,7 @@ pub fn run_with_keys(
             tokio::select! {
                 result=serve(acceptor,listener,info,Some(sessions.clone()))=>result,
                 _=relay.run()=>Err(io::Error::other("relay stopped")),
+                _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),
                 _=pump=>Err(io::Error::other("session owner stopped")),
             }
         })?;
