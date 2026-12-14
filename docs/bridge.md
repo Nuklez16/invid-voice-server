@@ -90,3 +90,11 @@ The service now uses `KillMode=mixed`. The launcher replaces itself with the mai
 On 15 December 2026 the rebuilt Debian archive had SHA-256 `030bf2509c95b5b39f59ad265e84b62bd173473cdb2a146ddf85732f781a7b13`. Comparing regular file contents against the earlier Debian 12 compatible package found only the service unit changed. Use the Debian 12 sysroot for the C compiler as well as the Rust target linker. Using it only at link time reproduced unresolved C23 symbols in AWS-LC.
 
 The signed fixture on both Debian 12 and 13 passed tamper rejection, failed-start rollback, upgrade, restart and data checks. Both guests reported the installed kill mode as mixed before and after restart. The separate SIGKILL installer recovery test passed on this archive. The paired browser test on Linux received the shutdown reason when signalling the main process. That browser test ran separately from the systemd guests.
+
+### Debian archive permissions and repeatability
+
+Earlier Linux archives inherited checkout permissions. Two builds differed in the group-write bit on app/keys even though the file contents matched. Packaging now sets numeric owner and group to root, sorts names, normalises timestamps and removes group and other write access. The installer test preserves extracted modes and rejects writable entries.
+
+On 15 December 2026 two Linux builds from the same staged panel, Debian 12 sysroot and locked dependencies under umasks 002 and 022 produced identical SHA-256 `fc7384ad107f5191c51cfc309632e6aa469c253fe6acc008991dc463ef281b62`. The archive contained 232 directories at 0755, six executable files at 0755 and 1,302 regular files at 0644. This comparison covers these build inputs and host only.
+
+The exact archive above passed the locally signed 0.5.4 upgrade rehearsal on Debian 12 and 13, including tampered download rejection, failed startup recovery, both backup digests, retry and restart. The separate SIGKILL installer test with simulated service management passed. The new mode check rejected the earlier group-writable archive. Type checking and all 140 server tests passed without skips. The signed fixture stayed local. No production manifest was published. Recheck any subsequently built release candidate.

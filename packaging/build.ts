@@ -98,7 +98,10 @@ if (targets.includes("linux")) {
     cpSync(join(root, "packaging", "linux", script), join(stage, script));
   }
   writeFileSync(join(stage, "VERSION"), `${version}\n`);
-  execFileSync("tar", ["-czf", join(dist, `${name}.tar.gz`), "--owner=0", "--group=0", "-C", join(dist, "stage"), name]);
+  // Do not carry the checkout's group-write bits or build times into the
+  // installed program. Preserve executability on directories and binaries.
+  execFileSync("tar", ["-czf", join(dist, `${name}.tar.gz`), "--owner=0", "--group=0",
+    "--sort=name", "--mtime=@0", "--mode=u+rwX,go+rX,go-w", "-C", join(dist, "stage"), name]);
   console.log(`dist/${name}.tar.gz`);
 }
 

@@ -13,7 +13,12 @@ for dir in /opt /var/lib /run /etc/systemd/system /etc/sysctl.d /usr/local/bin; 
 done
 mkdir /opt/{invid-voice,bridge,mocks}
 tar xzf "$2" -C /opt/invid-voice --strip-components=1
-tar xzf "$3" -C /opt/bridge --strip-components=1
+# Preserve the archive modes so a restrictive runner umask cannot hide a regression.
+tar xzpf "$3" -C /opt/bridge --strip-components=1
+if [[ -n $(find /opt/bridge -perm /022 -print -quit) ]]; then
+  echo 'The candidate contains group or world writable paths' >&2
+  exit 1
+fi
 cd /opt
 [[ $(cat invid-voice/VERSION) == 0.5.4 && $(cat bridge/VERSION) == 1.0.0 ]]
 export PATH=/opt/mocks:/usr/bin:/bin
