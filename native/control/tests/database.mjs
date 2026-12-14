@@ -1,7 +1,7 @@
 // Run from the repository root after building invid-control.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,6 +20,23 @@ try {
   const store = new Store(path);
   store.close();
   const before = readFileSync(path);
+  function bridge(status) {
+    const child = spawnSync(process.argv[2], ["check-bridge", dir, path]);
+    assert.ifError(child.error);
+    assert.equal(child.status, status);
+  }
+  bridge(1);
+  mkdirSync(join(dir, "app"));
+  const version = join(dir, "VERSION");
+  const setPackage = version => writeFileSync(join(dir, "app", "package.json"),
+    JSON.stringify({ name: "invid-voice-server", version }));
+  setPackage("0.5.4");
+  writeFileSync(version, "0.5.4");
+  bridge(1);
+  writeFileSync(version, "1.0.0\n");
+  bridge(1);
+  setPackage("1.0.0");
+  bridge(0);
   check(0);
   assert.deepEqual(readFileSync(path), before);
   function edit(sql) {
@@ -27,6 +44,7 @@ try {
     try { db.exec(sql); } finally { db.close(); }
   }
   edit("PRAGMA user_version=12");
+  bridge(1);
   check(1);
   edit("PRAGMA user_version=10");
   check(1);
