@@ -119,3 +119,9 @@ From the repository root run the following commands against synthetic or consist
 The check requires user_version 11, SQLite integrity, valid foreign keys and a nonempty serverId. It cannot establish archive decryptability, certificate continuity or complete schema equivalence. Never treat this check alone as an upgrade authorisation. An older or future schema needs separate handling. The harness verifies the legacy Store can produce a readable database, unchanged database bytes, refusal of version 10 and 12, orphan role assignment, missing ID and missing path.
 
 Deferred hosting work is tracked in #24 and platform work in #22.
+
+## Role resolution experiment
+
+Run cargo test --locked --workspace from native with Node 24 available. The comparison uses the original Access class directly. For each of 11 channel keys, cover both initial values, 64 combinations of everyone and two role allow/deny masks, and three assignment sets including deleted roles and Admin. Eight server keys add 48 cases. Compare hierarchy, server, child, parent and repeated cache lookups. All 4,272 cases matched on Debian 13.
+
+The Rust evaluator rejects unknown permission names, wildcard grants outside Admin, duplicate overrides, invalid thread parents and server keys in channel overrides. Corrupt snapshots require operator investigation. Legacy aliases apply only to role grants. This is a member-scoped snapshot with a cache limited to known channels. Rebuild before allowing further access after policy changes. Session, ban, mute, timeout, device, encryption and subscription checks still belong to the live path. The evaluator is not wired into forwarding. Concurrent revocation tests remain open.

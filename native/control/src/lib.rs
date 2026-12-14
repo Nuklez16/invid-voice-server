@@ -26,3 +26,4 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     tx.commit()?;
     Ok(())
 }
+pub mod permissions;
