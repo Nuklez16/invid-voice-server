@@ -6,7 +6,7 @@
 #
 # `invid-voice update run` reads the signed feed and, when an update is due,
 # downloads it, checks it against the feed's signature and unpacks it into
-# "Invid Voice Server.update" beside the program folder. This script then runs
+# "<program folder>.update" beside the program folder. This script then runs
 # that package's install.ps1. It runs here, in a PowerShell outside the
 # program folder, because the installer stops everything running from there
 # before it swaps the folders, and puts the old version back if the new one
@@ -47,7 +47,9 @@ $target = ($checked.lines | Where-Object { $_ -like 'target *' } | Select-Object
 if (-not $folder -or -not $target) { exit $checked.code }
 $folder = $folder.Substring(6)
 $target = $target.Substring(7)
-$staging = Join-Path $env:ProgramFiles 'Invid Voice Server.update'
+# Beside the program folder, as updater.ts makes it: in Program Files, or in
+# the administrators-only folder an install elsewhere sits in (folder.ps1).
+$staging = "$prefix.update"
 # The folder update run made: under the admin-only staging folder, nowhere else.
 if (-not $folder.StartsWith($staging + '\', [StringComparison]::OrdinalIgnoreCase)) { Write-Log "Refusing a package outside $staging."; exit 1 }
 

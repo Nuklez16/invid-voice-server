@@ -2,8 +2,11 @@ import { relayBinary } from "./relay.ts";
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
 //   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
+//   invid-voice-server-<version>-win-x64-setup.exe  the same, as a setup wizard
 // Each holds the Node runtime, invid-relay, this app with its production
-// dependencies and the built panel, and an installer script.
+// dependencies and the built panel, and an installer script. The setup wizard
+// (packaging/windows/setup/setup.nsi) runs that script; it needs NSIS's
+// makensis (Debian: apt install nsis) and is skipped, with a warning, without it.
 //
 //   npm run package            both
 //   npm run package -- linux   one
@@ -59,6 +62,23 @@ function files(dir: string, base = dir): Entry[] {
   });
 }
 
+/** Setup.exe around the staged Windows package, when makensis is there. */
+function buildSetup(stage: string, out: string): void {
+  try {
+    execFileSync("makensis", ["-VERSION"], { stdio: "ignore" });
+  } catch {
+    console.warn("Skipping the Windows setup wizard: makensis is not installed (Debian: apt install nsis).");
+    return;
+  }
+  const setup = join(root, "packaging", "windows", "setup");
+  execFileSync("makensis", [
+    "-V2", "-INPUTCHARSET", "UTF8",
+    `-DVERSION=${version}`, `-DPACKAGE_DIR=${stage}`, `-DSETUP_DIR=${setup}`, `-DOUTFILE=${out}`,
+    join(setup, "setup.nsi"),
+  ], { stdio: "inherit" });
+  console.log(`dist/${relative(dist, out)}`);
+}
+
 rmSync(dist, { recursive: true, force: true });
 const app = join(dist, "stage", "app");
 stageApp(app);
@@ -87,7 +107,7 @@ if (targets.includes("win")) {
   writeFileSync(join(stage, "app", "bin", "invid-relay.exe"), relayBinary("win"));
   writeFileSync(join(stage, "node.exe"), await download("node-win-x64"));
   writeFileSync(join(stage, "invid-voice-service.exe"), await download("winsw-win-x64"));
-  for (const script of ["install.ps1", "uninstall.ps1", "update.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
+  for (const script of ["install.ps1", "folder.ps1", "uninstall.ps1", "update.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
     cpSync(join(root, "packaging", "windows", script), join(stage, script));
   }
   // The tray icon: its script and its icons, drawn from the panel's logo.
@@ -96,6 +116,7 @@ if (targets.includes("win")) {
   writeFileSync(join(stage, "VERSION"), `${version}\r\n`);
   writeFileSync(join(dist, `${name}.zip`), zip(files(stage).map((entry) => ({ ...entry, name: `${name}/${entry.name}` }))));
   console.log(`dist/${name}.zip`);
+  buildSetup(stage, join(dist, `${name}-setup.exe`));
 }
 
 rmSync(join(dist, "stage"), { recursive: true, force: true });

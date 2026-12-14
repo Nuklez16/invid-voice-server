@@ -3,11 +3,50 @@
 # and the program files. Channels, text history and settings in
 # %ProgramData%\InvidVoice are kept unless you pass -Purge; the tray account's
 # access to them is removed either way.
-#Requires -RunAsAdministrator
-param([switch]$Purge)
+#
+# Installed apps runs it with -Pause, unelevated: it asks Windows for
+# administrator rights, and its window stays open until Enter.
+param([switch]$Purge, [switch]$Pause)
 $ErrorActionPreference = 'Stop'
 
-$prefix = Join-Path $env:ProgramFiles 'Invid Voice Server'
+$identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+  if ($Purge) { $arguments += '-Purge' }
+  if ($Pause) { $arguments += '-Pause' }
+  try {
+    Start-Process -FilePath $powershell -ArgumentList $arguments -Verb RunAs
+  } catch {
+    Write-Warning 'Removing Invid Voice Server needs administrator rights.'
+    if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }
+    exit 1
+  }
+  exit 0
+}
+
+# Says what went wrong, and with -Pause keeps the window open to read it.
+trap {
+  Write-Warning "Removing Invid Voice Server failed: $($_.Exception.Message)"
+  if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }
+  exit 1
+}
+
+# Where it is: this script's own folder, else where the registry says.
+$here = $PSScriptRoot
+$helpers = Join-Path $here 'folder.ps1'
+if (Test-Path -LiteralPath $helpers) {
+  . $helpers
+  # Where the registry or the service says, not this script's folder: run from
+  # an unpacked zip, that would be the zip.
+  $prefix = Get-InstalledPrefix
+  if (-not $prefix) { $prefix = $DefaultPrefix }
+  $container = Get-ContainerOf $prefix
+} else {
+  # A copy of uninstall.ps1 from before the folder could be chosen.
+  $prefix = Join-Path $env:ProgramFiles 'Invid Voice Server'
+  $container = $null
+}
 $data = Join-Path $env:ProgramData 'InvidVoice'
 $wrapper = Join-Path $prefix 'invid-voice-service.exe'
 $node = Join-Path $prefix 'node.exe'
@@ -48,6 +87,12 @@ Set-Location -LiteralPath $env:TEMP
 foreach ($folder in $prefix, "$prefix.new", "$prefix.old", "$prefix.update") {
   if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# The container a chosen folder became, once nothing is left in it.
+if ($container -and (Test-Path -LiteralPath $container) -and @(Get-ChildItem -LiteralPath $container -Force).Count -eq 0) {
+  Remove-Item -LiteralPath $container -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\InvidVoiceServer' -Recurse -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Invid\Voice Server' -Recurse -ErrorAction SilentlyContinue
 
 if ($Purge) {
   if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
@@ -55,3 +100,4 @@ if ($Purge) {
 } else {
   Write-Host "Invid Voice Server is removed. Its data is still in $data (remove with -Purge)."
 }
+if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }
