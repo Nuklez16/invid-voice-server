@@ -41,6 +41,8 @@ struct Entry {
     joined: bool,
     saving: bool,
     deadline: Option<Instant>,
+    member: Option<crate::device::Member>,
+    registered_at: Option<Instant>,
     _lease: Lease,
 }
 
@@ -50,6 +52,7 @@ pub(super) struct Sessions {
     security: Security,
     server: Value,
     max_users: usize,
+    changed: tokio::sync::Notify,
     invalid: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
 }
@@ -78,6 +81,7 @@ impl Sessions {
             server: json!({"id":info.server_id,"name":info.name,"version":info.version}),
             max_users: info.max_users as usize,
             entries: Mutex::default(),
+            changed: Default::default(),
             invalid: AtomicBool::new(false),
             security,
             relay,
@@ -111,6 +115,56 @@ impl Sessions {
         }
         // A stale service must continue refusing logins until restart.
         std::future::pending::<()>().await;
+    }
+
+    /// Coalesce registration bursts and serialise once for all verified
+    /// recipients. Staged sessions are outside all voice rooms.
+    pub(super) async fn presence(&self) {
+        loop {
+            self.changed.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (members, sessions) = {
+                let entries = self.entries.lock().expect("sessions");
+                let mut users = std::collections::BTreeMap::new();
+                let mut sessions = Vec::new();
+                for (id, e) in entries.iter() {
+                    if e.member.is_none() {
+                        continue;
+                    }
+                    sessions.push(id.clone());
+                    let group = users.entry(e.user).or_insert_with(Vec::new);
+                    group.push(e);
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let members: Vec<_> = users
+                    .values()
+                    .map(|devices| {
+                        let e = devices
+                            .iter()
+                            .max_by_key(|d| d.registered_at)
+                            .expect("nonempty");
+                        let member = e.member.as_ref().expect("registered");
+                        json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":null,
+                        "muted":false,"deafened":false,"serverMuted":member.server_muted,
+                        "admin":member.roles.iter().any(|role|role=="admin"),"away":false,
+                        "awayMessage":"","roles":member.roles,"devices":devices.len(),
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
+                    })
+                    .collect();
+                (members, sessions)
+            };
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record: json!({"event":"presence","members":members}),
+                    text: false,
+                });
+            }
+        }
     }
 
     pub(super) fn online(&self) -> usize {
@@ -191,15 +245,13 @@ impl Sessions {
                 body,
             )
             .await?;
-        if self
+        if !self
             .security
             .database
-            .submit(None)
+            .policy()
             .ok_or(Error::Busy)?
             .await
-            .ok()
-            .flatten()
-            .is_none()
+            .unwrap_or(false)
         {
             self.invalidate();
             return Err(Error::Unavailable);
@@ -257,6 +309,8 @@ impl Sessions {
                 joined: false,
                 saving: false,
                 deadline: Some(at + Duration::from_secs(30)),
+                member: None,
+                registered_at: None,
                 _lease: lease,
             },
         );
@@ -271,10 +325,10 @@ impl Sessions {
             .retain(|_, e| e.deadline.is_none_or(|d| d > now));
     }
 
-    fn complete(&self, id: &str, re: Value, events: Option<Vec<Value>>) {
+    fn complete(&self, id: &str, re: Value, saved: Option<crate::device::Registered>) {
         let mut entries = self.entries.lock().expect("sessions");
         let Some(entry) = entries.get(id) else { return };
-        if let Some(events) = events
+        if let Some(crate::device::Registered { events, member }) = saved
             && entry.saving
             && entry.deadline.is_some_and(|end| end > Instant::now())
             && events.into_iter().all(|record| {
@@ -307,6 +361,9 @@ impl Sessions {
                 entries.remove(&old);
             }
             let registered = entries.get_mut(id).expect("current session");
+            registered.member = Some(member);
+            registered.registered_at = Some(Instant::now());
+            self.changed.notify_one();
             registered.saving = false;
             registered.deadline = None;
             registered.challenge.clear();
@@ -358,7 +415,7 @@ impl Sessions {
             if valid_id
                 && record["op"] == "device.register"
                 && (reserved.contains(device.as_str()) || reserved.len() < 5)
-                && let Some(done) = self.security.database.submit(Some(request))
+                && let Some(done) = self.security.database.submit(request)
             {
                 entries.get_mut(id).expect("current session").saving = true;
                 let owner = self.clone();
@@ -395,6 +452,9 @@ impl Sessions {
             Some("stats") if entry.joined => return,
             // Never accept a room operation before registered device proof.
             _ => {}
+        }
+        if entry.member.is_some() {
+            self.changed.notify_one();
         }
         entries.remove(id);
     }

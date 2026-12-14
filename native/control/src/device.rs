@@ -71,6 +71,17 @@ impl Bundle {
     }
 }
 
+pub(super) struct Member {
+    pub roles: Vec<String>,
+    pub server_muted: bool,
+    pub timeout_until: Option<i64>,
+}
+
+pub(super) struct Registered {
+    pub events: Vec<Value>,
+    pub member: Member,
+}
+
 pub(super) struct Registration {
     pub user: u64,
     pub name: String,
@@ -98,7 +109,7 @@ impl Registration {
         &self,
         db: &mut Connection,
         version: i64,
-    ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    ) -> Result<Registered, Box<dyn std::error::Error>> {
         let (bundle, pin) = self.verified().ok_or("invalid device")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // An external writer may have revoked access or changed server policy.
@@ -147,12 +158,26 @@ impl Registration {
             serde_json::to_string(&bundle)?,
             now
         ])?;
+        let roles=tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone' ORDER BY roles.position")?
+            .query_map([user],|row|row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        let (server_muted, timeout_until) = tx.query_row(
+            "SELECT server_muted,timeout_until FROM members WHERE id=?1",
+            [user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let events = crate::permissions::sidebar(&tx, user)?;
         if self.deadline <= Instant::now() {
             return Err("expired challenge".into());
         }
         tx.commit()?;
-        Ok(events)
+        Ok(Registered {
+            events,
+            member: Member {
+                roles,
+                server_muted,
+                timeout_until,
+            },
+        })
     }
 }
 
@@ -161,9 +186,9 @@ fn unchanged(db: &Connection, version: i64) -> bool {
         .is_ok_and(|v| v == version)
 }
 
-struct Work {
-    request: Option<Registration>,
-    done: oneshot::Sender<Option<Vec<Value>>>,
+enum Work {
+    Policy(oneshot::Sender<bool>),
+    Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
 }
 
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
@@ -176,14 +201,16 @@ impl Worker {
             .name("voice-db".into())
             .spawn(move || {
                 while let Some(work) = rx.blocking_recv() {
-                    if work.done.is_closed() {
-                        continue;
+                    match work {
+                        Work::Policy(done) => {
+                            let _ = done.send(unchanged(&db, version));
+                        }
+                        Work::Register(request, done) => {
+                            if !done.is_closed() {
+                                let _ = done.send(request.save(&mut db, version).ok());
+                            }
+                        }
                     }
-                    let ok = match work.request {
-                        Some(request) => request.save(&mut db, version).ok(),
-                        None => unchanged(&db, version).then(Vec::new),
-                    };
-                    let _ = work.done.send(ok);
                 }
             })?;
         Ok(Self(tx))
@@ -192,21 +219,18 @@ impl Worker {
     // registration queue as evidence that the policy has changed.
     pub async fn check_policy(&self) -> bool {
         let (done, rx) = oneshot::channel();
-        self.0
-            .send(Work {
-                request: None,
-                done,
-            })
-            .await
-            .is_ok()
-            && matches!(rx.await, Ok(Some(_)))
+        self.0.send(Work::Policy(done)).await.is_ok() && rx.await.unwrap_or(false)
     }
-    pub fn submit(
-        &self,
-        request: Option<Registration>,
-    ) -> Option<oneshot::Receiver<Option<Vec<Value>>>> {
+    pub fn policy(&self) -> Option<oneshot::Receiver<bool>> {
         let (done, rx) = oneshot::channel();
-        self.0.try_send(Work { request, done }).ok()?;
+        self.0.try_send(Work::Policy(done)).ok()?;
+        Some(rx)
+    }
+    pub fn submit(&self, request: Registration) -> Option<oneshot::Receiver<Option<Registered>>> {
+        let (done, rx) = oneshot::channel();
+        self.0
+            .try_send(Work::Register(Box::new(request), done))
+            .ok()?;
         Some(rx)
     }
 }

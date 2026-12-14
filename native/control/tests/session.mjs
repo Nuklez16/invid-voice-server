@@ -110,6 +110,8 @@ try {
             return String(result.value).trim();
           };
           assert.equal(await line(), "Watching");
+          assert.equal(check({protected: [],secondary:true}),"Hello");
+          assert.equal(await line(),"Detached");
           // A registered connection must remain open until the policy changes.
           await sleep(1500);
           assert.equal(watcher.exitCode,null);
@@ -158,7 +160,7 @@ try {
     else {
       const saved = new DatabaseSync(db,{readOnly:true});
       assert.equal(saved.prepare("SELECT username FROM members WHERE id=7").get().username, "Sam");
-      assert.equal(saved.prepare("SELECT count(*) AS n FROM devices WHERE user_id=7").get().n, 1);
+      assert.equal(saved.prepare("SELECT count(*) AS n FROM devices WHERE user_id=7").get().n, 2);
       assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=8").get().n, 1);
       assert.deepEqual(saved.prepare("PRAGMA foreign_key_check").all(), []);
       saved.close();

@@ -194,3 +194,7 @@ Reproduce from the repository root with the pinned native toolchain and Node 24 
 (cd native && cargo build --release --locked -p invid-control)
 unshare --net bash -ec 'ip link set lo up; python3 -B benchmarks/staged.py'
 ```
+
+### Registered member presence
+
+A completed registration now includes role and moderation state from its SQLite transaction. The staged server broadcasts Protocol 2 presence only to registered peers, grouping devices by account. It batches changes over 50 ms and never assigns a channel. The live fixture connects a second protected device for the same member and checks that the count goes from one to two and back to one. It changes the staged database from a second connection and waits for revocation before attempting another login. Run the paired fixture with the matching desktop session probe. No live media or archived content is authorised by this test.
