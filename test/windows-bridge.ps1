@@ -89,8 +89,14 @@ if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
   throw 'Simulated failure before committing the upgrade.'
 '@
   [IO.File]::WriteAllText($script, $source.Replace($mark, $interrupt), [Text.Encoding]::UTF8)
-  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $script *> $null
-  if ($LASTEXITCODE -eq 0) { throw 'Faulted installer reported success.' }
+  # PowerShell 5.1 turns a child's expected stderr into a terminating
+  # error under Stop. Capture it privately and inspect status and effects.
+  $attempt = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -ArgumentList "-NoProfile -NonInteractive -File `"$script`"" -PassThru `
+    -RedirectStandardError (Join-Path $fault 'failure.log') -RedirectStandardOutput (Join-Path $fault 'install.log')
+  if (!$attempt.WaitForExit(300000)) { throw "Faulted installer did not exit." }
+  if (!(Select-String -Quiet -LiteralPath (Join-Path $fault "failure.log") -SimpleMatch "Simulated failure before committing")) { throw "Installer failed before the test commit point." }
+  if ($attempt.ExitCode -eq 0) { throw 'Faulted installer reported success.' }
   Assert-BridgeState '0.5.4'
   $failed = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
   if ($failed.Count -ne 1) { throw 'Expected a rollback snapshot.' }
