@@ -12,7 +12,7 @@ cp "$2" "$tmp/legacy.tar.gz"
 echo "9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3  $tmp/legacy.tar.gz" | sha256sum -c -
 touch "$tmp/result"
 mkdir "$tmp/probe"
-cp "$(dirname "$0")/systemd-data.mjs" "$tmp/probe/data.mjs"
+cp "$(dirname "$0")/bridge-data.mjs" "$tmp/probe/data.mjs"
 chmod 755 "$tmp/probe"
 chmod 644 "$tmp/probe/data.mjs"
 
@@ -107,6 +107,13 @@ check 1.0.0
 [[ $(systemctl show "$service" -p KillMode --value) == mixed ]]
 snapshot | cmp - /run/expected
 systemctl stop "$service"
+backups=(/var/lib/invid-voice-before-upgrade.*)
+[[ ${#backups[@]} == 2 ]]
+for backup in "${backups[@]}"; do
+  cmp /run/before.crt "$backup/data/tls/self-signed.crt"
+  "$prefix/node/bin/node" /fixtures-probe/data.mjs backup "$backup" | cmp - /run/expected
+done
+echo 'BRIDGE_TEST both backup digests matched' >>/result
 runuser -u invid-voice -- "$prefix/node/bin/node" "$prefix/app/src/upgrade.ts" data "$data"
 echo 'BRIDGE_TEST complete' >>/result
 GUEST

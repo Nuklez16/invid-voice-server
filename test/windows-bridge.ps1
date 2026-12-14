@@ -60,13 +60,24 @@ function Assert-BridgeState([string]$version) {
     throw 'The installed relay did not start.'
   }
 }
+$probe = Join-Path $root 'data.mjs'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bridge-data.mjs') -Destination $probe
+function Get-BridgeDigest {
+  $digest = & (Join-Path $program 'node.exe') $probe @args
+  if ($LASTEXITCODE -ne 0 -or @($digest).Count -ne 1 -or $digest -cnotmatch '^[a-f0-9]{64}$') {
+    throw 'Unable to verify stored bridge data.'
+  }
+  return $digest
+}
 Install-BridgeFixture $LegacyZip '0.5.4'
 Assert-BridgeState '0.5.4'
+$expected = Get-BridgeDigest seed
 $cert = Join-Path $data 'tls\self-signed.crt'
 $before = (Get-FileHash -LiteralPath $cert).Hash
 Install-BridgeFixture $CandidateZip '1.0.0'
 Assert-BridgeState '1.0.0'
 if ((Get-FileHash -LiteralPath $cert).Hash -ne $before) { throw 'Certificate changed.' }
+if ((Get-BridgeDigest) -cne $expected) { throw 'Server identity or stored data changed during upgrade.' }
 $snapshots = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
 if ($snapshots.Count -ne 1) { throw 'Expected one pre-upgrade backup.' }
 $backup = $snapshots[0].FullName
@@ -79,4 +90,8 @@ foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.Security
 }
 & (Join-Path $program 'node.exe') (Join-Path $program 'app\src\upgrade.ts') data (Join-Path $backup 'data')
 if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
+if ((Get-FileHash -LiteralPath (Join-Path $backup 'data\tls\self-signed.crt')).Hash -ne $before) {
+  throw 'Backup certificate changed.'
+}
+if ((Get-BridgeDigest backup $backup) -cne $expected) { throw 'Stored data differs in backup.' }
 Write-Output "Bridge install and backup checks passed in $Mode mode."

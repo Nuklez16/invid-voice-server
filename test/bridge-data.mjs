@@ -1,17 +1,41 @@
-// Run only by test/systemd-bridge.sh inside a disposable guest. Synthetic
+// Run only by the Windows and Debian bridge tests inside a disposable guest. Synthetic
 // opaque records exercise storage preservation independently of client MLS.
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
-if (readFileSync('/run/systemd/container', 'utf8').trim() !== 'systemd-nspawn' ||
-    !process.argv[1].startsWith('/fixtures-probe/')) throw Error('Expected bridge guest');
-const root = '/var/lib/invid-voice';
-const path = root + '/voice.db';
+import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [action, snapshot] = process.argv.slice(2);
+if (action && !['seed', 'backup'].includes(action)) throw Error('Unexpected probe mode');
+let root, program;
+if (process.platform === 'win32') {
+  // The installer test creates this directory only after rejecting existing installations.
+  const dir = dirname(process.argv[1]);
+  if (dirname(dir) !== process.env.ProgramFiles || !/^InvidBridgeTest-[a-f0-9]{32}$/.test(basename(dir))) {
+    throw Error('Expected disposable Windows bridge guest');
+  }
+  program = join(process.env.ProgramFiles, 'Invid Voice Server');
+  root = join(process.env.ProgramData, 'InvidVoice');
+} else {
+  if (readFileSync('/run/systemd/container', 'utf8').trim() !== 'systemd-nspawn' ||
+      !process.argv[1].startsWith('/fixtures-probe/')) throw Error('Expected bridge guest');
+  program = '/opt/invid-voice';
+  root = '/var/lib/invid-voice';
+}
+if (action === 'backup') {
+  if (dirname(snapshot) !== dirname(root) || !basename(snapshot).startsWith(basename(root) + '-before-upgrade')) {
+    throw Error('Expected pre-upgrade snapshot');
+  }
+  root = join(snapshot, 'data');
+}
+const path = join(root, 'voice.db');
 const attachment = 'bridge-attachment';
 const file = 'bridge-file';
-if (process.argv[2] === 'seed') {
-  const { Store } = await import('/opt/invid-voice/app/src/store.ts');
+if (action === 'seed') {
+  if (readFileSync(join(program, 'VERSION'), 'utf8').trim() !== '0.5.4') throw Error('Expected legacy install');
+  const { Store } = await import(pathToFileURL(join(program, 'app', 'src', 'store.ts')).href);
   const store = new Store(path);
   try {
     const channel = store.createChannel({ name: 'upgrade', kind: 'text' });
