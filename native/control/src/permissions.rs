@@ -222,3 +222,72 @@ impl Access {
         Some(grants)
     }
 }
+
+/// Read one consistent set of channel and role rules from a schema 11
+/// transaction. Only the database worker should call this. Session checks,
+/// device revocation and subscriptions remain separate requirements.
+pub fn read_access(
+    tx: &rusqlite::Transaction<'_>,
+    member_id: i64,
+) -> Result<Access, Box<dyn std::error::Error>> {
+    if !tx
+        .prepare("SELECT 1 FROM members WHERE id=?1")?
+        .exists([member_id])?
+    {
+        return Err("unknown member".into());
+    }
+    let held = tx
+        .prepare("SELECT role_id FROM member_roles WHERE member_id=?1")?
+        .query_map([member_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    read_rules(tx, &held)
+}
+
+/// Parse every rule during preflight, including rules for currently empty roles.
+pub(crate) fn read_rules(
+    tx: &rusqlite::Transaction<'_>,
+    held: &[String],
+) -> Result<Access, Box<dyn std::error::Error>> {
+    let mut roles = Vec::new();
+    let mut stmt = tx.prepare("SELECT id, position, permissions FROM roles")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        roles.push(Role {
+            id: row.get(0)?,
+            position: row.get(1)?,
+            permissions: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+        });
+    }
+    let mut channels = HashSet::new();
+    let mut parents = HashMap::new();
+    let mut stmt = tx.prepare("SELECT id, kind, parent_id FROM channels")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if id.is_empty() {
+            return Err("missing channel id".into());
+        }
+        match row.get_ref(1)?.as_str()? {
+            "voice" | "text" => {
+                channels.insert(id);
+            }
+            "thread" => {
+                parents.insert(id, row.get(2)?);
+            }
+            _ => return Err("unknown channel kind".into()),
+        }
+    }
+    let mut overrides = Vec::new();
+    let mut stmt = tx.prepare("SELECT channel_id, target, allow, deny FROM channel_overrides")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        overrides.push(Override {
+            channel_id: row.get(0)?,
+            target: row.get(1)?,
+            allow: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+            deny: serde_json::from_str(row.get_ref(3)?.as_str()?)?,
+        });
+    }
+    Access::new(&roles, held, &overrides, channels, parents)
+        .map_err(|_| "invalid stored permission policy".into())
+}

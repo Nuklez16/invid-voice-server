@@ -24,6 +24,7 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("server identity is missing".into());
     }
+    permissions::read_rules(&tx, &[])?;
     tx.commit()?;
     Ok(())
 }

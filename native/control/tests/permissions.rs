@@ -89,3 +89,49 @@ fn legacy_names_only_in_roles() {
         Err(InvalidPolicy::Override)
     ));
 }
+
+#[test]
+fn database_snapshot_observes_revocation_and_thread_inheritance() {
+    use invid_control::permissions::read_access;
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"
+        CREATE TABLE roles(id, position, permissions);
+        CREATE TABLE members(id);
+        CREATE TABLE member_roles(member_id,role_id);
+        CREATE TABLE channels(id,kind,parent_id);
+        CREATE TABLE channel_overrides(channel_id,target,allow,deny);
+        INSERT INTO members VALUES(1),(2);
+        INSERT INTO roles VALUES('everyone',0,'["channel.view"]'),('speaker',1,'["voice.speak"]');
+        INSERT INTO member_roles VALUES(1,'speaker');
+        INSERT INTO channels VALUES('room','text',NULL),('thread','thread','room');
+        INSERT INTO channel_overrides VALUES('room','everyone','[]','["channel.view"]'),
+                                            ('room','speaker','["channel.view"]','[]');
+    "#,
+    )
+    .unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        assert!(read_access(&tx, 3).is_err());
+        let mut a = read_access(&tx, 1).unwrap();
+        assert!(a.channel("thread").unwrap().contains(Permission::View));
+        assert!(a.server().contains(Permission::Speak));
+        assert!(
+            !read_access(&tx, 2)
+                .unwrap()
+                .channel("thread")
+                .unwrap()
+                .contains(Permission::View)
+        );
+    }
+    db.execute("DELETE FROM member_roles", []).unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        let mut a = read_access(&tx, 1).unwrap();
+        assert!(!a.server().contains(Permission::Speak));
+        assert!(!a.channel("thread").unwrap().contains(Permission::View));
+    }
+    db.execute("UPDATE channel_overrides SET allow='invalid'", [])
+        .unwrap();
+    assert!(read_access(&db.transaction().unwrap(), 1).is_err());
+}

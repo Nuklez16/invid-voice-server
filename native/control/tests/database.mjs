@@ -60,6 +60,9 @@ try {
   // Each rejected copy still has schema version 11 and a valid server ID.
   for (const sql of [
     "DROP TABLE epoch_wraps",
+    "UPDATE roles SET permissions='invalid' WHERE id='everyone'",
+    "UPDATE roles SET permissions='[\"*\"]' WHERE id='everyone'",
+    "UPDATE channels SET kind='thread', parent_id=NULL",
     "ALTER TABLE channel_overrides RENAME COLUMN target TO other",
     "ALTER TABLE messages DROP COLUMN sealed",
     "ALTER TABLE devices RENAME TO original_devices; CREATE VIEW devices AS SELECT * FROM original_devices"
