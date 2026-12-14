@@ -16,11 +16,14 @@ cd invid-voice-server-<version>-linux-x64
 sudo ./install.sh
 ```
 
-**Windows 10/11 or Windows Server 2019 or later (x64)**: unpack the zip, then in an elevated PowerShell:
+**Windows 10/11 or Windows Server 2019 or later (x64)**: run `invid-voice-server-<version>-win-x64-setup.exe`. It asks where to install (Program Files by default) and how the server runs, installs it, and ends with the setup code and a button to open the web panel. It also updates an existing install, keeping its folder and mode. Remove it from **Settings > Apps > Installed apps**.
+
+Or, without the wizard, unpack the zip and in an elevated PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1              # asks how to run it
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Tray   # or -Mode Service
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D:\Invid Voice Server'
 ```
 
 On Windows the server runs either as a **service** (the default: it runs whether or not anyone is signed in) or from the **tray** icon, as you, only while you are signed in. Either way a tray icon shows whether it is running and starts, stops and restarts it; you can switch modes later from the panel's Settings or the tray menu.

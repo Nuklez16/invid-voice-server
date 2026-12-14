@@ -1089,3 +1089,32 @@ test("the database overwrites deleted data, and the first-start key is forgotten
   assert.equal(store.peekSecret("initialPrivilegeKey"), undefined);
   store.close();
 });
+
+test("a stopped hub's housekeeping never touches its closed database", () => {
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  try {
+    const store = new Store(":memory:");
+    const hub = new Hub(store, "test");
+    hub.closeAll("The server is restarting.");
+    hub.stop();
+    store.close();
+    // Past every sweep, the 10-minute attachment clean-up included.
+    assert.doesNotThrow(() => mock.timers.tick(60 * 60_000));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a housekeeping task that throws is logged and the timer keeps running", () => {
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  try {
+    const store = new Store(":memory:");
+    const hub = new Hub(store, "test");
+    // The old bug, without stop(): the database closes under a live hub.
+    store.close();
+    assert.doesNotThrow(() => mock.timers.tick(60 * 60_000));
+    hub.stop();
+  } finally {
+    mock.timers.reset();
+  }
+});

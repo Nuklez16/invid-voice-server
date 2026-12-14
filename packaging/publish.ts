@@ -60,7 +60,10 @@ const files: Record<PackageKey, string> = {
   "win-x64": join(root, "dist", `invid-voice-server-${version}-win-x64.zip`),
   "linux-x64": join(root, "dist", `invid-voice-server-${version}-linux-x64.tar.gz`),
 };
+// Setup.exe goes with the release for people to download; servers update from the zip.
+const setup = join(root, "dist", `invid-voice-server-${version}-win-x64-setup.exe`);
 for (const file of Object.values(files)) if (!existsSync(file)) throw new Error(`Missing ${file}. Run npm run package first.`);
+if (!existsSync(setup)) throw new Error(`Missing ${setup}. Install NSIS (apt install nsis) and run npm run package again.`);
 
 const scratch = mkdtempSync(join(tmpdir(), "invid-voice-publish-"));
 try {
@@ -85,13 +88,13 @@ try {
     if (same) console.log(`${version} is already the published update; checking it again.`);
   }
 
-  for (const [key, file] of Object.entries(files) as [PackageKey, string][]) {
+  for (const file of [...Object.values(files), setup]) {
     const objectKey = `${PREFIX}/${version}/${basename(file)}`;
     console.log(`Uploading ${basename(file)}…`);
     aws("s3", "cp", file, `s3://${BUCKET}/${objectKey}`, "--content-type", "application/octet-stream", "--cache-control", "public,max-age=31536000,immutable", "--only-show-errors");
     const back = join(scratch, basename(file));
     aws("s3", "cp", `s3://${BUCKET}/${objectKey}`, back, "--only-show-errors");
-    if (sha256(back) !== packages[key]!.sha256) throw new Error(`${objectKey} did not read back the same.`);
+    if (sha256(back) !== sha256(file)) throw new Error(`${objectKey} did not read back the same.`);
     rmSync(back);
   }
 
@@ -116,7 +119,8 @@ try {
   }
 
   if (process.argv.includes("--github")) {
-    const sums = Object.values(files).map((file) => `${sha256(file)}  ${basename(file)}`).join("\n") + "\n";
+    const assets = [...Object.values(files), setup];
+    const sums = assets.map((file) => `${sha256(file)}  ${basename(file)}`).join("\n") + "\n";
     const sumsFile = join(root, "dist", "SHA256SUMS");
     writeFileSync(sumsFile, sums);
     const tag = `v${version}`;
@@ -126,12 +130,12 @@ try {
     } catch {
       exists = false;
     }
-    if (exists) execFileSync("gh", ["release", "upload", tag, ...Object.values(files), sumsFile, "--clobber"], { cwd: root, stdio: "inherit" });
+    if (exists) execFileSync("gh", ["release", "upload", tag, ...assets, sumsFile, "--clobber"], { cwd: root, stdio: "inherit" });
     else {
       // --notes <file> gives the release its notes; otherwise GitHub writes them.
       const at = process.argv.indexOf("--notes");
       const notes = at > 0 && process.argv[at + 1] ? ["--notes-file", process.argv[at + 1]] : ["--generate-notes"];
-      execFileSync("gh", ["release", "create", tag, ...Object.values(files), sumsFile, "--verify-tag", "--latest", "--title", `Invid Voice Server ${version}`, ...notes], { cwd: root, stdio: "inherit" });
+      execFileSync("gh", ["release", "create", tag, ...assets, sumsFile, "--verify-tag", "--latest", "--title", `Invid Voice Server ${version}`, ...notes], { cwd: root, stdio: "inherit" });
     }
     console.log(`GitHub release ${tag} has the packages and SHA256SUMS.`);
   }

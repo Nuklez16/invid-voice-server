@@ -394,6 +394,8 @@ export class Hub {
   /** Bytes of uploads in flight, counted against the quota. */
   private incoming = 0;
   private accessCache?: { rev: number; access: Access };
+  private readonly timers: NodeJS.Timeout[] = [];
+  private stopped = false;
 
   constructor(store: Store, version: string, filesDir?: string) {
     this.store = store;
@@ -402,14 +404,41 @@ export class Hub {
     this.filesDir = filesDir;
     if (filesDir) mkdirSync(filesDir, { recursive: true });
     this.syncHistory();
-    // Housekeeping that must not keep the process alive on its own.
-    setInterval(() => this.broadcastQuality(), QUALITY_MS).unref();
-    setInterval(() => this.clearUnsent(), 10 * 60_000).unref();
+    // Housekeeping that must not keep the process alive on its own. stop()
+    // clears it: a restart closes this hub's database and makes a new hub.
+    this.every(QUALITY_MS, () => this.broadcastQuality());
+    this.every(10 * 60_000, () => this.clearUnsent());
     this.expireDevices();
-    setInterval(() => this.expireDevices(), DEVICE_SWEEP_MS).unref();
+    this.every(DEVICE_SWEEP_MS, () => this.expireDevices());
     this.archiveIdleThreads();
-    setInterval(() => this.archiveIdleThreads(), THREAD_SWEEP_MS).unref();
-    setInterval(() => this.sweepSessions(), SESSION_SWEEP_MS).unref();
+    this.every(THREAD_SWEEP_MS, () => this.archiveIdleThreads());
+    this.every(SESSION_SWEEP_MS, () => this.sweepSessions());
+  }
+
+  /** Runs `task` every `ms` until stop(). A task that throws is logged, not fatal. */
+  private every(ms: number, task: () => void): void {
+    const timer = setInterval(() => {
+      if (this.stopped) return;
+      try {
+        task();
+      } catch (error) {
+        log.error("hub", `Housekeeping failed: ${error instanceof Error ? error.message : error}`);
+      }
+    }, ms);
+    timer.unref();
+    this.timers.push(timer);
+  }
+
+  /**
+   * Ends this hub's timers, for a shutdown or restart. Call it after
+   * closeAll() and before the store closes: nothing here touches the
+   * database afterwards.
+   */
+  stop(): void {
+    this.stopped = true;
+    for (const timer of this.timers) clearInterval(timer);
+    this.timers.length = 0;
+    for (const pending of this.textRekeys.values()) clearTimeout(pending.askTimer);
   }
 
   // Connections
@@ -1832,7 +1861,7 @@ export class Hub {
       pending.tried.add(chosen);
       this.tell(connections.get(chosen)!, "e2ee.rekey", { scope: "text", channelId, epoch: latest + 1, devices: this.rekeyDevices(channelId) });
       pending.askTimer = setTimeout(() => {
-        if (this.textRekeys.get(channelId) !== pending || pending.asked !== chosen) return;
+        if (this.stopped || this.textRekeys.get(channelId) !== pending || pending.asked !== chosen) return;
         // Still connected but silent: ask the next one.
         pending.asked = null;
         this.dispatchTextRekeys();

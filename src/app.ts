@@ -157,6 +157,8 @@ export class App {
   async stop(reason = "The server is shutting down."): Promise<void> {
     clearTimeout(this.renewTimer);
     this.hub?.closeAll(reason);
+    // Before the store closes: the old hub's timers must not outlive it.
+    this.hub?.stop();
     await Promise.all([this.client?.close(), this.panel?.close()]);
     await this.voice?.close();
     this.store?.close();

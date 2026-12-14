@@ -10,6 +10,11 @@
 # -User names the Windows account whose tray runs or controls the server; the
 # default is the account signed in to this desktop (also when an administrator
 # elevated this window for them).
+# -InstallDir puts a new install somewhere other than Program Files (see
+# folder.ps1: the program goes in a "program" folder inside it, which only
+# administrators may change). An update stays where it is; to move an
+# install, uninstall it first (the data is kept).
+# Setup.exe runs this script with -Mode and -InstallDir.
 #
 # Like install.sh, it checks everything it can before it stops the running
 # server, stages the new files beside the old ones, and puts the old ones back
@@ -17,20 +22,44 @@
 #Requires -RunAsAdministrator
 param(
   [ValidateSet('Service', 'Tray')][string]$Mode,
-  [string]$User
+  [string]$User,
+  [string]$InstallDir
 )
 $ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+. (Join-Path $here 'folder.ps1')
 
-$prefix = Join-Path $env:ProgramFiles 'Invid Voice Server'
+# Where: the folder asked for (an install there is must already be in it),
+# else the install there is, else Program Files.
+$installedPrefix = Get-InstalledPrefix
+if ($InstallDir) {
+  $prefix = Get-PrefixFor $InstallDir
+  if ($installedPrefix -and -not (Test-SameFolder $installedPrefix $prefix)) {
+    throw "Invid Voice Server is already installed in $installedPrefix. To move it, uninstall it first (its data is kept), then install again. Nothing was changed."
+  }
+  # A new install's folder; the folder of an install there is gets New-Container's check below.
+  if (-not $installedPrefix) {
+    $problem = Get-FolderProblem $InstallDir
+    if ($problem) { throw "$problem Nothing was changed." }
+  }
+} elseif ($installedPrefix) {
+  $prefix = $installedPrefix
+} else {
+  $prefix = $DefaultPrefix
+}
+$container = Get-ContainerOf $prefix
+if ($container -and -not $installedPrefix) {
+  $problem = Get-FolderProblem $container
+  if ($problem) { throw "$problem Nothing was changed." }
+}
 $staged = "$prefix.new"
 $backup = "$prefix.old"
 $data = Join-Path $env:ProgramData 'InvidVoice'
 $service = 'InvidVoiceServer'
-$here = $PSScriptRoot
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $runValue = 'InvidVoiceServerTray'
 $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Invid Voice Server.lnk'
-$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'uninstall.ps1', 'update.ps1', 'VERSION')
+$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'folder.ps1', 'uninstall.ps1', 'update.ps1', 'VERSION')
 
 # --- Checks, before anything is stopped ---------------------------------------
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This package is for 64-bit Windows.' }
@@ -99,6 +128,9 @@ if ($User) {
 }
 
 # --- Stage the new files beside the old ones ----------------------------------
+# Outside Program Files, the container (and any folder made above it) is made
+# for administrators only before anything goes in; an existing one must still be.
+if ($container) { New-Container $container }
 if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
 New-Item -ItemType Directory -Path $staged -Force | Out-Null
 foreach ($item in $items) {
@@ -133,6 +165,11 @@ function Stop-Everything([string]$folder) {
 function Invoke-Optional([string]$what, [scriptblock]$work) {
   try { & $work } catch { Write-Warning "${what}: $($_.Exception.Message)" }
 }
+
+# Recorded before anything changes, so a failed new install that leaves the
+# service running can be installed over or removed.
+if (-not (Test-Path -LiteralPath $InstallKey)) { New-Item -Path $InstallKey -Force | Out-Null }
+Set-ItemProperty -LiteralPath $InstallKey -Name InstallDir -Value $prefix -Type String
 
 $swapped = $false
 $hadOld = $false
@@ -208,6 +245,26 @@ try {
   & $node $main service install --mode $modeName --user $sid
   if ($LASTEXITCODE -ne 0) { throw "Setting up $modeName mode failed (exit code $LASTEXITCODE); see the messages above." }
 
+  # The mode, for Setup, and an entry in Installed apps. Uninstalling from
+  # there runs uninstall.ps1, which asks Windows for administrator rights itself.
+  Invoke-Optional 'Recording the mode' { Set-ItemProperty -LiteralPath $InstallKey -Name Mode -Value $modeName -Type String }
+  Invoke-Optional 'Adding Invid Voice Server to Installed apps' {
+    $version = (Get-Content -LiteralPath (Join-Path $prefix 'VERSION')).Trim()
+    $sizeKb = [int]((Get-ChildItem -LiteralPath $prefix -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1KB)
+    $uninstall = "`"$powershell`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $prefix 'uninstall.ps1')`" -Pause"
+    if (-not (Test-Path -LiteralPath $UninstallKey)) { New-Item -Path $UninstallKey -Force | Out-Null }
+    $entry = @{
+      DisplayName = 'Invid Voice Server'; DisplayVersion = $version; Publisher = 'Invid'
+      InstallLocation = $(if ($container) { $container } else { $prefix })
+      DisplayIcon = (Join-Path $prefix 'tray\server-running.ico'); UninstallString = $uninstall
+      URLInfoAbout = 'https://invid.au'
+    }
+    foreach ($name in $entry.Keys) { Set-ItemProperty -LiteralPath $UninstallKey -Name $name -Value $entry[$name] -Type String }
+    foreach ($name in 'NoModify', 'NoRepair') { Set-ItemProperty -LiteralPath $UninstallKey -Name $name -Value 1 -Type DWord }
+    Set-ItemProperty -LiteralPath $UninstallKey -Name EstimatedSize -Value $sizeKb -Type DWord
+  }
+
+  # Last: nothing after this can fail and need the old version back.
   if ($hadOld) { Invoke-Optional 'Removing the previous version' { Remove-Item -LiteralPath $backup -Recurse -Force } }
 } catch {
   $failure = $_.Exception.Message

@@ -63,6 +63,19 @@ Enter a privilege key in the app (right-click the server name, **Use privilege k
 
 Admins create, rename, reorder and delete channels and categories, move, kick, server-mute, time out and ban people, manage roles and channel permissions, and delete or pin any message, from the app or the panel. Other roles can be given some of these (see **Roles** above). Every such action is listed under **Logs**. Anyone can also leave the server from the app (**Leave server** in a channel's More menu): their roles and devices go, they drop out of the member list until they connect again, and **Logs** records it. Bans and time-outs stay. The last person with **Admin** can leave too; the panel can still give the role to someone else.
 
+## Windows: where it is installed
+
+Setup (or `install.ps1 -InstallDir <folder>`) installs to `C:\Program Files\Invid Voice Server` unless you choose another folder. The data is always in `C:\ProgramData\InvidVoice`.
+
+The program runs as SYSTEM in service mode and from the update task, so nobody but administrators may change it. Program Files is already like that. A folder elsewhere becomes a container that everyone can read and only administrators and SYSTEM can change, with the program in `program` inside it; the installer's and updater's working folders (`program.new`, `program.old`, `program.update`) sit beside it, so they are covered too. Setup and `install.ps1` refuse a folder:
+
+- on a network share, a removable drive or a drive that isn't NTFS;
+- in Windows, `Users`, ProgramData or `Program Files (x86)`;
+- that already exists, unless it is empty and already only administrators may change it (pick a new folder: the installer makes it, and any missing folders above it, for administrators only, and stops if someone else made one first);
+- below a folder that someone other than administrators, SYSTEM or TrustedInstaller owns or may delete, rename or re-permission (a folder a user made on `D:\`, for example). An update checks the container is still administrators-only and stops if it isn't.
+
+The folder is kept in `HKLM\SOFTWARE\Invid\Voice Server` (`InstallDir`), which updates, Setup and the uninstaller read. An update stays in the same folder; to move an install, uninstall it (the data is kept) and install again. The install also adds **Invid Voice Server** to **Installed apps**: uninstalling there runs `uninstall.ps1 -Pause`, which asks for administrator rights and leaves its window open until Enter.
+
 ## Windows: service or tray
 
 The server runs in one of two modes, chosen when you install (`install.ps1 -Mode Service` or `-Mode Tray`; without `-Mode` a new install asks):
@@ -113,7 +126,7 @@ Servers before 0.5.2 don't update themselves: install 0.5.2 by hand once.
 
 ### By hand
 
-Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights, the panel's switch task and the update task only warn if they fail. The update task is made once and kept by later installs, because replacing it would stop an update that is running it. To remove: `sudo /opt/invid-voice/uninstall.sh` (which also removes the update timer and units), or on Windows `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks, the update task among them), the firewall rules and the program files. Add `--purge` (`-Purge` on Windows) to delete the data too.
+Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` (`program.new` in a chosen folder) and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights, the panel's switch task and the update task only warn if they fail. The update task is made once and kept by later installs, because replacing it would stop an update that is running it. To remove: `sudo /opt/invid-voice/uninstall.sh` (which also removes the update timer and units), or on Windows **Installed apps** or `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks, the update task among them), the firewall rules, the program files (and a chosen folder's container once it is empty) and the Installed apps entry. Add `--purge` (`-Purge` on Windows) to delete the data too.
 
 ## Capacity
 

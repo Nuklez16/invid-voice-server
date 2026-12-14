@@ -23,7 +23,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: rustup target add x86_64-pc-windows-gnu
-      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 nasm
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 nasm nsis
       - run: npm run build:relay
       - run: npm run package
       - run: npm test
