@@ -183,3 +183,14 @@ This service implements only discovery, admission, the identity fields of hello 
 From the repository root run `node native/control/tests/session.mjs - --native native/target/debug/invid-control` after building the native workspace. For cross-version Linux testing use `bash native/control/tests/protected-session.sh /path/to/session_probe /path/to/invid-control /verified/1.0.0/package`. This requires Node 24, an isolated network namespace and a disposable Secret Service. The Debian 13 x64 run verified the published 1.0.0 and staged native services with a synthetic issuer. It also forced a failed device insert, checked member rollback, reopened the staged server and rejected changed device keys. No production account, data or website was used.
 
 After verifying device proof the database worker computes the visible channels, categories and channel permissions in the same transaction as the member and device changes. The staged service sends the Protocol 2 channels, categories and permissions events before the successful registration reply. The 1.0.0 server includes these fields in hello instead. Both paths are exercised by the desktop session probe. The staged service has no mutable role administration or live permission change notifications yet. These snapshots cannot authorise media or history access.
+
+### Staged service measurement
+
+On 15 December 2026, four launches on the Debian 13 development host took 3.877–7.851 ms from process creation to the listener address being printed. Private memory after six seconds ranged from 6,144 to 6,324 KiB. CPU time was below the 10 ms tick resolution during each five-second idle sample. The [raw results](../benchmarks/staged-4735165.json) include hardware, commit and binary hash. This measures a partial service with no clients, no admin panel and a disposable database. It does not measure full startup, media forwarding or capacity. There is no comparative performance claim.
+
+Reproduce from the repository root with the pinned native toolchain and Node 24 dependencies installed. Run the second command in a disposable environment that permits network namespaces.
+
+```sh
+(cd native && cargo build --release --locked -p invid-control)
+unshare --net bash -ec 'ip link set lo up; python3 -B benchmarks/staged.py'
+```
