@@ -7,7 +7,9 @@
 | 1.0.0 | New install or supported legacy server | Retain bundled Node, compiled panel and native relay. Start on the original data with schema 11 and the existing server ID. |
 | 1.1.0 | Verified 1.0.0 installation | Replace Node with native services only after parity, permission, data recovery and load tests pass. |
 
-Legacy clients read `voice-server/latest.json`. After approval the bridge publisher must first seed `voice-server/stable-v1.json`, verify the public copy, then expose the same signed 1.0.0 release at the legacy URL. Keep that release and its packages available indefinitely. Only the second URL advances to 1.1.0. Both are stable feeds. Do not publish a 1.0.x substitute. Neither forced updates nor a missing installation qualify for a direct native upgrade.
+Legacy clients read `voice-server/latest.json`. After approval the bridge publisher must first seed `voice-server/stable-v1.json`, verify the public copy, then expose the same signed 1.0.0 release at the legacy URL. Keep that release and its packages available indefinitely. Only the second URL advances to 1.1.0. Both are stable feeds. Do not publish a 1.0.x substitute. A forced update or missing version file cannot skip the bridge. New operators with no installation or retained data may install 1.1.0 directly once released.
+
+The separate native preflight `invid-control check-new-install <program directory> <data directory>` checks for absent program, data, .old and .new paths. It is read-only. The eventual installer must resolve the registered paths and check service registration, selected installation mode, retained backups and update ownership under an installation lock. It must reserve new paths exclusively. Ambiguous state needs recovery, never automatic initialisation. The published upgrade path continues to require 1.0.0 before a legacy server can receive 1.1.0.
 
 ## Recovery
 

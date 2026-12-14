@@ -15,6 +15,20 @@ function check(status) {
   assert.equal(child.status, status);
 }
 try {
+  const program = join(dir, "program");
+  const data = join(dir, "data");
+  function fresh(status) {
+    const child = spawnSync(process.argv[2], ["check-new-install", program, data]);
+    assert.ifError(child.error);
+    assert.equal(child.status, status);
+  }
+  fresh(0);
+  assert(!existsSync(program) && !existsSync(data));
+  for (const existing of [program, data, program + ".old", program + ".new"]) {
+    mkdirSync(existing);
+    fresh(1);
+    rmSync(existing, { recursive: true });
+  }
   check(1);
   assert(!existsSync(path));
   const store = new Store(path);

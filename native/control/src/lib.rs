@@ -87,3 +87,44 @@ pub fn check_bridge(prefix: &Path, snapshot: &Path) -> Result<(), Box<dyn std::e
     regular(snapshot)?;
     check_database(snapshot)
 }
+
+/// Read-only preflight for a first 1.1.0 installation. The installer must
+/// supply the actual platform paths, hold its installation lock, and reserve
+/// directories exclusively before writing. This never authorises an upgrade.
+pub fn check_new_install(prefix: &Path, data: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    fn vacant(path: &Path) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+    for path in [prefix, data] {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let metadata = parent.symlink_metadata()?;
+        if !metadata.is_dir() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        vacant(path)?;
+    }
+    if prefix == data {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    for suffix in [".old", ".new"] {
+        let mut candidate = prefix.as_os_str().to_owned();
+        candidate.push(suffix);
+        vacant(Path::new(&candidate))?;
+    }
+    Ok(())
+}
