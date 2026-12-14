@@ -4,6 +4,22 @@ use std::{env, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, db, cert, key, jwks] = args.as_slice()
+        && command == "serve-admission"
+    {
+        return match invid_control::discovery::run_with_keys(
+            Path::new(db),
+            Path::new(cert),
+            Path::new(key),
+            Some(Path::new(jwks)),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("Cannot start the loopback admission service.");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [command, db, cert, key] = args.as_slice()
         && command == "serve-discovery"
     {

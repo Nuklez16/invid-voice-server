@@ -88,6 +88,7 @@ pub enum Error {
     Unavailable,
     Pass(Refusal),
     Banned,
+    Full,
     PasswordRequired,
     WrongPassword,
     SlowDown,

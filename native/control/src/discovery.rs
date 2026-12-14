@@ -1,5 +1,9 @@
-//! Protocol 2 HTTPS discovery. The development listener only serves loopback
-//! and has no session endpoint, media grants or advertised optional features.
+//! Loopback Protocol 2 endpoints for staged database copies. Discovery is
+//! read-only. The opt-in admission runner also binds the native QUIC relay.
+use crate::{
+    pass::Keys,
+    sessions::{Security, Sessions},
+};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -8,6 +12,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use invid_relay::{Relay, Setup};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rustls::{
     ServerConfig,
@@ -18,23 +23,27 @@ use serde::Serialize;
 use std::{convert::Infallible, io, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct Info {
+pub(super) struct Info {
     protocol: u8,
-    server_id: String,
-    name: String,
+    pub(super) server_id: String,
+    pub(super) name: String,
     password_required: bool,
     online: usize,
-    max_users: u32,
-    version: &'static str,
+    pub(super) max_users: u32,
+    pub(super) version: &'static str,
     features: &'static [&'static str],
 }
 
 // Use the same snapshot for integrity checks and settings. Do not fetch
 // the password hash into the HTTP process's response state.
-fn snapshot(path: &Path) -> Result<Bytes, Box<dyn std::error::Error>> {
+fn snapshot(
+    path: &Path,
+    keys: Option<Keys>,
+) -> Result<(Info, Option<Security>), Box<dyn std::error::Error>> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let tx = conn.transaction()?;
@@ -65,8 +74,25 @@ fn snapshot(path: &Path) -> Result<Bytes, Box<dyn std::error::Error>> {
     if encoded.len() > 65536 || info.server_id.trim().is_empty() || max_users == 0 {
         return Err("invalid server configuration".into());
     }
+    let security = if let Some(keys) = keys {
+        let password = setting("serverPassword")?
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+        let banned = tx
+            .prepare("SELECT member_id FROM bans")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .map(|id| Ok(u64::try_from(id?)?))
+            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        Some(Security {
+            password,
+            banned,
+            keys,
+        })
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(encoded.into())
+    Ok((info, security))
 }
 
 fn tls(cert: &Path, key: &Path) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
@@ -88,10 +114,23 @@ fn tls(cert: &Path, key: &Path) -> Result<TlsAcceptor, Box<dyn std::error::Error
 
 async fn route(
     request: Request<Incoming>,
-    payload: Bytes,
+    mut info: Info,
+    sessions: Option<Arc<Sessions>>,
+    peer: std::net::IpAddr,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let (status, data) = match (request.method(), request.uri().path()) {
-        (&Method::GET, "/api/info") => (StatusCode::OK, payload),
+        (&Method::GET, "/api/info") => {
+            if let Some(owner) = sessions {
+                info.online = owner.online();
+            }
+            (
+                StatusCode::OK,
+                Bytes::from(serde_json::to_vec(&info).expect("server metadata")),
+            )
+        }
+        (&Method::POST, "/api/session") if sessions.is_some() => {
+            sessions.unwrap().login(peer, request).await
+        }
         (&Method::OPTIONS, _) => (StatusCode::NO_CONTENT, Bytes::new()),
         _ => (
             StatusCode::NOT_FOUND,
@@ -118,14 +157,18 @@ async fn route(
     Ok(response)
 }
 
-async fn serve(acceptor: TlsAcceptor, payload: Bytes) -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+async fn serve(
+    acceptor: TlsAcceptor,
+    listener: TcpListener,
+    metadata: Info,
+    owner: Option<Arc<Sessions>>,
+) -> io::Result<()> {
     println!("{}", listener.local_addr()?);
     let slots = Arc::new(Semaphore::new(64));
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
-        let (socket, _) = tokio::select! {
+        let (socket, peer) = tokio::select! {
             result = &mut shutdown => return result,
             accepted = listener.accept() => accepted?,
         };
@@ -133,7 +176,8 @@ async fn serve(acceptor: TlsAcceptor, payload: Bytes) -> io::Result<()> {
             continue;
         };
         let tls = acceptor.clone();
-        let info = payload.clone();
+        let info = metadata.clone();
+        let sessions = owner.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(Ok(stream)) = timeout(Duration::from_secs(5), tls.accept(socket)).await else {
@@ -147,7 +191,7 @@ async fn serve(acceptor: TlsAcceptor, payload: Bytes) -> io::Result<()> {
                 .header_read_timeout(Duration::from_secs(5))
                 .serve_connection(
                     TokioIo::new(stream),
-                    service_fn(move |req| route(req, info.clone())),
+                    service_fn(move |req| route(req, info.clone(), sessions.clone(), peer.ip())),
                 );
             let _ = timeout(Duration::from_secs(10), conn).await;
         });
@@ -157,11 +201,65 @@ async fn serve(acceptor: TlsAcceptor, payload: Bytes) -> io::Result<()> {
 /// Validate all input before opening a socket. The printed address is for the
 /// local compatibility harness. Database operations never run on the listener.
 pub fn run(db: &Path, cert: &Path, key: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let info = snapshot(db)?;
+    run_with_keys(db, cert, key, None)
+}
+
+pub fn run_with_keys(
+    db: &Path,
+    cert: &Path,
+    key: &Path,
+    jwks: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let keys = if let Some(file) = jwks {
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)?
+            .take(262145)
+            .read_to_end(&mut bytes)?;
+        Some(Keys::from_jwks(&bytes).map_err(|_| "invalid key set")?)
+    } else {
+        None
+    };
+    let (info, security) = snapshot(db, keys)?;
     let acceptor = tls(cert, key)?;
+    let pem = if security.is_some() {
+        Some((
+            std::fs::read_to_string(cert)?,
+            std::fs::read_to_string(key)?,
+        ))
+    } else {
+        None
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(acceptor, info))?;
+        .block_on(async move {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let (Some(security), Some((cert, key))) = (security, pem) else {
+                return serve(acceptor, listener, info, None).await;
+            };
+            let (relay, mut events) = Relay::bind(Setup {
+                bind: listener.local_addr()?,
+                cert,
+                key,
+            })
+            .map_err(|_| io::Error::other("cannot start relay"))?;
+            let relay = Arc::new(relay);
+            let sessions = Arc::new(Sessions::new(security, &info, relay.clone()));
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let pump = async {
+                loop {
+                    tokio::select! {
+                        _=tick.tick()=>sessions.expire(),
+                        event=events.recv()=>match event{Some(e)=>sessions.event(e),None=>break},
+                    }
+                }
+            };
+            tokio::select! {
+                result=serve(acceptor,listener,info,Some(sessions.clone()))=>result,
+                _=relay.run()=>Err(io::Error::other("relay stopped")),
+                _=pump=>Err(io::Error::other("session owner stopped")),
+            }
+        })?;
     Ok(())
 }

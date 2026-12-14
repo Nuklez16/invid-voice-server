@@ -159,3 +159,4 @@ jobs:
       - run: cargo test --locked --manifest-path native/Cargo.toml --workspace
       - run: node native/control/tests/database.mjs native/target/debug/invid-control.exe
       - run: node native/control/tests/discovery.mjs native/target/debug/invid-control.exe
+      - run: node native/control/tests/session.mjs - --native native/target/debug/invid-control.exe

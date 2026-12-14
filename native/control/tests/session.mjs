@@ -1,0 +1,107 @@
+// Use the real desktop core with disposable credentials. Run the published
+// server only in a private Linux network namespace with loopback enabled.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
+import { request } from "node:https";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir, networkInterfaces } from "node:os";
+import { join, dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Store } from "../../../src/store.ts";
+import { hashPassword } from "../../../src/auth.ts";
+import { makeSelfSigned } from "../../../src/tls.ts";
+import { makeIssuer } from "../../../test/helpers.ts";
+
+const [, , probe, mode, program] = process.argv;
+const legacy = mode === "--legacy";
+assert(legacy || mode === "--native");
+if (legacy) {
+  assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
+  assert.equal(readFileSync(join(program, "VERSION"), "utf8").trim(), "1.0.0");
+}
+const dir = mkdtempSync(join(tmpdir(), "invid-login-"));
+const issuer = makeIssuer();
+let child;
+try {
+  const db = join(dir, "voice.db");
+  const store = new Store(db);
+  const server = store.serverId;
+  const password = "temporary fixture";
+  store.setSetting("serverPassword", hashPassword(password));
+  store.touchMember(8, "Removed", null);
+  store.ban(8, "Removed", "Test", "Fixture");
+  store.setSetting("maxUsers", "1");
+  store.close();
+  const before = readFileSync(db);
+  const pair = await makeSelfSigned(["127.0.0.1"]);
+  const pin = new X509Certificate(pair.cert).fingerprint256;
+  const cert = join(dir, "tls/self-signed.crt");
+  const key = join(dir, "tls/self-signed.key");
+  mkdirSync(join(dir, "tls"));
+  writeFileSync(cert, pair.cert);
+  writeFileSync(key, pair.key, { mode: 0o600 });
+  child = legacy ? spawn(join(program, "invid-voice"), [], {
+    env: { ...process.env, INVID_VOICE_DATA: dir, INVID_VOICE_KEYS: issuer.keysFile },
+    stdio: "ignore",
+  }) : spawn(program, ["serve-admission", db, cert, key, issuer.keysFile],
+    { stdio: ["ignore", "pipe", "inherit"] });
+  let port = 9987;
+  if (!legacy) {
+    const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
+    assert.match(String(line), /^127\.0\.0\.1:\d+\n$/);
+    port = Number(String(line).split(":")[1]);
+  }
+  const pass = () => issuer.pass(server, { id: 7, name: "Sam" });
+  function check(extra) {
+    return execFileSync(probe, { input: JSON.stringify({server, port, password, pin,
+      account: 7, pass: pass(), ...extra}), timeout: 20000, encoding: "utf8" }).trim();
+  }
+  if (probe !== "-") {
+    for (let i = 0; i < 100 && check({password: null}) === "Discovery"; i++) await sleep(100);
+    assert.equal(check({password: null}), "PasswordRequired");
+    assert.equal(check({password:"incorrect"}), "WrongPassword");
+    assert.equal(check({server:"other"}), "Discovery");
+    assert.equal(check({pin:"00".repeat(32)}), "Discovery");
+    assert.equal(check({account: 9}), "Identity");
+    const signed = pass();
+    assert.equal(check({pass:signed}), "Hello");
+    assert.equal(check({pass:signed}), "BadPass");
+  }
+  if (!legacy) {
+    const login = (extra = {}, type = "application/json") => new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port, path: "/api/session", method: "POST",
+        ca: pair.cert, agent: false, minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768",
+        headers: { "Content-Type": type }, signal: AbortSignal.timeout(8000) }, res => {
+        let body = "";
+        res.on("data", chunk => { body += chunk; });
+        res.on("error", reject);
+        res.on("end", () => resolve({status: res.statusCode, ...JSON.parse(body)}));
+      }).on("error", reject);
+      req.end(JSON.stringify({pass: pass(), protocol: 2, deviceId: Buffer.alloc(16, 7).toString("base64url"), password, ...extra}));
+    });
+    const signed = pass();
+    assert.equal((await login({}, "text/plain")).status, 415);
+    assert.equal((await login({padding: "x".repeat(65536)})).status, 413);
+    assert.equal((await login({protocol: 1, pass:signed})).status, 409);
+    assert.equal((await login({pass:signed, deviceId:"bad"})).status, 400);
+    assert.equal((await login({pass:issuer.pass(server, {id:8, name:"Removed"})})).error, "banned");
+    const grant = await login({pass:signed});
+    assert.equal(grant.status, 200);
+    assert.equal(grant.protocol, 2);
+    assert.equal(grant.port, port);
+    assert.match(grant.ticket, /^[a-f0-9]{64}$/);
+    assert.match(grant.token, /^[a-zA-Z0-9_-]{43}$/);
+    assert.equal((await login({pass:signed})).error, "bad_pass");
+    assert.equal((await login({pass:issuer.pass(server,{id:9,name:"Full"})})).error, "full");
+    assert.deepEqual(readFileSync(db),before);
+  }
+  console.log("Desktop to server session checks passed");
+} finally {
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    child.kill();
+    await once(child, "exit");
+  }
+  for (const path of [dir, dirname(issuer.keysFile)]) rmSync(path, { recursive:true,force:true });
+}
