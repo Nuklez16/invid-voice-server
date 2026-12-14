@@ -1,4 +1,5 @@
-"""Linux source baseline. Run inside a disposable network namespace with lo up."""
+"""Linux source or extracted package baseline. Run inside a disposable network namespace with lo up."""
+import argparse
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-relay = Path("native/target/release/invid-relay").resolve()
+
 
 
 def sample(pid):
@@ -22,9 +23,9 @@ def sample(pid):
             mem["Private_Clean"] + mem["Private_Dirty"])
 
 
-def measure(folder):
+def measure(folder, command, relay):
     start = time.monotonic()
-    with subprocess.Popen(["node", "src/main.ts", "--data", folder,
+    with subprocess.Popen([*command, "--data", folder,
                            "--native-relay", str(relay)], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as server:
         try:
@@ -65,7 +66,18 @@ def measure(folder):
 if __name__ == "__main__":
     if [name for _, name in socket.if_nameindex()] != ["lo"] or len(Path("/proc/net/dev").read_text().splitlines()) != 3:
         raise SystemExit("Use unshare -n and only loopback")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--package", type=Path, help="Verified extracted 0.5.4 package root")
+    package = parser.parse_args().package
+    if package:
+        node = package / "node/bin/node"
+        command = [package / "invid-voice"]
+        relay = (package / "app/bin/invid-relay").resolve()
+    else:
+        node = "node"
+        command = [node, "src/main.ts"]
+        relay = Path("native/target/release/invid-relay").resolve()
     with tempfile.TemporaryDirectory() as folder:
         print(json.dumps(dict(kernel=platform.release(), node=subprocess.check_output(
-            ["node", "-v"], text=True).strip(), relay_sha256=hashlib.sha256(relay.read_bytes()).hexdigest(),
-            first=measure(folder), restarts=[measure(folder) for _ in range(3)]), indent=2))
+            [node, "-v"], text=True).strip(), relay_sha256=hashlib.sha256(relay.read_bytes()).hexdigest(),
+            first=measure(folder, command, relay), restarts=[measure(folder, command, relay) for _ in range(3)]), indent=2))

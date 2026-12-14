@@ -131,3 +131,11 @@ The Rust evaluator rejects unknown permission names, wildcard grants outside Adm
 The control library accepts a trusted JWKS document and checks compact EdDSA tokens using AWS-LC. The server must retain a single Passes owner through key refreshes. The replay cache rejects new logins at capacity without evicting valid entries. The test uses test/helpers.ts to issue ephemeral tokens and exercises signed substitution, issuer, audience, expiry, skew, identity, duplicate consumption, capacity and clock rollback.
 
 This component has no live HTTP integration or key refresh task. Preserve the bundled key fallback, one-hour refresh, throttled unknown-key fetch and the existing check order in clientServer.ts when connecting it. Malformed or ambiguous key sets, non-integer timestamps and inverted validity intervals fail closed. Replay state is process-local. Clock rollback after a forward jump can temporarily deny legitimate logins. No change to the website or signing contract is required.
+
+## Packaged server baseline
+
+[Debian archive results](../benchmarks/package-0.5.4.json) use the extracted 0.5.4 Linux x64 package, bundled Node 24.22.1 and bundled relay. The local archive matched the Ed25519-verified manifest at 49,097,769 bytes and SHA-256 9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3. Use the same host and process methodology above, extracting into native/target/reference with the top directory stripped. Run as a disposable unprivileged account.
+
+    unshare -n bash -c 'ip link set lo up && runuser -u nobody -- env -i PATH=/usr/bin:/bin python3 benchmarks/legacy.py --package native/target/reference'
+
+Fresh panel response at 328.68 ms, warm median 315.18 ms. Warm medians for Node plus relay were 122904 KiB private and 128268 KiB summed RSS. Idle CPU measured 0 to 0.1% of one core. Compare future packaged builds to this run. Executable page sharing and host activity can affect private and startup figures. The extracted package does not exercise systemd or the installer.
