@@ -11,6 +11,11 @@ trap 'rm -rf "$tmp"' EXIT
 cp "$2" "$tmp/legacy.tar.gz"
 echo "9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3  $tmp/legacy.tar.gz" | sha256sum -c -
 touch "$tmp/result"
+mkdir "$tmp/probe"
+cp "$(dirname "$0")/systemd-data.mjs" "$tmp/probe/data.mjs"
+chmod 755 "$tmp/probe"
+chmod 644 "$tmp/probe/data.mjs"
+
 cp "$3" "$tmp/bridge.tar.gz"
 cp "$4" "$tmp/feed.json"
 cat >"$tmp/update.mjs" <<'JS'
@@ -62,6 +67,11 @@ check() {
 }
 check 0.5.4
 cp "$data/tls/self-signed.crt" /run/before.crt
+snapshot() { runuser -u invid-voice -- "$prefix/node/bin/node" /fixtures-probe/data.mjs "$@"; }
+systemctl stop "$service"
+snapshot seed >/run/expected
+systemctl start "$service"
+check 0.5.4
 update() { "$prefix/node/bin/node" /fixtures/update.mjs "$@"; }
 if update tamper; then exit 1; fi
 check 0.5.4
@@ -80,6 +90,7 @@ check 0.5.4
 grep -qx recovery /var/lib/invid-voice-before-*/failed-data/failed-write
 test ! -e "$data/failed-write"
 cmp /run/before.crt "$data/tls/self-signed.crt"
+snapshot | cmp - /run/expected
 echo 'BRIDGE_TEST rollback succeeded' >>/result
 rm /run/systemd/system/invid-voice.service.d/fixture.conf
 systemctl daemon-reload
@@ -87,10 +98,12 @@ systemctl reset-failed
 update
 check 1.0.0
 cmp /run/before.crt "$data/tls/self-signed.crt"
+snapshot | cmp - /run/expected
 systemctl is-active --quiet invid-voice-update.timer
 systemctl is-active --quiet invid-voice-update.path
 systemctl restart "$service"
 check 1.0.0
+snapshot | cmp - /run/expected
 systemctl stop "$service"
 runuser -u invid-voice -- "$prefix/node/bin/node" "$prefix/app/src/upgrade.ts" data "$data"
 echo 'BRIDGE_TEST complete' >>/result
@@ -107,7 +120,7 @@ TimeoutStartSec=180
 ExecStart=/bin/bash /fixtures/check.sh
 UNIT
 timeout 240 systemd-nspawn -D "$root" --volatile=overlay --private-network --register=no --settings=no \
-  --resolv-conf=off --console=pipe --machine="invid-test-$$" --bind-ro="$tmp:/fixtures" --bind="$tmp/result:/result" \
+  --resolv-conf=off --console=pipe --machine="invid-test-$$" --bind-ro="$tmp:/fixtures" --bind-ro="$tmp/probe:/fixtures-probe" --bind="$tmp/result:/result" \
   --bind-ro="$tmp/bridge-test.service:/etc/systemd/system/bridge-test.service" --boot \
   systemd.unit=multi-user.target systemd.wants=bridge-test.service
 cat "$tmp/result"
