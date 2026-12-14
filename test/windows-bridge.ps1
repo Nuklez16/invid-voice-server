@@ -108,6 +108,14 @@ if ($env:CHECK_SIGNED_UPDATE -eq 'true') {
   }
   Write-Output 'Pre-commit failure restored 0.5.4 and quarantined new writes.'
   & (Join-Path $PSScriptRoot 'windows-signed-update.ps1') -Zip $CandidateZip -ProgramDir $program
+} elseif ($env:CHECK_SETUP -eq 'true') {
+  $setup = Join-Path (Split-Path $CandidateZip) 'invid-voice-server-1.0.0-win-x64-setup.exe'
+  if ((Get-FileHash -LiteralPath $setup).Hash -ne 'accb40da515dc08eece57912368814aafbbd9b21e84091b280687c59f1c34b04') {
+    throw 'Unexpected setup executable.'
+  }
+  $setupRun = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -PassThru
+  if (!$setupRun.WaitForExit(300000) -or $setupRun.ExitCode -ne 0) { throw 'Silent setup failed.' }
+  Write-Output 'Setup exited. Checking installed state.'
 } else {
   Install-BridgeFixture $CandidateZip '1.0.0'
 }
@@ -132,6 +140,17 @@ foreach ($snapshot in $snapshots) {
     throw 'Backup certificate changed.'
   }
   if ((Get-BridgeDigest backup $backup) -cne $expected) { throw 'Stored data differs in backup.' }
+}
+$task = Get-ScheduledTask -TaskPath '\Invid Voice Server\' -TaskName 'Update'
+if ($task.Principal.UserId -notin @('SYSTEM','S-1-5-18','NT AUTHORITY\SYSTEM') -or
+    $task.State -eq 'Disabled' -or !$task.Actions[0].Arguments.Contains((Join-Path $program 'update.ps1'))) {
+  throw 'Update task has the wrong account, state or script.'
+}
+foreach ($transport in @('TCP','UDP')) {
+  $rule = Get-NetFirewallRule -DisplayName "Invid Voice Server (app, $transport 9987)"
+  $ports = $rule | Get-NetFirewallPortFilter
+  if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
+      $ports.Protocol -ne $transport -or $ports.LocalPort -ne '9987') { throw "Invalid $transport firewall rule." }
 }
 Write-Output "Bridge install and backup checks passed in $Mode mode."
 

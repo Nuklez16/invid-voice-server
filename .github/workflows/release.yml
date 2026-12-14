@@ -7,6 +7,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      test_setup:
+        description: Use the pinned Windows setup executable for the manual upgrade test
+        type: boolean
+        default: false
       signed_fixture:
         description: Optional signed JSON fixture for the pinned private package run. Never supply a key.
         type: string
@@ -117,6 +121,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         env:
+          CHECK_SETUP: ${{ inputs.recheck_bridge && inputs.test_setup }}
           CHECK_SIGNED_UPDATE: ${{ inputs.recheck_bridge && inputs.signed_fixture != '' }}
         run: |
           $zip = 'invid-voice-server-1.0.0-win-x64.zip'
