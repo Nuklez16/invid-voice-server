@@ -211,8 +211,11 @@ try {
 
   # The tray starts at every sign-in, hidden. From Windows 10 1809 (build
   # 17763) through a headless console, so nothing flashes; before that
-  # PowerShell hides its own window. For other accounts it exits at once; each
-  # user can turn it off in its menu. A Start menu entry brings it back after Quit.
+  # PowerShell hides its own window. In service mode every account gets it
+  # (its status; the controls only for the account set up); in tray mode other
+  # accounts exit at once. Each user can turn it off in its menu. A Start menu
+  # entry brings it back after Quit. update.ps1 runs this installer, so every
+  # update writes the entry again.
   $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   $trayScriptArguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$(Join-Path $prefix 'tray\tray.ps1')`""
   if ([Environment]::OSVersion.Version.Build -ge 17763) {
