@@ -21,27 +21,103 @@ if ! command -v systemctl >/dev/null 2>&1; then
   exit 1
 fi
 
-updating=no
-if systemctl list-unit-files "$SERVICE.service" >/dev/null 2>&1 && [ -d "$PREFIX/app" ]; then
-  updating=yes
-  systemctl stop "$SERVICE" || true
+# The parent directories of these paths are administrator controlled.
+# Never delete an earlier interrupted transaction or follow a linked root.
+exec 9>/run/invid-voice-install.lock
+flock -n 9 || { echo "Another installation is running." >&2; exit 1; }
+for path in "$PREFIX" "$DATA" "$PREFIX.old" "$PREFIX.new"; do
+  [ ! -L "$path" ] || { echo "Refusing linked path: $path" >&2; exit 1; }
+done
+if [ -e "$PREFIX.old" ] || [ -e "$PREFIX.new" ]; then
+  echo "An earlier installation needs recovery. Check $PREFIX.old and $PREFIX.new first." >&2
+  exit 1
 fi
 
+updating=no
+version=$(cat "$here/VERSION")
+if [ -e "$PREFIX" ]; then
+  [ -d "$PREFIX/app" ] && [ -f "$PREFIX/VERSION" ] && [ -f "$DATA/voice.db" ] || {
+    echo "Incomplete installation. Restore its data and program files before updating." >&2
+    exit 1
+  }
+  updating=yes
+  "$here/node/bin/node" "$here/app/src/upgrade.ts" version "$version" "$(cat "$PREFIX/VERSION")"
+else
+  "$here/node/bin/node" "$here/app/src/upgrade.ts" version "$version"
+fi
 if ! id "$SERVICE" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin "$SERVICE"
 fi
-install -d -m 0750 -o "$SERVICE" -g "$SERVICE" "$DATA"
 
-# The program files are replaced whole; everything worth keeping is in $DATA.
-rm -rf "$PREFIX.new"
+stopped=no
+started=no
+snapshot=
+units="invid-voice.service invid-voice-update.service invid-voice-update.timer invid-voice-update.path"
+recover() {
+  result=$?
+  trap - EXIT HUP INT TERM
+  if [ "$started" = yes ]; then
+    systemctl stop "$SERVICE" || { echo "Stop failed. Recovery snapshot: $snapshot" >&2; exit 1; }
+  fi
+  if [ -d "$PREFIX.old" ]; then
+    if [ -d "$PREFIX" ]; then mv "$PREFIX" "$PREFIX.new"; fi
+    mv "$PREFIX.old" "$PREFIX"
+    for unit in $units; do
+      if [ -f "$snapshot/$unit" ]; then
+        install -m 0644 "$snapshot/$unit" "/etc/systemd/system/$unit"
+      else
+        rm -f "/etc/systemd/system/$unit"
+      fi
+    done
+    systemctl daemon-reload
+  fi
+  if [ "$updating" = no ] && [ -d "$PREFIX" ] && [ ! -e "$PREFIX.new" ]; then
+    mv "$PREFIX" "$PREFIX.new"
+    rm -f /usr/local/bin/invid-voice
+    for unit in $units; do rm -f "/etc/systemd/system/$unit"; done
+    systemctl daemon-reload
+  fi
+  if [ "$started" = yes ] && [ -n "$snapshot" ]; then
+    # Retain any writes made after startup, even on failed health checks.
+    mv "$DATA" "$snapshot/failed-data"
+    cp -a "$snapshot/data" "$DATA"
+    echo "Review any post-upgrade writes in $snapshot/failed-data before reconciling." >&2
+  fi
+  if [ "$stopped" = yes ]; then systemctl start "$SERVICE"; fi
+  rm -rf "$PREFIX.new"
+  exit "$result"
+}
+trap recover EXIT
+trap 'exit 1' HUP INT TERM
+
 install -d -m 0755 "$PREFIX.new"
 cp -R "$here/app" "$here/node" "$here/invid-voice" "$here/uninstall.sh" "$here/VERSION" "$PREFIX.new/"
 chmod 0755 "$PREFIX.new/invid-voice" "$PREFIX.new/uninstall.sh" "$PREFIX.new/node/bin/node" "$PREFIX.new/app/bin/invid-relay"
-rm -rf "$PREFIX.old"
-[ -d "$PREFIX" ] && mv "$PREFIX" "$PREFIX.old"
+[ "$("$PREFIX.new/invid-voice" --version)" = "$version" ]
+
+if [ "$updating" = yes ]; then
+  systemctl stop "$SERVICE"
+  stopped=yes
+fi
+if [ -d "$DATA" ] && [ -n "$(ls -A "$DATA")" ]; then
+  # Run SQLite validation as the service user, never as root.
+  runuser -u "$SERVICE" -- "$PREFIX.new/node/bin/node" "$PREFIX.new/app/src/upgrade.ts" data "$DATA"
+  snapshot=$(mktemp -d /var/lib/invid-voice-before-upgrade.XXXXXXXX)
+  chmod 0700 "$snapshot"
+  cp -a --reflink=auto "$DATA" "$snapshot/data"
+  diff --no-dereference -qr "$DATA" "$snapshot/data"
+  for unit in $units; do
+    if [ -f "/etc/systemd/system/$unit" ]; then cp "/etc/systemd/system/$unit" "$snapshot/$unit"; fi
+  done
+  echo "Pre-upgrade backup: $snapshot"
+else
+  [ "$updating" = no ] || exit 1
+  install -d -m 0750 -o "$SERVICE" -g "$SERVICE" "$DATA"
+fi
+
+if [ "$updating" = yes ]; then mv "$PREFIX" "$PREFIX.old"; fi
 mv "$PREFIX.new" "$PREFIX"
-rm -rf "$PREFIX.old"
-ln -sf "$PREFIX/invid-voice" /usr/local/bin/invid-voice
+ln -sfn "$PREFIX/invid-voice" /usr/local/bin/invid-voice
 
 install -m 0644 "$here/invid-voice.service" "/etc/systemd/system/$SERVICE.service"
 # Updates: a timer and the panel's requests start a root check that installs
@@ -50,20 +126,37 @@ for unit in invid-voice-update.service invid-voice-update.timer invid-voice-upda
   install -m 0644 "$here/$unit" "/etc/systemd/system/$unit"
 done
 
+systemctl daemon-reload
+systemctl enable -q "$SERVICE"
+started=yes
+systemctl start "$SERVICE"
+# The listener and panel must have started. The relay must be ready unless
+# voice was explicitly disabled. Reject readiness from an earlier process.
+attempt=0
+while :; do
+  pid=$(systemctl show -p MainPID --value "$SERVICE")
+  if [ "$pid" != 0 ] && systemctl is-active --quiet "$SERVICE" &&
+     [ "$(runuser -u "$SERVICE" -- head -c 100 /run/invid-voice/ready 2>/dev/null || true)" = "$pid $version" ]; then
+    break
+  fi
+  attempt=$((attempt+1))
+  [ "$attempt" -lt 30 ] || { echo "Server health check failed." >&2; exit 1; }
+  sleep 1
+done
+# The timer and the request watcher; the update unit itself is left alone,
+# as this may be running inside it.
+systemctl enable -q invid-voice-update.timer invid-voice-update.path
+systemctl start invid-voice-update.timer invid-voice-update.path
+
+trap - EXIT HUP INT TERM
+if [ "$updating" = yes ]; then rm -rf "$PREFIX.old"; fi
+
 # Voice is many small UDP packets; the default receive buffer drops them under load.
 cat > /etc/sysctl.d/60-invid-voice.conf <<SYSCTL
 net.core.rmem_max = 5000000
 net.core.wmem_max = 5000000
 SYSCTL
 sysctl -q --system >/dev/null 2>&1 || true
-
-systemctl daemon-reload
-systemctl enable -q "$SERVICE"
-systemctl start "$SERVICE"
-# The timer and the request watcher; the update unit itself is left alone,
-# as this may be running inside it.
-systemctl enable -q invid-voice-update.timer invid-voice-update.path
-systemctl start invid-voice-update.timer invid-voice-update.path
 
 echo
 echo "Invid Voice Server $(cat "$PREFIX/VERSION") is running."

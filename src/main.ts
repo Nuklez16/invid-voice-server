@@ -11,7 +11,7 @@
 //                          enable, disable, mode, install, uninstall (src/service.ts)
 //   update <action>        signed updates: check, run, finish (src/updater.ts)
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { App, VERSION } from "./app.ts";
@@ -174,7 +174,16 @@ if (command === "service") {
     process.stdin.on("error", stop);
     process.stdin.resume();
   }
-  app.start().catch((error: Error) => {
+  app.start().then(() => {
+    // systemd supplies a private runtime directory. Never expose setup codes or
+    // credentials in the readiness record.
+    if (process.platform === "linux" && process.env.RUNTIME_DIRECTORY === "/run/invid-voice" &&
+        !app.certificate.problem && app.voice.available && app.voice.state !== "starting") {
+      const ready = join(process.env.RUNTIME_DIRECTORY, "ready");
+      writeFileSync(ready + ".new", `${process.pid} ${VERSION}`, { mode: 0o600, flag: "wx" });
+      renameSync(ready + ".new", ready);
+    }
+  }).catch((error: Error) => {
     log.error("server", `Could not start: ${error.message}`);
     void app.stop().finally(() => process.exit(1));
   });
