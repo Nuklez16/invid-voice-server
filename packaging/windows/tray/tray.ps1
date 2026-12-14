@@ -48,9 +48,12 @@ function Read-Mode {
 
 $mode = Read-Mode
 if ($AtSignIn) {
-  # Turned off in the menu, or set up for another account.
+  # Turned off in this account's menu.
   if ((Get-Pref 'StartAtSignIn' 1) -eq 0) { exit 0 }
-  if ($mode.userSid -and $mode.userSid -ne $me) { exit 0 }
+  # Tray mode runs the server from one account's tray, so only that account
+  # starts it. A service runs for everyone: every signed-in account gets the
+  # icon and its status, and the account it was set up for also its controls.
+  if ($mode.mode -eq 'tray' -and $mode.userSid -and $mode.userSid -ne $me) { exit 0 }
 }
 
 # One tray per signed-in user.
@@ -267,7 +270,9 @@ function Update-Status {
     else { $modeItem.Text = "Runs from the tray of $($script:mode.userName)" }
     $switchItem.Text = 'Run as a Windows service...'
   } else {
-    $modeItem.Text = 'Runs as a Windows service'
+    if ($owner) { $modeItem.Text = 'Runs as a Windows service' }
+    elseif ($script:mode.userName) { $modeItem.Text = "Runs as a Windows service, controlled by $($script:mode.userName)" }
+    else { $modeItem.Text = 'Runs as a Windows service, controlled by another account' }
     $switchItem.Text = 'Run from the tray instead...'
   }
   $iconName = 'stopped'
@@ -279,7 +284,9 @@ function Update-Status {
   if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
   $notify.Text = $tip
 
-  $controls = ($script:mode.mode -eq 'service' -and $script:status -ne 'missing') -or ($script:mode.mode -eq 'tray' -and $owner)
+  # Windows lets only the account the service was set up for start and stop
+  # it without elevation (the installer grants it); others see the status.
+  $controls = $owner -and ($script:mode.mode -eq 'tray' -or $script:status -ne 'missing')
   $startItem.Enabled = $controls -and ($script:status -eq 'stopped')
   $stopItem.Enabled = $controls -and ($script:status -eq 'running' -or $script:status -eq 'starting')
   $restartItem.Enabled = $controls -and ($script:status -eq 'running')
@@ -338,8 +345,8 @@ function Invoke-UpdateNow {
 }
 
 function Invoke-Action([string]$action) {
-  if ($script:mode.mode -eq 'service') { Invoke-Service $action; return }
   if (-not (Test-Owner)) { return }
+  if ($script:mode.mode -eq 'service') { Invoke-Service $action; return }
   if ($action -ne 'start') {
     $script:wantRunning = $false
     Stop-Server 20000
