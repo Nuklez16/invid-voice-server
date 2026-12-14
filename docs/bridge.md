@@ -26,7 +26,7 @@ On a failed start the installer attempts to stop the candidate, retain the chang
 - In a disposable root-capable environment, run `bash test/bridge-linux.sh <trusted-0.5.4.tar.gz> <trusted-1.0.0.tar.gz>`. The test ran real application and relay binaries on loopback with simulated systemd and account management. It passed a failed start, restoration and retry. The certificate and server ID were retained. A database table and file created during the failed start survived only in the recovery copy.
 - The desktop engine ran 12 encrypted integration tests against each packaged server. This used synthetic voice input. No hardware latency conclusion follows.
 
-Real systemd, Windows, signed installed upgrades, interruption recovery, populated archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
+Windows service and tray upgrades, power interruption recovery, populated archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
 
 ## Bridge measurements
 
@@ -38,3 +38,15 @@ The [1.0.0 samples](../benchmarks/package-1.0.0.json) use the same Debian develo
 | 1.0.0 | 394.39 | 315.77 | 123936 | 129592 | 0.1 |
 
 The first observation suggested a startup regression. To check it, run `python3 benchmarks/legacy.py --package <old> --compare-fresh <bridge>` with verified extracted directories and only loopback available. [Eight fresh data directories per version](../benchmarks/fresh-bridge.json) with alternating launch order gave medians of 419.06 ms and 418.20 ms respectively. The initial difference did not reproduce consistently. Filesystem caches remained warm. These measurements end at panel availability. They do not establish relay readiness, voice latency or native performance.
+
+## Installed Debian upgrade rehearsal
+
+On 15 December 2026 (Melbourne), both Debian 12 and 13 x64 ran the real systemd units in private, volatile systemd-nspawn guests. Run as root on a disposable host with a clean debootstrap tree containing systemd-sysv, curl and iproute2.
+
+```sh
+bash test/systemd-bridge.sh ROOTFS VERIFIED_0.5.4_TAR_GZ CANDIDATE_TAR_GZ SIGNED_FEED_JSON
+```
+
+The production 0.5.4 updater read a locally supplied signed 1.0.0 feed and package. Only download transport was replaced. No live feed was changed. Both guests rejected a modified package on SHA-256 mismatch. A forced candidate start failure restored the previous program, data and certificate and quarantined writes from the failed start. A clean retry, restart, panel version, relay process, certificate comparison, update path and timer and offline data validation all passed. The candidate SHA-256 was `55b59de7a03806b085615b10d26aadc7ef44955c72c497989e680ce483cf1b24`.
+
+Debian 12 exposed a dependency on GLIBC_2.38 in both the original relay and the first candidate. Restoring 0.5.4 restores that limitation on Debian 12. Its panel still runs. Rebuilding against a Debian 12 sysroot lowered the candidate relay requirement to GLIBC_2.34. Packaging now checks the actual Node and relay ELF requirements with binutils before archiving. Repeat the rehearsal on any newly built release archive. These fresh installations do not establish populated encrypted archive recovery or resilience to abrupt power loss.
