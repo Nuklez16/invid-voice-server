@@ -48,6 +48,12 @@ case "$1" in
             db.exec("CREATE TABLE failed_upgrade_write (id INTEGER)");
             db.close();'
           echo after >"$INVID_VOICE_DATA/after"
+          if [[ -e /run/interrupt ]]; then
+            # Only the installer in our private PID namespace. Its EXIT handler
+            # cannot run, and the candidate has already written to SQLite.
+            [[ $PPID -gt 1 && $(cat /proc/"$PPID"/comm) == bash ]] || exit 1
+            kill -KILL "$PPID"
+          fi
           exit 1
         fi
         exit 0
@@ -79,7 +85,37 @@ cp invid-voice/*.service /etc/systemd/system/
 systemctl start invid-voice
 cp "$data/tls/self-signed.crt" /run/original.crt
 echo before >"$data/before"
-touch /run/fail
+touch /run/fail /run/interrupt
+status=0
+bash bridge/install.sh >/run/install.log 2>&1 || status=$?
+[[ $status == 137 && -d invid-voice.old && -f $data/after ]]
+systemctl stop invid-voice
+# A blind retry must preserve the recovery copy and post-start writes.
+if bash bridge/install.sh >/run/retry.log 2>&1; then exit 1; fi
+grep -q 'needs recovery' /run/retry.log
+snapshots=(/var/lib/invid-voice-before-upgrade.*)
+[[ ${#snapshots[@]} == 1 ]]
+snapshot=${snapshots[0]}
+[[ $(stat -c %a "$snapshot") == 700 && $(cat invid-voice.old/VERSION) == 0.5.4 ]]
+cmp "$snapshot/data/tls/self-signed.crt" /run/original.crt
+# Rehearse operator recovery with the service stopped. Retain both trees.
+mv invid-voice interrupted-program
+mv invid-voice.old invid-voice
+mv "$data" "$snapshot/interrupted-data"
+cp -a "$snapshot/data" "$data"
+for unit in invid-voice.service invid-voice-update.{service,path,timer}; do
+  if [[ -f $snapshot/$unit ]]; then
+    install -m 0644 "$snapshot/$unit" "/etc/systemd/system/$unit"
+  else
+    rm -f "/etc/systemd/system/$unit"
+  fi
+done
+systemctl daemon-reload
+systemctl start invid-voice
+grep -qx after "$snapshot/interrupted-data/after"
+[[ ! -e $data/after ]]
+cmp "$data/tls/self-signed.crt" /run/original.crt
+rm /run/interrupt
 if bash bridge/install.sh; then exit 1; fi
 [[ $(cat invid-voice/VERSION) == 0.5.4 && ! -e $data/after ]]
 cmp invid-voice/invid-voice.service /etc/systemd/system/invid-voice.service
@@ -93,13 +129,15 @@ systemctl stop invid-voice
 cmp "$data/tls/self-signed.crt" /run/original.crt
 grep -qx before "$data/before"
 invid-voice/node/bin/node invid-voice/app/src/upgrade.ts data "$data"
-invid-voice/node/bin/node - "$data/voice.db" /var/lib/invid-voice-before-*/failed-data/voice.db <<'CHECK'
+invid-voice/node/bin/node - "$data/voice.db" "$snapshot/interrupted-data/voice.db" /var/lib/invid-voice-before-*/failed-data/voice.db <<'CHECK'
 const { DatabaseSync } = require("node:sqlite");
 const assert = require("node:assert/strict");
-const [restored, failed] = process.argv.slice(2).map(path => new DatabaseSync(path, {readOnly:true}));
+const [restored, interrupted, failed] = process.argv.slice(2).map(path => new DatabaseSync(path, {readOnly:true}));
 const identity = db => db.prepare("SELECT value FROM settings WHERE key='serverId'").get().value;
 assert.equal(identity(restored), identity(failed));
 const changed = db => db.prepare("SELECT name FROM sqlite_schema WHERE name='failed_upgrade_write'").get();
+assert.equal(identity(restored), identity(interrupted));
+assert(changed(interrupted));
 assert(changed(failed));
 assert(!changed(restored));
 CHECK
