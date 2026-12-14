@@ -32,6 +32,7 @@ if ((Get-FileHash -LiteralPath $LegacyZip).Hash -ne '73862c398aede7b8c4870866c25
 $root = Join-Path $env:ProgramFiles ('InvidBridgeTest-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 function Install-BridgeFixture([string]$zip, [string]$version) {
+  Write-Output "Installing $version in $Mode mode."
   $dest = Join-Path $root $version
   Expand-Archive -LiteralPath $zip -DestinationPath $dest
   $package = Join-Path $dest "invid-voice-server-$version-win-x64"
@@ -42,7 +43,7 @@ function Install-BridgeFixture([string]$zip, [string]$version) {
   & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File (Join-Path $package 'install.ps1') @options *> $null
   if ($LASTEXITCODE -ne 0) { throw "Installation failed for $version." }
 }
-function Assert-BridgeState([string]$version) {
+function Assert-BridgeState([string]$version, [string]$expectedMode = $Mode) {
   $running = $false
   for ($i = 0; $i -lt 45; $i++) {
     try {
@@ -53,9 +54,9 @@ function Assert-BridgeState([string]$version) {
   }
   if (-not $running) { throw 'Panel did not return the expected version.' }
   $config = Get-Content -LiteralPath (Join-Path $data 'run-mode.json') -Raw | ConvertFrom-Json
-  if ($config.mode -ne $Mode -or $config.userSid -ne $account) { throw 'Installation mode or account changed.' }
+  if ($config.mode -ne $expectedMode -or $config.userSid -ne $account) { throw 'Installation mode or account changed.' }
   $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
-  if (($Mode -eq 'Service') -ne ($svc -and $svc.Status -eq 'Running')) { throw 'Unexpected service state.' }
+  if (($expectedMode -eq 'Service') -ne ($svc -and $svc.Status -eq 'Running')) { throw 'Unexpected service state.' }
   if (-not (Get-Process -Name 'invid-relay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $program 'app\bin\invid-relay.exe') })) {
     throw 'The installed relay did not start.'
   }
@@ -95,3 +96,23 @@ if ((Get-FileHash -LiteralPath (Join-Path $backup 'data\tls\self-signed.crt')).H
 }
 if ((Get-BridgeDigest backup $backup) -cne $expected) { throw 'Stored data differs in backup.' }
 Write-Output "Bridge install and backup checks passed in $Mode mode."
+
+if ($Mode -eq 'Tray') {
+  # Exercise the installed CLI in both directions, in the same user session.
+  foreach ($target in @('service', 'tray')) {
+    & (Join-Path $program 'invid-voice.cmd') service mode $target *> $null
+    if ($LASTEXITCODE -ne 0) { throw "Switch to $target failed." }
+    Assert-BridgeState '1.0.0' $target
+    if ((Get-BridgeDigest) -cne $expected -or (Get-FileHash $cert).Hash -ne $before) {
+      throw "State changed while switching to $target."
+    }
+  }
+  Write-Output 'Round trip between tray and service passed.'
+} else {
+  Restart-Service -Name $service -ErrorAction Stop
+  Assert-BridgeState '1.0.0'
+  if ((Get-BridgeDigest) -cne $expected -or (Get-FileHash $cert).Hash -ne $before) {
+    throw 'State changed on service restart.'
+  }
+  Write-Output 'Service restart passed.'
+}

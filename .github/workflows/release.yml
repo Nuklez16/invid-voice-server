@@ -6,12 +6,18 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      recheck_bridge:
+        description: Recheck the reviewed b920b76 packages on disposable guests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   package:
+    if: inputs.recheck_bridge != true
     outputs:
       bridge: ${{ steps.checksums.outputs.bridge }}
     runs-on: ubuntu-22.04
@@ -64,12 +70,19 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-      needs.package.outputs.bridge == 'true'
+      !cancelled() && (needs.package.outputs.bridge == 'true' || inputs.recheck_bridge)
+    permissions:
+      actions: read
+      contents: read
     # These jobs install real software. Use disposable guests exclusively.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        include:
+          - { os: ubuntu-24.04, mode: systemd }
+          - { os: windows-2022, mode: Service }
+          - { os: windows-2025, mode: Service }
+          - { os: windows-2025, mode: Tray }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -80,6 +93,8 @@ jobs:
         with:
           name: packages
           path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.recheck_bridge && '49370316189' || github.run_id }}
       - name: Verify candidate and fetch legacy packages
         shell: bash
         env:
@@ -94,11 +109,11 @@ jobs:
           old=legacy/invid-voice-server-0.5.4-linux-x64.tar.gz
           echo "9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3  $old" | sha256sum --check
           sudo bash test/bridge-linux.sh "$old" candidate/invid-voice-server-1.0.0-linux-x64.tar.gz
-      - name: Upgrade the Windows service and verify the private backup
+      - name: Upgrade the Windows installation and verify the private backup
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $zip = 'invid-voice-server-1.0.0-win-x64.zip'
           $line = Select-String -Path candidate/SHA256SUMS -Pattern ('^([a-f0-9]{64})  ' + [regex]::Escape($zip) + '$')
           if (@($line).Count -ne 1) { throw 'Missing or ambiguous ZIP checksum.' }
-          .\test\windows-bridge.ps1 -LegacyZip "legacy\invid-voice-server-0.5.4-win-x64.zip" -CandidateZip "candidate\$zip" -CandidateSHA256 $line.Matches[0].Groups[1].Value -Mode Service -DisposableGuest
+          .\test\windows-bridge.ps1 -LegacyZip "legacy\invid-voice-server-0.5.4-win-x64.zip" -CandidateZip "candidate\$zip" -CandidateSHA256 $line.Matches[0].Groups[1].Value -Mode '${{ matrix.mode }}' -DisposableGuest
