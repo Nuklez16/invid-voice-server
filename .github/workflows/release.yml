@@ -6,13 +6,29 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      test_setup:
+        description: Check the Windows setup executable, including failure reporting
+        type: boolean
+        default: false
+      signed_fixture:
+        description: Optional signed JSON fixture for the pinned private package run. Never supply a key.
+        type: string
+        required: false
+      recheck_bridge:
+        description: Recheck the reviewed e99d29c packages on disposable guests
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
-    runs-on: ubuntu-24.04
+    if: inputs.recheck_bridge != true
+    outputs:
+      bridge: ${{ steps.checksums.outputs.bridge }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -28,15 +44,87 @@ jobs:
       - run: npm run package
       - run: npm test
       - name: Checksums
+        id: checksums
         working-directory: dist
-        run: sha256sum invid-voice-server-* > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+        run: |
+          sha256sum invid-voice-server-* > SHA256SUMS
+          if [[ -f invid-voice-server-1.0.0-win-x64.zip ]]; then
+            echo "bridge=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages
           path: dist/
           if-no-files-found: error
+
+  draft:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: dist
       - name: Draft release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --title "Invid Voice Server ${GITHUB_REF_NAME#v}" --generate-notes
+        run: gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist/* --draft --title "Invid Voice Server ${GITHUB_REF_NAME#v}" --generate-notes
+
+  bridge:
+    needs: package
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      !cancelled() && (needs.package.outputs.bridge == 'true' || inputs.recheck_bridge)
+    permissions:
+      actions: read
+      contents: read
+    # These jobs install real software. Use disposable guests exclusively.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, mode: systemd }
+          - { os: windows-2022, mode: Service }
+          - { os: windows-2025, mode: Service }
+          - { os: windows-2025, mode: Tray }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.recheck_bridge && '49374162697' || github.run_id }}
+      - name: Verify candidate and fetch legacy packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd candidate && sha256sum --check SHA256SUMS)
+          gh release download v0.5.4 --repo "$GITHUB_REPOSITORY" --dir legacy \
+            --pattern '*-win-x64.zip' --pattern '*-linux-x64.tar.gz'
+      - name: Rehearse installer interruption and rollback on Linux
+        if: runner.os == 'Linux'
+        run: |
+          old=legacy/invid-voice-server-0.5.4-linux-x64.tar.gz
+          echo "9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3  $old" | sha256sum --check
+          sudo bash test/bridge-linux.sh "$old" candidate/invid-voice-server-1.0.0-linux-x64.tar.gz
+      - name: Upgrade the Windows installation and verify the private backup
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          CHECK_SETUP: ${{ inputs.test_setup }}
+          CHECK_SIGNED_UPDATE: ${{ inputs.recheck_bridge && inputs.signed_fixture != '' }}
+        run: |
+          $zip = 'invid-voice-server-1.0.0-win-x64.zip'
+          $line = Select-String -Path candidate/SHA256SUMS -Pattern ('^([a-f0-9]{64})  ' + [regex]::Escape($zip) + '$')
+          if (@($line).Count -ne 1) { throw 'Missing or ambiguous ZIP checksum.' }
+          .\test\windows-bridge.ps1 -LegacyZip "legacy\invid-voice-server-0.5.4-win-x64.zip" -CandidateZip "candidate\$zip" -CandidateSHA256 $line.Matches[0].Groups[1].Value -Mode '${{ matrix.mode }}' -DisposableGuest

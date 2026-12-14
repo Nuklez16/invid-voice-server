@@ -24,7 +24,23 @@ import { appRoot, installedLayout, isElevated, platform, run, UPDATE_TASK, windo
 import { HttpError } from "./http.ts";
 
 export const UPDATE_ORIGIN = "https://updates.invid.au/voice-server/";
-export const FEED_URL = `${UPDATE_ORIGIN}latest.json`;
+export const BRIDGE = "1.0.0";
+export const NATIVE = "1.1.0";
+export const FEED_URL = `${UPDATE_ORIGIN}stable-v1.json`;
+
+/** Old installations only know latest.json. Keep it pinned to the bridge. */
+export function publicationTargets(version: string): string[] {
+  if (version === BRIDGE) return ["stable-v1.json", "latest.json"];
+  if (compareVersions(version, NATIVE) >= 0) return ["stable-v1.json"];
+  throw new Error("Expected the 1.0.0 bridge or a native release from 1.1.0.");
+}
+
+export function checkUpgradePath(current: string, target: string): void {
+  if (compareVersions(target, BRIDGE) > 0 && current !== BRIDGE && compareVersions(current, NATIVE) < 0)
+    throw new Error("Install Invid Voice Server 1.0.0 before upgrading to the native server.");
+  if (compareVersions(target, BRIDGE) > 0 && compareVersions(target, NATIVE) < 0)
+    throw new Error("Unsupported bridge version.");
+}
 /** The update signing key's public half (raw Ed25519, base64). */
 export const UPDATE_PUBLIC_KEY = "raFcUA/J4inKIHAjp2o0PABh3HHFiuvsNf+2g42iclc=";
 /** How long a failed version is left alone before the timer tries it again. */
@@ -155,6 +171,7 @@ export type Decision =
  */
 export function decide(input: { manifest: Manifest; current: string; key: PackageKey; request: UpdateRequest; previous: UpdateStatus | null; now: number; force?: boolean }): Decision {
   const { manifest, current, key, request, previous, now } = input;
+  checkUpgradePath(current, manifest.version);
   const offered = manifest.packages[key];
   if (!offered || compareVersions(manifest.version, current) <= 0) return { action: "current" };
   const asked = input.force || (request.install > 0 && now - request.install <= REQUEST_TTL_MS);
@@ -257,7 +274,9 @@ export async function fetchManifest(fetchImpl: typeof fetch = fetch, url = proce
   if (!response.ok) throw new Error(`The update feed answered ${response.status}.`);
   const text = await response.text();
   if (text.length > 64 * 1024) throw new Error("The update feed is too large.");
-  return readFeed(text);
+  const manifest = readFeed(text);
+  checkUpgradePath(currentVersion(), manifest.version);
+  return manifest;
 }
 
 /** Downloads a package into dir, refusing it unless its size and SHA-256 match the signed manifest. */

@@ -8,7 +8,7 @@
 // INVID_SERVER_UPDATE_KEY, the Ed25519 signing key (PKCS#8 PEM, base64).
 //
 // Each package goes to voice-server/<version>/ and is read back and checked;
-// then voice-server/latest.json, signed, replaces the feed. A version that is
+// the signed feeds are written last, with legacy clients held at 1.0.0. A version that is
 // not newer than the one published is refused, as is a different package
 // under a version already published. Servers check the signature against the
 // public key in src/updater.ts, so this refuses a key that does not match it.
@@ -20,7 +20,7 @@ import { createHash, createPrivateKey } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { compareVersions, publicKey, readFeed, signFeed, UPDATE_ORIGIN, type Manifest, type PackageKey } from "../src/updater.ts";
+import { BRIDGE, publicationTargets, compareVersions, publicKey, readFeed, signFeed, UPDATE_ORIGIN, type Manifest, type PackageKey } from "../src/updater.ts";
 import { root } from "./fetch.ts";
 
 const BUCKET = "invid-desktop-updates";
@@ -67,21 +67,29 @@ if (!existsSync(setup)) throw new Error(`Missing ${setup}. Install NSIS (apt ins
 
 const scratch = mkdtempSync(join(tmpdir(), "invid-voice-publish-"));
 try {
-  // What is published now.
-  let published: Manifest | null = null;
-  try {
-    aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/latest.json`, join(scratch, "current.json"), "--only-show-errors");
-    published = readFeed(readFileSync(join(scratch, "current.json"), "utf8"));
-  } catch (error) {
-    const text = String((error as { stderr?: string }).stderr ?? (error as Error).message);
-    if (!/\(404\)|Not Found|does not exist/i.test(text)) throw new Error(`Could not read the published feed: ${text.trim()}`);
+  const targets = publicationTargets(version);
+  function existing(name: string): Manifest | null {
+    try {
+      aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/${name}`, join(scratch, "current.json"), "--only-show-errors");
+    } catch (error) {
+      const text = String((error as { stderr?: string }).stderr ?? (error as Error).message);
+      if (/\(404\)|Not Found|does not exist/i.test(text)) return null;
+      throw new Error(`Could not read the published feed: ${text.trim()}`);
+    }
+    return readFeed(readFileSync(join(scratch, "current.json"), "utf8"));
   }
+  const legacy = existing("latest.json");
+  const stable = existing("stable-v1.json");
+  if (version !== BRIDGE && legacy?.version !== BRIDGE)
+    throw new Error("The legacy feed must offer signed 1.0.0 before native publication.");
+  const published = stable ?? legacy;
 
   const packages: Manifest["packages"] = {};
   for (const [key, file] of Object.entries(files) as [PackageKey, string][]) {
     packages[key] = { url: `${UPDATE_ORIGIN}${version}/${basename(file)}`, size: statSync(file).size, sha256: sha256(file) };
   }
-  if (published) {
+  for (const published of [legacy, stable]) {
+    if (!published) continue;
     const order = compareVersions(version, published.version);
     const same = order === 0 && JSON.stringify(published.packages) === JSON.stringify(packages);
     if (order < 0 || (order === 0 && !same)) throw new Error(`The feed already has ${published.version}; bump the version to publish a new build.`);
@@ -104,20 +112,6 @@ try {
   // The servers' own check: this signature, the public key they carry.
   readFeed(text, publicKey());
   writeFileSync(join(scratch, "latest.json"), text);
-  aws("s3", "cp", join(scratch, "latest.json"), `s3://${BUCKET}/${PREFIX}/latest.json`, "--content-type", "application/json", "--cache-control", "no-store", "--only-show-errors");
-  aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/latest.json`, join(scratch, "published.json"), "--only-show-errors");
-  if (readFileSync(join(scratch, "published.json"), "utf8") !== text) throw new Error("latest.json did not read back the same.");
-  console.log(`Published Invid Voice Server ${version} to ${UPDATE_ORIGIN}latest.json`);
-
-  // What servers will see.
-  try {
-    const response = await fetch(`${UPDATE_ORIGIN}latest.json?published=${Date.now()}`, { signal: AbortSignal.timeout(20_000) });
-    const seen = readFeed(await response.text());
-    console.log(seen.version === version ? `The public feed serves ${version}.` : `Warning: the public feed still serves ${seen.version}.`);
-  } catch (error) {
-    console.log(`Warning: could not read the public feed: ${(error as Error).message}`);
-  }
-
   if (process.argv.includes("--github")) {
     const assets = [...Object.values(files), setup];
     const sums = assets.map((file) => `${sha256(file)}  ${basename(file)}`).join("\n") + "\n";
@@ -138,6 +132,15 @@ try {
       execFileSync("gh", ["release", "create", tag, ...assets, sumsFile, "--verify-tag", "--latest", "--title", `Invid Voice Server ${version}`, ...notes], { cwd: root, stdio: "inherit" });
     }
     console.log(`GitHub release ${tag} has the packages and SHA256SUMS.`);
+  }
+
+  for (const name of targets) {
+    aws("s3", "cp", join(scratch, "latest.json"), `s3://${BUCKET}/${PREFIX}/${name}`, "--content-type", "application/json", "--cache-control", "no-store", "--only-show-errors");
+    aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/${name}`, join(scratch, "published.json"), "--only-show-errors");
+    if (readFileSync(join(scratch, "published.json"), "utf8") !== text) throw new Error("Published manifest did not read back the same.");
+    console.log(`Published Invid Voice Server ${version} to ${UPDATE_ORIGIN}${name}`);
+    const response = await fetch(`${UPDATE_ORIGIN}${name}?published=${Date.now()}`, { signal: AbortSignal.timeout(20_000), redirect: "error" });
+    if (!response.ok || await response.text() !== text) throw new Error(`Public readback failed for ${name}.`);
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

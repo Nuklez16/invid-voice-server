@@ -1,0 +1,70 @@
+// Run only by the Windows and Debian bridge tests inside a disposable guest. Synthetic
+// opaque records exercise storage preservation independently of client MLS.
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+
+import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [action, snapshot] = process.argv.slice(2);
+if (action && !['seed', 'backup'].includes(action)) throw Error('Unexpected probe mode');
+let root, program;
+if (process.platform === 'win32') {
+  // The installer test creates this directory only after rejecting existing installations.
+  const dir = dirname(process.argv[1]);
+  if (dirname(dir) !== process.env.ProgramFiles || !/^InvidBridgeTest-[a-f0-9]{32}$/.test(basename(dir))) {
+    throw Error('Expected disposable Windows bridge guest');
+  }
+  program = join(process.env.ProgramFiles, 'Invid Voice Server');
+  root = join(process.env.ProgramData, 'InvidVoice');
+} else {
+  if (readFileSync('/run/systemd/container', 'utf8').trim() !== 'systemd-nspawn' ||
+      !process.argv[1].startsWith('/fixtures-probe/')) throw Error('Expected bridge guest');
+  program = '/opt/invid-voice';
+  root = '/var/lib/invid-voice';
+}
+if (action === 'backup') {
+  if (dirname(snapshot) !== dirname(root) || !basename(snapshot).startsWith(basename(root) + '-before-upgrade')) {
+    throw Error('Expected pre-upgrade snapshot');
+  }
+  root = join(snapshot, 'data');
+}
+const path = join(root, 'voice.db');
+const attachment = 'bridge-attachment';
+const file = 'bridge-file';
+if (action === 'seed') {
+  if (readFileSync(join(program, 'VERSION'), 'utf8').trim() !== '0.5.4') throw Error('Expected legacy install');
+  const { Store } = await import(pathToFileURL(join(program, 'app', 'src', 'store.ts')).href);
+  const store = new Store(path);
+  try {
+    const channel = store.createChannel({ name: 'upgrade', kind: 'text' });
+    const member = store.touchMember(91, 'fixture', null);
+    const role = store.createRole({ name: 'Readers', permissions: [], colour: '#123456', mentionable: false, hoist: false });
+    store.grantRole(member.id, role.id, 'fixture');
+    store.setOverride(channel.id, role.id, [], ['text.send']);
+    mkdirSync(root + '/files', { recursive: true });
+    for (const id of [attachment, file]) writeFileSync(root + '/files/' + id, randomBytes(1024), { flag: 'wx', mode: 0o600 });
+    const opaque = n => randomBytes(n).toString('base64url');
+    const sealed = () => ({ epoch: 1, device: opaque(16), iv: opaque(12), ct: opaque(160) });
+    store.addAttachment({ id: attachment, kind: 'file', type: 'application/octet-stream', name: 'encrypted', size: 1024 }, channel.id, member.id);
+    store.addMessage(channel.id, member.id, sealed(), [attachment]);
+    store.addFile({ id: file, channelId: channel.id, name: 'encrypted', meta: sealed(), size: 1024, uploader: member, createdAt: Date.now() });
+  } finally {
+    store.close();
+  }
+}
+const db = new DatabaseSync(path, { readOnly: true });
+const hash = createHash('sha256');
+db.exec('BEGIN');
+for (const table of ['channels', 'members', 'roles', 'member_roles', 'channel_overrides', 'messages', 'attachments', 'files']) {
+  const rows = db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all();
+  if (!rows.length) throw Error('Empty fixture table ' + table);
+  hash.update(JSON.stringify(rows));
+}
+const id = db.prepare("SELECT value FROM settings WHERE key='serverId'").get().value;
+if (!id) throw Error('Missing server identity');
+db.close();
+hash.update(id);
+for (const name of [attachment, file]) hash.update(readFileSync(root + '/files/' + name));
+console.log(hash.digest('hex'));

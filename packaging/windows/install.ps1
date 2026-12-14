@@ -18,7 +18,7 @@
 #
 # Like install.sh, it checks everything it can before it stops the running
 # server, stages the new files beside the old ones, and puts the old ones back
-# (running as a service) if anything after the stop fails.
+# with their original mode if anything after the stop fails.
 #Requires -RunAsAdministrator
 param(
   [ValidateSet('Service', 'Tray')][string]$Mode,
@@ -86,6 +86,19 @@ if (Test-Path -LiteralPath $modeFile) {
 }
 $updating = (Test-Path -LiteralPath (Join-Path $prefix 'node.exe')) -or [bool](Get-Service -Name $service -ErrorAction SilentlyContinue)
 
+$preflight = Join-Path $here 'app\src\upgrade.ts'
+$targetVersion = (Get-Content -LiteralPath (Join-Path $here 'VERSION') -Raw).Trim()
+if ($targetVersion -ne $packageVersion) { throw 'The package version does not match VERSION.' }
+if ($updating) {
+  $installedVersion = (Get-Content -LiteralPath (Join-Path $prefix 'VERSION') -Raw).Trim()
+  if (-not $installedVersion) { throw 'Cannot identify the installed version.' }
+  & (Join-Path $here 'node.exe') $preflight version $targetVersion $installedVersion
+} else {
+  & (Join-Path $here 'node.exe') $preflight version $targetVersion
+}
+if ($LASTEXITCODE -ne 0) { throw 'Unsupported upgrade. Install 1.0.0 before the native release.' }
+if (Test-Path -LiteralPath $backup) { throw "Resolve the previous recovery folder first: $backup" }
+
 if (-not $Mode) {
   if ($previous -and $previous.mode -eq 'tray') { $Mode = 'Tray' }
   elseif ($updating) { $Mode = 'Service' }
@@ -131,7 +144,7 @@ if ($User) {
 # Outside Program Files, the container (and any folder made above it) is made
 # for administrators only before anything goes in; an existing one must still be.
 if ($container) { New-Container $container }
-if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
+if (Test-Path -LiteralPath $staged) { throw "Resolve the previous staging folder first: $staged" }
 New-Item -ItemType Directory -Path $staged -Force | Out-Null
 foreach ($item in $items) {
   Copy-Item -LiteralPath (Join-Path $here $item) -Destination $staged -Recurse -Force
@@ -159,6 +172,9 @@ function Stop-Everything([string]$folder) {
     Start-Sleep -Seconds 1
   } while ((Get-Date) -lt $deadline)
   foreach ($process in $left) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
+  if (Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($folder + '\', [StringComparison]::OrdinalIgnoreCase) }) {
+    throw 'The old server is still running. Cannot safely copy the database.'
+  }
 }
 
 # Never fatal: the installed server works without these.
@@ -171,13 +187,37 @@ function Invoke-Optional([string]$what, [scriptblock]$work) {
 if (-not (Test-Path -LiteralPath $InstallKey)) { New-Item -Path $InstallKey -Force | Out-Null }
 Set-ItemProperty -LiteralPath $InstallKey -Name InstallDir -Value $prefix -Type String
 
+function New-PrivateFolder([string]$dir) {
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+  [System.IO.Directory]::CreateDirectory($dir, $acl) | Out-Null
+}
+
+# Keep recovered files private until service installation restores access.
+# The parent of the snapshot is private to SYSTEM and administrators.
+function New-DataSnapshot {
+  & (Join-Path $staged 'node.exe') (Join-Path $staged 'app\src\upgrade.ts') data $data
+  if ($LASTEXITCODE -ne 0) { throw 'Data integrity or link check failed.' }
+  $dir = Join-Path $env:ProgramData ("InvidVoice-before-upgrade-" + [guid]::NewGuid().ToString('N'))
+  New-PrivateFolder $dir
+  $copy = Join-Path $dir 'data'
+  Copy-Item -LiteralPath $data -Destination $copy -Recurse -Force
+  & (Join-Path $staged 'node.exe') (Join-Path $staged 'app\src\upgrade.ts') data $copy
+  if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
+  Write-Host "Pre-upgrade backup: $dir"
+  return $dir
+}
+
+$snapshot = $null
 $swapped = $false
 $hadOld = $false
 try {
   Stop-Everything $prefix
 
   # --- Swap: the old folder stays as .old until the new server answers ---------
-  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+  if ($updating -or (Test-Path -LiteralPath (Join-Path $data 'voice.db'))) {
+    $snapshot = New-DataSnapshot
+  }
   if (Test-Path -LiteralPath $prefix) {
     Move-Item -LiteralPath $prefix -Destination $backup
     $hadOld = $true
@@ -274,21 +314,28 @@ try {
   Write-Warning "Installing failed: $failure"
   Write-Warning 'Putting the previous state back.'
   try {
-    if ($swapped -and $hadOld) {
+    if ($swapped) {
       Stop-Everything $prefix
-      Remove-Item -LiteralPath $prefix -Recurse -Force
-      Move-Item -LiteralPath $backup -Destination $prefix
+      if ($snapshot) {
+        # Keep writes from the failed version for explicit reconciliation.
+        Move-Item -LiteralPath $data -Destination (Join-Path $snapshot 'failed-data')
+        New-PrivateFolder $data
+        Get-ChildItem -LiteralPath (Join-Path $snapshot 'data') -Force | ForEach-Object {
+          Copy-Item -LiteralPath $_.FullName -Destination $data -Recurse -Force
+        }
+        Write-Warning "Review writes in $snapshot\failed-data before reconciling."
+      }
+      Move-Item -LiteralPath $prefix -Destination $staged
     }
-    # Whatever ran before, leave a plain service running: LocalSystem, as WinSW registers it.
-    $restoredMode = Join-Path $prefix 'run-mode.json'
-    if (Test-Path -LiteralPath $restoredMode) {
-      $text = (Get-Content -LiteralPath $restoredMode -Raw -Encoding UTF8) -replace '"mode"\s*:\s*"tray"', '"mode": "service"'
-      [System.IO.File]::WriteAllText($restoredMode, $text)
+    if ($hadOld) { Move-Item -LiteralPath $backup -Destination $prefix }
+    if ($updating) {
+      $restoreMode = if ($previous -and $previous.mode -eq 'tray') { 'tray' } else { 'service' }
+      $restoreUser = if ($previous -and $previous.userSid) { $previous.userSid } else { $sid }
+      $env:INVID_VOICE_DATA = $data
+      & (Join-Path $prefix 'node.exe') (Join-Path $prefix 'app\src\main.ts') service install --mode $restoreMode --user $restoreUser
+      if ($LASTEXITCODE -ne 0) { throw 'Could not restore the previous service or tray mode.' }
+      Write-Warning "Restored the previous $restoreMode installation."
     }
-    $wrapper = Join-Path $prefix 'invid-voice-service.exe'
-    if (-not (Get-Service -Name $service -ErrorAction SilentlyContinue)) { & $wrapper install | Out-Null }
-    Start-Service -Name $service
-    Write-Warning "Invid Voice Server is running as a service from $prefix."
   } catch {
     Write-Warning "Putting the previous state back failed too: $($_.Exception.Message)"
   }

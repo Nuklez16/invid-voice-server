@@ -1,0 +1,151 @@
+# Voice Server migration ledger
+
+See the [1.0.0 bridge and 1.1.0 native upgrade path](bridge.md).
+
+[Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23). Fetched 14 December 2026. Master and v0.5.4 at f9962aef69bcf24c93346f34144e59f3eaacbe71 and develop at 0bea852bc724994e450da5532c7b42afee0f158e share tree 95dc8ab6bb8bb6055c0a17bc408ccd87064124a8. No outstanding changes at inspection.
+
+## Parity matrix
+
+All native control replacements require integration and differential testing. Retain the 0.5.4 runtime during validation.
+
+| Current owner | Native destination and required checks |
+|---|---|
+| main, app, log | CLI and process supervisor, structured logs with bounded local tail, separate voice and process restarts |
+| clientServer, http, auth, tlsPolicy | Axum with TLS 1.3 hybrid KEX, signed audience-bound voice passes, replay cache, legacy and parameterised scrypt, bounded login work, HTTP sessions bound to live connections |
+| tls | Preserve self-signed identity, ACME renewal and supplied files. Verify certificate replacement across TLS and relay |
+| hub, refusal | Ordered channel changes, visibility, categories, roles, moderation, slow mode, spam limits, audit records, device limits and error codes |
+| permissions | Typed snapshots. Everyone and assigned roles combine by union. Admin wildcard bypasses channel overrides. Apply everyone deny then allow, then all role denies then all allows. Threads inherit parents. Compare role position separately. Revoke routing before publishing changed access |
+| nativeRelay, nativeRooms | Replace line IPC with bounded in-process commands. Keep Quinn, ticket binding, stream budgets and opaque forwarding. Review byte accounting and unbounded channel declarations before load tests |
+| e2ee, history | Validate bundles, signed commits and epochs. Preserve optional server access to archived text only when historyEscrow is enabled (default off). Live voice and sharing stay encrypted |
+| store | SQLite worker outside forwarding, prepared statements, WAL consistency, existing retention, opaque files and attachments, emoji, category images and schema fixtures |
+| panelServer, panel/src | Retain compiled Preact assets, setup, cookie authentication, localhost default, explicit remote HTTPS, service, update, settings, logs and moderation routes below |
+| service, packaging | Keep Windows InvidVoiceServer, WinSW, tray, run-mode.json, switch and update tasks, ProgramData/InvidVoice and firewall rules. Debian invid-voice runs /opt/invid-voice/invid-voice with /var/lib/invid-voice. Preserve hardening, update path, timer and manual controls |
+| updater | Verify Ed25519 over exact signed feed text and package hash, size, origin, platform and version. Preserve Windows wizard, ZIP and Debian tar.gz |
+
+## Contract index
+
+[Protocol 2](protocol.md) governs framing, events, refusal shapes and MLS sequencing. Keep [archive rules](e2ee.md) and [operator procedures](operating.md).
+
+Client prefix /api. OPTIONS preflight, GET info, POST session, POST files and attachments, GET files/{id}, GET and HEAD attachments/{id}, emojis/{id} and category-icons/{id}. Preserve range, visibility and attached-session checks.
+
+Panel prefix /api. Serve static assets separately.
+
+| Method | Paths without leading slash |
+|---|---|
+| GET | state, overview, update, service, channels, channels/{id}/overrides, categories, category-icons/{id}, members, members/inactive/{days}, roles, bans, keys, emojis, emojis/{id}, settings, logs, audit |
+| POST | setup, login, logout, voice, restart, update, service/mode, service/boot, channels, channels/order, categories, members/prune, members/{id}/{admin,roles,kick,ban,mute,move,timeout}, roles, roles/order, keys, emojis |
+| PUT | channels/{id}/overrides, categories/{id}/image, settings |
+| PATCH | channels/{id}, categories/{id}, roles/{id} |
+| DELETE | channels/{id}, categories/{id}, categories/{id}/image, roles/{id}, bans/{id}, keys/{id}, emojis/{id} |
+
+CLI defaults to run. Keep setup-code, privilege-key [label], reset-panel-password, settings, set name value, service (status, start, stop, restart, enable, disable, mode, install, uninstall), update (check, run, finish), --data, --keys, --native-relay, --json, --mode, --user, --pause, --install, --target, --result, --version/-v and --help/-h. Retain INVID_VOICE_DATA, INVID_VOICE_KEYS and INVID_VOICE_RUN.
+
+Relay commands include issue, revoke, deliver, update and renew. Native MLS includes voice and text package, welcome, confirm, reject and text.prepare.
+
+Hub operations — activity, stats.report, member.info, member.list, files.list, file.delete, channel.join, channel.leave, device.register, device.remove, e2ee.commit, e2ee.keys, voice.state, typing, text.history, text.send, text.edit, text.delete, reaction.add, reaction.remove, read.mark, message.pin, message.unpin, pins.list, thread.create, thread.update, threads.list, key.redeem, channel.create, channel.update, channel.delete, channel.reorder, channel.permissions, category.create, category.update, category.delete, role.create, role.update, role.delete, role.reorder, member.roles, member.poke, member.kick, member.leave, member.move, member.mute, member.timeout, member.ban, member.unban, member.admin, bans.list
+
+### Default settings
+
+| Field | Default |
+|---|---|
+| serverName | Invid Voice Server |
+| nameColour | (empty) |
+| serverPassword | (empty) |
+| maxUsers | 64 |
+| panelPassword | (empty) |
+| clientPort | 9987 |
+| panelPort | 9988 |
+| panelHost | 127.0.0.1 |
+| tlsMode | self-signed |
+| domain | (empty) |
+| acmeEmail | (empty) |
+| certFile | (empty) |
+| keyFile | (empty) |
+| publicIp | (empty) |
+| voiceEnabled | 1 |
+| voiceFrameMs | 10 |
+| maxFileMb | 100 |
+| filesQuotaMb | 2048 |
+| maxImageMb | 10 |
+| maxVideoMb | 50 |
+| maxAudioMb | 20 |
+| historyEscrow | 0 |
+| autoUpdate | 1 |
+| spamMessages | 8 |
+| spamMentions | 10 |
+| spamAttachments | 10 |
+| spamNewMemberMinutes | 0 |
+
+### SQLite history
+
+Each SCHEMA entry and user_version increment share one transaction. Preserve the original serverId. The following table lists affected schema objects by step. Consult src/store.ts for data conversions.
+
+| Version | Objects |
+|---|---|
+| 1 | settings, channels, members, messages, messages_by_channel, roles, member_roles, bans, privilege_keys, audit_log |
+| 2 | files, files_channel |
+| 3 | attachments, attachments_message, emojis |
+| 4 | messages, attachments, reactions |
+| 5 | channels |
+| 6 | devices, devices_user, text_epochs, epoch_wraps, epoch_wraps_device, messages, files |
+| 7 | roles, channel_overrides, channels, channels_parent, channels_origin, members, messages, messages_pinned, message_mentions, message_mentions_member, read_markers |
+| 8 | roles |
+| 9 | categories, channels, channels_category |
+| 10 | categories, members |
+| 11 | members |
+
+Before any real upgrade, validate signed input and installation ownership, stop writers, create a consistent database and files backup including certificates, settings, credentials and installation mode. Verify integrity, stage code, migrate a copy, then test identity, encrypted reads, authorisation and service health before switching. Keep writes gated until committed. Restore both code and data on failure before accepting writes. After writes, isolate and reconcile with explicit operator recovery. No automated rollback has been verified.
+
+## Baseline
+
+Debian 13.7 x64, OptiPlex 7040 i5-6500, 4 cores, 8019908 KiB RAM. Node 24.22.1, rustc 1.100.1. Development host with concurrent build and test activity. These observations are for reproducibility on this host, unsuitable for modern hardware acceptance. See [process samples](../benchmarks/server-0.5.4.json) and [control samples](../benchmarks/control-0.5.4.json).
+
+Run from the 0.5.4 source tree with locked dependencies and the benchmark scripts present.
+
+    cargo build --release --locked --manifest-path native/Cargo.toml
+    unshare -n sh -c 'ip link set lo up && python3 benchmarks/legacy.py'
+    node benchmarks/control.ts
+
+Use an isolated Linux host with network namespace privileges. One fresh default data directory then three restarts. Time to first successful panel state response including process launch, polling every 5 ms. No cache flush or media readiness assertion. One second settle then ten seconds idle, summed Node and relay private clean plus dirty and RSS, process ticks as percentage of one core. Zero is below sampling resolution. Control test uses a fresh seeded database and synthetic thread override. Discard ten warmup batches, time 100 batches of 1000 calls each. Percentiles apply to batch averages.
+
+136 Node tests passed including the native peer example. Retain test/*.test.ts, native unit tests, ci.yml and manual release.yml for comparison. Still outstanding are production package measurements, connected and realistic encrypted workloads through 512 clients, relay latency, resource recovery, Windows and Debian service validation, upgrade rehearsals and all production release gates.
+
+## Read-only control tool
+
+From the repository root run the following commands against synthetic or consistent staged copies. The existing default relay build is unchanged.
+
+    cargo build --locked --manifest-path native/Cargo.toml -p invid-control
+    node native/control/tests/database.mjs native/target/debug/invid-control
+    native/target/debug/invid-control check-database /path/to/snapshot.db
+
+The check requires user_version 11, SQLite integrity, valid foreign keys and a nonempty serverId. It cannot establish archive decryptability, certificate continuity or complete schema equivalence. Never treat this check alone as an upgrade authorisation. An older or future schema needs separate handling. The harness verifies the legacy Store can produce a readable database, unchanged database bytes, refusal of version 10 and 12, orphan role assignment, missing ID and missing path.
+
+Deferred hosting work is tracked in #24 and platform work in #22.
+
+## Role resolution experiment
+
+Run cargo test --locked --workspace from native with Node 24 available. The comparison uses the original Access class directly. For each of 11 channel keys, cover both initial values, 64 combinations of everyone and two role allow/deny masks, and three assignment sets including deleted roles and Admin. Eight server keys add 48 cases. Compare hierarchy, server, child, parent and repeated cache lookups. All 4,272 cases matched on Debian 13.
+
+The Rust evaluator rejects unknown permission names, wildcard grants outside Admin, duplicate overrides, invalid thread parents and server keys in channel overrides. Corrupt snapshots require operator investigation. Legacy aliases apply only to role grants. This is a member-scoped snapshot with a cache limited to known channels. Rebuild before allowing further access after policy changes. Session, ban, mute, timeout, device, encryption and subscription checks still belong to the live path. The evaluator is not wired into forwarding. Concurrent revocation tests remain open.
+
+## Signed voice-pass verification
+
+The control library accepts a trusted JWKS document and checks compact EdDSA tokens using AWS-LC. The server must retain a single Passes owner through key refreshes. The replay cache rejects new logins at capacity without evicting valid entries. The test uses test/helpers.ts to issue ephemeral tokens and exercises signed substitution, issuer, audience, expiry, skew, identity, duplicate consumption, capacity and clock rollback.
+
+This component has no live HTTP integration or key refresh task. Preserve the bundled key fallback, one-hour refresh, throttled unknown-key fetch and the existing check order in clientServer.ts when connecting it. Malformed or ambiguous key sets, non-integer timestamps and inverted validity intervals fail closed. Replay state is process-local. Clock rollback after a forward jump can temporarily deny legitimate logins. No change to the website or signing contract is required.
+
+## Packaged server baseline
+
+[Debian archive results](../benchmarks/package-0.5.4.json) use the extracted 0.5.4 Linux x64 package, bundled Node 24.22.1 and bundled relay. The local archive matched the Ed25519-verified manifest at 49,097,769 bytes and SHA-256 9594d3a48f4a118d281ad2961de706bf85679c08419c29b7d6e7becb8c13cfd3. Use the same host and process methodology above, extracting into native/target/reference with the top directory stripped. Run as a disposable unprivileged account.
+
+    unshare -n bash -c 'ip link set lo up && runuser -u nobody -- env -i PATH=/usr/bin:/bin python3 benchmarks/legacy.py --package native/target/reference'
+
+Fresh panel response at 328.68 ms, warm median 315.18 ms. Warm medians for Node plus relay were 122904 KiB private and 128268 KiB summed RSS. Idle CPU measured 0 to 0.1% of one core. Compare future packaged builds to this run. Executable page sharing and host activity can affect private and startup figures. The extracted package does not exercise systemd or the installer.
+
+## Offline update compatibility
+
+Build from native with cargo build --locked -p invid-control --example check_package. Run target/debug/examples/check_package with the package key, simulated installed version, a local copy of the signed feed and the archive. This reads files only. The example accepts a test version on the command line. A production updater must obtain the actual installed version from a trusted installation.
+
+On Debian 13 the embedded Ed25519 key verified the existing signed 0.5.4 manifest. Using a simulated source version 0.5.3, the native verifier accepted the Linux x64 tar.gz and Windows x64 ZIP from dist after streaming size and SHA-256 verification. It refused the same version and rejected the Windows ZIP against the Linux entry. Unit tests cover tampering, traversal, malformed versions, incorrect hashes, truncation and trailing bytes. The native parser requires exact versioned filenames, stricter than the 0.5.4 prefix rule. Future filename changes need compatibility review.
+
+This validates neither Windows execution nor installation. A privileged updater still needs protected staging, safe archive extraction, version rechecks, database and file backups, gated writes, health checks and rollback. No signing material, production manifest or binary is included here.

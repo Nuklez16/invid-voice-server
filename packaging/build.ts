@@ -1,3 +1,4 @@
+import { checkLinuxBinary } from "./compatibility.ts";
 import { relayBinary } from "./relay.ts";
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
@@ -91,11 +92,16 @@ if (targets.includes("linux")) {
   writeFileSync(join(stage, "app", "bin", "invid-relay"), relayBinary("linux"), { mode: 0o755 });
   mkdirSync(join(stage, "node", "bin"), { recursive: true });
   writeFileSync(join(stage, "node", "bin", "node"), await fromTar("node-linux-x64", `node-v${NODE_VERSION}-linux-x64/bin/node`), { mode: 0o755 });
+  checkLinuxBinary(join(stage, "app", "bin", "invid-relay"));
+  checkLinuxBinary(join(stage, "node", "bin", "node"));
   for (const script of ["install.sh", "uninstall.sh", "invid-voice", "invid-voice.service", "invid-voice-update.service", "invid-voice-update.timer", "invid-voice-update.path"]) {
     cpSync(join(root, "packaging", "linux", script), join(stage, script));
   }
   writeFileSync(join(stage, "VERSION"), `${version}\n`);
-  execFileSync("tar", ["-czf", join(dist, `${name}.tar.gz`), "--owner=0", "--group=0", "-C", join(dist, "stage"), name]);
+  // Do not carry the checkout's group-write bits or build times into the
+  // installed program. Preserve executability on directories and binaries.
+  execFileSync("tar", ["-czf", join(dist, `${name}.tar.gz`), "--owner=0", "--group=0",
+    "--sort=name", "--mtime=@0", "--mode=u+rwX,go+rX,go-w", "-C", join(dist, "stage"), name]);
   console.log(`dist/${name}.tar.gz`);
 }
 

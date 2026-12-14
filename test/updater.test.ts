@@ -172,3 +172,24 @@ test("the update task runs update.ps1 as SYSTEM after boot and every 6 hours", (
   // Tasks without a schedule still have no triggers.
   assert.doesNotMatch(taskXml({ ...task, schedule: undefined }), /Triggers/);
 });
+
+test("legacy clients must receive the signed bridge before native updates", async () => {
+  const { publicationTargets, FEED_URL } = await import("../src/updater.ts");
+  assert.deepEqual(publicationTargets("1.0.0"), ["stable-v1.json", "latest.json"]);
+  assert.deepEqual(publicationTargets("1.1.0"), ["stable-v1.json"]);
+  assert.equal(FEED_URL, UPDATE_ORIGIN + "stable-v1.json");
+  assert.throws(() => publicationTargets("1.0.1"));
+  for (const key of ["linux-x64", "win-x64"] as const) {
+    const offer = (current: string, target: string, force = false) => decide({
+      current, key, manifest: readFeed(feedText(manifest(target)), testKey),
+      request: request(), previous: null, now: NOW, force,
+    });
+    assert.equal(offer("0.5.4", "1.0.0").action, "install");
+    assert.equal(offer("1.0.0", "1.0.0").action, "current");
+    assert.equal(offer("1.0.0", "1.1.0").action, "install");
+    assert.throws(() => offer("0.5.4", "1.1.0", true), /1.0.0/);
+    assert.throws(() => offer("0.5.4", "1.1.0"), /1.0.0/);
+    assert.throws(() => offer("1.0.0", "1.0.1"));
+    assert.throws(() => offer("1.0.1", "1.1.0", true));
+  }
+});

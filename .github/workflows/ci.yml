@@ -23,3 +23,10 @@ jobs:
       - run: npm run build:relay
       - run: npm run build:panel
       - run: npm test
+      - name: Check the native control plane against legacy fixtures
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml -p invid-control --check
+          cargo clippy --manifest-path native/Cargo.toml --locked -p invid-control --all-targets -- -D warnings
+          cargo test --manifest-path native/Cargo.toml --locked --workspace
+          cargo build --manifest-path native/Cargo.toml --locked -p invid-control
+          node native/control/tests/database.mjs native/target/debug/invid-control

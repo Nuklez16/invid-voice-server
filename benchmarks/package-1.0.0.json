@@ -1,0 +1,32 @@
+{
+    "version": "1.0.0",
+    "kernel": "6.12.107+deb13-amd64",
+    "node": "v24.22.1",
+    "relay_sha256": "f1bcb7ce6f8e0c24fbb42edb499e02a8ca3d29cbf6dd59ac2a615ab20a91b226",
+    "first": {
+        "panel_ms": 394.39,
+        "rss_KiB": 127824,
+        "private_KiB": 121260,
+        "idle_one_core_pct": 0.1
+    },
+    "restarts": [
+        {
+            "panel_ms": 319.67,
+            "rss_KiB": 129220,
+            "private_KiB": 122756,
+            "idle_one_core_pct": 0.1
+        },
+        {
+            "panel_ms": 304.43,
+            "rss_KiB": 130480,
+            "private_KiB": 123936,
+            "idle_one_core_pct": 0.0
+        },
+        {
+            "panel_ms": 315.77,
+            "rss_KiB": 129592,
+            "private_KiB": 124308,
+            "idle_one_core_pct": 0.1
+        }
+    ]
+}
