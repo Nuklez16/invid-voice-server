@@ -611,6 +611,27 @@ impl Grant {
             frame_ms: 10,
         }
     }
+
+    /// The same session's grant for a confirmed room, or closed again with
+    /// no room. Identity is fixed at admission and cannot be set here; the
+    /// relay revokes a session whose update disagrees with it.
+    pub fn media(
+        mut self,
+        room: Option<String>,
+        microphone: bool,
+        screenshare: bool,
+        bitrate: u32,
+        frame_ms: u32,
+    ) -> Self {
+        let open = room.as_ref().is_some_and(|room| !room.is_empty());
+        self.room = room.filter(|_| open).unwrap_or_default();
+        self.epoch = u32::from(open);
+        self.microphone = open && microphone;
+        self.screenshare = open && screenshare;
+        self.bitrate = bitrate;
+        self.frame_ms = frame_ms;
+        self
+    }
 }
 
 /// Owns a Quinn endpoint. Dropping the owner closes all active connections.

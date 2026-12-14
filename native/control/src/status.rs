@@ -39,17 +39,30 @@ impl State {
         true
     }
 
-    pub fn handle(&mut self, record: &Value) -> Option<Value> {
+    /// Whether a request may be handled now. None for one without a usable
+    /// id, which ends the session; a refusal when it is over its allowance.
+    pub fn admitted(&mut self, record: &Value) -> Option<Result<(), Value>> {
         let re = &record["id"];
         if !re.is_u64() && !re.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128) {
             return None;
         }
-        let now = Instant::now();
-        if !self.admit(now) {
-            return Some(
+        if !self.admit(Instant::now()) {
+            return Some(Err(
                 json!({"re":re,"ok":false,"error":"busy","message":"Too many requests. Slow down.","retryAfter":1}),
-            );
+            ));
         }
+        Some(Ok(()))
+    }
+
+    pub fn handle(&mut self, record: &Value) -> Option<Value> {
+        let re = &record["id"];
+        if !matches!(record["op"].as_str(), Some("activity" | "voice.state")) {
+            return None;
+        }
+        if let Err(refusal) = self.admitted(record)? {
+            return Some(refusal);
+        }
+        let now = Instant::now();
         match record["op"].as_str()? {
             "activity" => self.active = Some(now),
             "voice.state" => {

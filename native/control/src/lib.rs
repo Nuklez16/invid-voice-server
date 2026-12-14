@@ -40,6 +40,7 @@ pub mod lease;
 pub mod pass;
 pub mod password;
 pub mod permissions;
+mod rooms;
 mod schema;
 mod sessions;
 mod status;

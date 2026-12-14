@@ -77,9 +77,27 @@ pub(super) struct Member {
     pub timeout_until: Option<i64>,
 }
 
+/// One visible voice channel's rights for one member, as of registration.
+pub(crate) struct Voice {
+    pub connect: bool,
+    pub speak: bool,
+    /// Screen sharing, when the channel allows it at all.
+    pub share: bool,
+    pub bitrate: u32,
+    /// How many people the channel holds; 0 for no limit.
+    pub limit: u32,
+}
+
 pub(super) struct Registered {
     pub events: Vec<Value>,
     pub member: Member,
+    /// The device's Ed25519 key, which signs its MLS credential.
+    pub signing_key: String,
+    pub voice: std::collections::HashMap<String, Voice>,
+    pub manage: bool,
+    pub frame_ms: u32,
+    /// Every device a client may be asked to trust in a roster.
+    pub devices: Vec<Value>,
 }
 
 pub(super) struct Registration {
@@ -166,6 +184,21 @@ impl Registration {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let events = crate::permissions::sidebar(&tx, user)?;
+        let (voice, manage) = crate::permissions::voice(&tx, user)?;
+        let frame_ms = tx
+            .prepare_cached("SELECT value FROM settings WHERE key='voiceFrameMs'")?
+            .query_row([], |row| row.get::<_, String>(0))
+            .optional()?
+            .map_or(10, |value| if value == "5" { 5 } else { 10 });
+        let devices = tx
+            .prepare_cached(
+                "SELECT bundle FROM devices d WHERE NOT EXISTS
+                (SELECT 1 FROM bans b WHERE b.member_id=d.user_id)
+                ORDER BY d.user_id,d.created_at,d.device_id",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|bundle| Ok(serde_json::from_str::<Value>(&bundle?)?))
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         if self.deadline <= Instant::now() {
             return Err("expired challenge".into());
         }
@@ -177,6 +210,11 @@ impl Registration {
                 server_muted,
                 timeout_until,
             },
+            signing_key: bundle.ed25519,
+            voice,
+            manage,
+            frame_ms,
+            devices,
         })
     }
 }

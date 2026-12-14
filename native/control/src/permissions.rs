@@ -294,6 +294,40 @@ pub(crate) fn read_rules(
 
 /// Protocol 2 sidebar events for a verified member. Build the entire view
 /// from the registration transaction before sending any part of it.
+/// What a member may do in each voice channel they can see, and whether
+/// they manage channels (which lets them into a full one).
+pub(crate) fn voice(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+) -> Result<(HashMap<String, crate::device::Voice>, bool), Box<dyn std::error::Error>> {
+    use Permission::*;
+    let mut access = read_access(tx, user)?;
+    let manage = access.server().contains(ManageChannels);
+    let mut rights = HashMap::new();
+    let mut stmt = tx.prepare_cached(
+        "SELECT id,bitrate,screenshare,user_limit FROM channels WHERE kind='voice'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let grants = access.channel(&id).ok_or("missing channel")?;
+        if !grants.contains(View) {
+            continue;
+        }
+        rights.insert(
+            id,
+            crate::device::Voice {
+                connect: grants.contains(Connect),
+                speak: grants.contains(Speak),
+                share: grants.contains(Share) && r.get::<_, bool>(2)?,
+                bitrate: u32::try_from(r.get::<_, i64>(1)?)?.clamp(6000, 510_000),
+                limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
+            },
+        );
+    }
+    Ok((rights, manage))
+}
+
 pub(crate) fn sidebar(
     tx: &rusqlite::Transaction<'_>,
     user: i64,

@@ -60,6 +60,14 @@ async fn main() -> Result<()> {
     let write = async {
         while let Some(line) = lines.next_line().await? {
             let frame: Value = serde_json::from_str(&line)?;
+            // A media datagram, as hex. The relay forwards or drops it unread.
+            if let Some(hex) = frame["datagram"].as_str() {
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+                    .collect::<std::result::Result<Vec<u8>, _>>()?;
+                conn.send_datagram(bytes.into())?;
+                continue;
+            }
             let out = if frame["op"].as_str().unwrap().starts_with("text.") {
                 &mut text
             } else {
@@ -70,7 +78,21 @@ async fn main() -> Result<()> {
         }
         Ok::<(), Box<dyn Error>>(())
     };
-    let reads = async { tokio::try_join!(read(a), read(b)).map(|_| ()) };
+    let media = async {
+        loop {
+            let data = conn.read_datagram().await?;
+            let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("{{\"datagram\":\"{hex}\"}}");
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let reads = async {
+        tokio::select! {
+            r = async { tokio::try_join!(read(a), read(b)).map(|_| ()) } => r,
+            r = media => r,
+        }
+    };
     tokio::select! {r=reads=>r?,r=write=>r?}
     conn.close(0u32.into(), b"closed");
     ep.wait_idle().await;
