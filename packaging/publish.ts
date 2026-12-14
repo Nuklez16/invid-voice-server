@@ -8,7 +8,7 @@
 // INVID_SERVER_UPDATE_KEY, the Ed25519 signing key (PKCS#8 PEM, base64).
 //
 // Each package goes to voice-server/<version>/ and is read back and checked;
-// then voice-server/latest.json, signed, replaces the feed. A version that is
+// the signed feeds are written last, with legacy clients held at 1.0.0. A version that is
 // not newer than the one published is refused, as is a different package
 // under a version already published. Servers check the signature against the
 // public key in src/updater.ts, so this refuses a key that does not match it.
@@ -112,15 +112,6 @@ try {
   // The servers' own check: this signature, the public key they carry.
   readFeed(text, publicKey());
   writeFileSync(join(scratch, "latest.json"), text);
-  for (const name of targets) {
-    aws("s3", "cp", join(scratch, "latest.json"), `s3://${BUCKET}/${PREFIX}/${name}`, "--content-type", "application/json", "--cache-control", "no-store", "--only-show-errors");
-    aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/${name}`, join(scratch, "published.json"), "--only-show-errors");
-    if (readFileSync(join(scratch, "published.json"), "utf8") !== text) throw new Error("Published manifest did not read back the same.");
-    console.log(`Published Invid Voice Server ${version} to ${UPDATE_ORIGIN}${name}`);
-    const response = await fetch(`${UPDATE_ORIGIN}${name}?published=${Date.now()}`, { signal: AbortSignal.timeout(20_000), redirect: "error" });
-    if (!response.ok || await response.text() !== text) throw new Error(`Public readback failed for ${name}.`);
-  }
-
   if (process.argv.includes("--github")) {
     const assets = [...Object.values(files), setup];
     const sums = assets.map((file) => `${sha256(file)}  ${basename(file)}`).join("\n") + "\n";
@@ -141,6 +132,15 @@ try {
       execFileSync("gh", ["release", "create", tag, ...assets, sumsFile, "--verify-tag", "--latest", "--title", `Invid Voice Server ${version}`, ...notes], { cwd: root, stdio: "inherit" });
     }
     console.log(`GitHub release ${tag} has the packages and SHA256SUMS.`);
+  }
+
+  for (const name of targets) {
+    aws("s3", "cp", join(scratch, "latest.json"), `s3://${BUCKET}/${PREFIX}/${name}`, "--content-type", "application/json", "--cache-control", "no-store", "--only-show-errors");
+    aws("s3", "cp", `s3://${BUCKET}/${PREFIX}/${name}`, join(scratch, "published.json"), "--only-show-errors");
+    if (readFileSync(join(scratch, "published.json"), "utf8") !== text) throw new Error("Published manifest did not read back the same.");
+    console.log(`Published Invid Voice Server ${version} to ${UPDATE_ORIGIN}${name}`);
+    const response = await fetch(`${UPDATE_ORIGIN}${name}?published=${Date.now()}`, { signal: AbortSignal.timeout(20_000), redirect: "error" });
+    if (!response.ok || await response.text() !== text) throw new Error(`Public readback failed for ${name}.`);
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
