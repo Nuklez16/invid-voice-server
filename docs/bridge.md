@@ -122,3 +122,11 @@ In [the initial setup rehearsal](https://github.com/Nuklez16/invid-voice-server/
 The pinned recheck workflow now uses this second run. The TAR.GZ hash was unchanged. The Windows setup SHA-256 is `5b7e2d3025fe4faf11ed8d3d6097e67a7173481aa38e0b363eb4b5f4b03939e7`. The ZIP SHA-256 is `063b23af17de4e29098d68351c721a195ce8cf726629042dd3a860c86d7717a4`. Use test_setup for the wizard test or signed_fixture for the independent updater and recovery test. Run these separately.
 
 [Run 49375427565](https://github.com/Nuklez16/invid-voice-server/actions/runs/49375427565) repeated the signed updater, forced recovery and both backup comparisons against the replacement ZIP. All three Windows guests passed, including task and firewall checks and restart or mode switching. The isolated Linux interruption test passed as well. The signed fixture was provided to the private verification workflow. Neither the signing key nor a live manifest was part of the workflow.
+
+### Interrupted Windows directory swap
+
+[Run 49378070935](https://github.com/Nuklez16/invid-voice-server/actions/runs/49378070935) passed on Server 2022 and 2025 in service mode and on Server 2025 in tray mode. To reproduce on disposable guests, dispatch Release packages on develop with both `recheck_bridge` and `test_setup` enabled and leave the signed fixture empty. The harness terminates a child process running a modified copy of install.ps1 immediately after renaming the old program directory. The packaged ZIP and setup executable remain unchanged.
+
+In all three cases the original setup executable refused to proceed and retained both trees. Recovery at this exact point was manual. The test confirmed that the normal path was absent, .old contained 0.5.4 and .new contained 1.0.0. It moved the staged tree aside, restored .old, reinstated the original run mode and account, then checked panel health, relay, certificate and stored data before retrying setup. Both private backup copies passed the data and access checks. The Linux interruption test also passed.
+
+This procedure assumes the new program has never run. If that cannot be established, preserve the live data, both program trees and the backup for reconciliation before attempting recovery. Never overwrite newer writes with a snapshot. Process termination does not cover power loss or storage failure.
