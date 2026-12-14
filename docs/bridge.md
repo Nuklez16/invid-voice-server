@@ -27,3 +27,14 @@ On a failed start the installer attempts to stop the candidate, retain the chang
 - The desktop engine ran 12 encrypted integration tests against each packaged server. This used synthetic voice input. No hardware latency conclusion follows.
 
 Real systemd, Windows, signed installed upgrades, interruption recovery, populated archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
+
+## Bridge measurements
+
+The [1.0.0 samples](../benchmarks/package-1.0.0.json) use the same Debian development host and polling method as the [0.5.4 baseline](native-migration.md#baseline). The package was built from the runtime and installer sources at b2e7932, SHA-256 9ad874187e04db8742ba3f350720b1969cc9ceb315513cafef4590f0ee14d281. Concurrent test activity was present. No system service or production data was used.
+
+| Package | First panel ms | Warm median ms | Warm private KiB | Warm summed RSS KiB | Idle % of one core |
+|---|---:|---:|---:|---:|---:|
+| 0.5.4 | 328.68 | 315.18 | 122904 | 128268 | 0.0 |
+| 1.0.0 | 394.39 | 315.77 | 123936 | 129592 | 0.1 |
+
+The first observation suggested a startup regression. To check it, run `python3 benchmarks/legacy.py --package <old> --compare-fresh <bridge>` with verified extracted directories and only loopback available. [Eight fresh data directories per version](../benchmarks/fresh-bridge.json) with alternating launch order gave medians of 419.06 ms and 418.20 ms respectively. The initial difference did not reproduce consistently. Filesystem caches remained warm. These measurements end at panel availability. They do not establish relay readiness, voice latency or native performance.

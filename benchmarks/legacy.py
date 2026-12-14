@@ -23,7 +23,7 @@ def sample(pid):
             mem["Private_Clean"] + mem["Private_Dirty"])
 
 
-def measure(folder, command, relay):
+def measure(folder, command, relay, version, *, startup_only=False):
     start = time.monotonic()
     with subprocess.Popen([*command, "--data", folder,
                            "--native-relay", str(relay)], stdout=subprocess.DEVNULL,
@@ -39,8 +39,10 @@ def measure(folder, command, relay):
                 except OSError:
                     time.sleep(.005)
             startup = time.monotonic() - start
-            if state.get("version") != "0.5.4" or not state.get("setup"):
+            if state.get("version") != version or not state.get("setup"):
                 raise RuntimeError("unexpected panel")
+            if startup_only:
+                return round(startup * 1000, 2)
             time.sleep(1)
             children = Path(f"/proc/{server.pid}/task/{server.pid}/children")
             child, = children.read_text().split()
@@ -67,8 +69,26 @@ if __name__ == "__main__":
     if [name for _, name in socket.if_nameindex()] != ["lo"] or len(Path("/proc/net/dev").read_text().splitlines()) != 3:
         raise SystemExit("Use unshare -n and only loopback")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--package", type=Path, help="Verified extracted 0.5.4 package root")
-    package = parser.parse_args().package
+    parser.add_argument("--package", type=Path, help="Verified extracted package root")
+    parser.add_argument("--compare-fresh", type=Path, help="Alternate fresh starts against another extracted package")
+    args = parser.parse_args()
+    package = args.package
+    if args.compare_fresh:
+        if not package:
+            parser.error("--compare-fresh requires --package")
+        packages = [package.resolve(), args.compare_fresh.resolve()]
+        results = []
+        for i in range(8):
+            for root in packages[::1 if i % 2 == 0 else -1]:
+                version = (root / "VERSION").read_text().strip()
+                if json.loads((root / "app/package.json").read_text())["version"] != version:
+                    raise SystemExit("package version mismatch")
+                with tempfile.TemporaryDirectory() as folder:
+                    ms = measure(folder, [root / "invid-voice"], root / "app/bin/invid-relay",
+                                 version, startup_only=True)
+                    results.append(dict(version=version, panel_ms=ms))
+        print(json.dumps(results, indent=2))
+        raise SystemExit(0)
     if package:
         node = package / "node/bin/node"
         command = [package / "invid-voice"]
@@ -77,7 +97,11 @@ if __name__ == "__main__":
         node = "node"
         command = [node, "src/main.ts"]
         relay = Path("native/target/release/invid-relay").resolve()
+    metadata = package / "app/package.json" if package else Path("package.json")
+    version = json.loads(metadata.read_text())["version"]
+    if package and (package / "VERSION").read_text().strip() != version:
+        raise SystemExit("package version mismatch")
     with tempfile.TemporaryDirectory() as folder:
-        print(json.dumps(dict(kernel=platform.release(), node=subprocess.check_output(
+        print(json.dumps(dict(version=version, kernel=platform.release(), node=subprocess.check_output(
             [node, "-v"], text=True).strip(), relay_sha256=hashlib.sha256(relay.read_bytes()).hexdigest(),
-            first=measure(folder, command, relay), restarts=[measure(folder, command, relay) for _ in range(3)]), indent=2))
+            first=measure(folder, command, relay, version), restarts=[measure(folder, command, relay, version) for _ in range(3)]), indent=2))
