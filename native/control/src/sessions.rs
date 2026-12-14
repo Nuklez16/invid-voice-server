@@ -23,7 +23,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) struct Security {
-    pub registry: Mutex<crate::device::Registry>,
+    pub database: crate::device::Worker,
     pub keys: Keys,
     pub password: Option<Zeroizing<String>>,
     pub banned: HashSet<u64>,
@@ -36,6 +36,7 @@ struct Entry {
     challenge: String,
     device: String,
     joined: bool,
+    saving: bool,
     deadline: Option<Instant>,
     _lease: Lease,
 }
@@ -153,6 +154,16 @@ impl Sessions {
                 body,
             )
             .await?;
+        if !self
+            .security
+            .database
+            .submit(None)
+            .ok_or(Error::Busy)?
+            .await
+            .unwrap_or(false)
+        {
+            return Err(Error::Unavailable);
+        }
         let device = B64.encode(checked.device());
         let user = checked.identity().id;
         let name = checked.identity().username.clone();
@@ -201,6 +212,7 @@ impl Sessions {
                 challenge,
                 device,
                 joined: false,
+                saving: false,
                 deadline: Some(at + Duration::from_secs(30)),
                 _lease: lease,
             },
@@ -216,7 +228,41 @@ impl Sessions {
             .retain(|_, e| e.deadline.is_none_or(|d| d > now));
     }
 
-    pub(super) fn event(&self, event: Value) {
+    fn complete(&self, id: &str, re: Value, saved: bool) {
+        let mut entries = self.entries.lock().expect("sessions");
+        let Some(entry) = entries.get(id) else { return };
+        if saved
+            && entry.saving
+            && entry.deadline.is_some_and(|end| end > Instant::now())
+            && self
+                .relay
+                .apply(Command::Deliver {
+                    session: Some(id.to_owned()),
+                    sessions: vec![],
+                    record: json!({"re":re,"ok":true}),
+                    text: false,
+                })
+                .is_ok()
+        {
+            let old = entries
+                .iter()
+                .find(|(_, e)| {
+                    e.deadline.is_none() && e.user == entry.user && e.device == entry.device
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(old) = old {
+                entries.remove(&old);
+            }
+            let registered = entries.get_mut(id).expect("current session");
+            registered.saving = false;
+            registered.deadline = None;
+            registered.challenge.clear();
+            return;
+        }
+        entries.remove(id);
+    }
+
+    pub(super) fn event(self: &Arc<Self>, event: Value) {
         let Some(id) = event["session"].as_str() else {
             return;
         };
@@ -231,7 +277,8 @@ impl Sessions {
         if event["event"] == "record"
             && event["text"] == false
             && entry.joined
-            && entry.deadline.is_some()
+            && !entry.saving
+            && let Some(deadline) = entry.deadline
         {
             let record = &event["record"];
             let user = entry.user;
@@ -241,42 +288,32 @@ impl Sessions {
                 .as_str()
                 .is_some_and(|id| !id.is_empty() && id.len() <= 128)
                 || record["id"].is_u64();
-            let other = entries
-                .iter()
-                .find(|(_, e)| e.deadline.is_none() && e.device == device && e.user == user)
-                .map(|(id, _)| id.clone());
+            let request = crate::device::Registration {
+                user,
+                device: device.clone(),
+                challenge,
+                name: entry.name.clone(),
+                avatar: entry.avatar.clone(),
+                record: record.clone(),
+                deadline,
+            };
+            let reserved: HashSet<_> = entries
+                .values()
+                .filter(|e| e.user == user && (e.deadline.is_none() || e.saving))
+                .map(|e| e.device.as_str())
+                .collect();
             if valid_id
                 && record["op"] == "device.register"
-                && (other.is_some()
-                    || entries
-                        .values()
-                        .filter(|e| e.user == user && e.deadline.is_none())
-                        .count()
-                        < 5)
-                && self
-                    .security
-                    .registry
-                    .lock()
-                    .expect("device registry")
-                    .register(user, &device, &challenge, record)
-                    .is_some()
-                && self
-                    .relay
-                    .apply(Command::Deliver {
-                        session: Some(id.to_owned()),
-                        sessions: vec![],
-                        record: json!({"re":record["id"],"ok":true}),
-                        text: false,
-                    })
-                    .is_ok()
+                && (reserved.contains(device.as_str()) || reserved.len() < 5)
+                && let Some(done) = self.security.database.submit(Some(request))
             {
-                if let Some(old) = other {
-                    entries.remove(&old);
-                }
-                if let Some(registered) = entries.get_mut(id) {
-                    registered.deadline = None;
-                    registered.challenge.clear();
-                }
+                entries.get_mut(id).expect("current session").saving = true;
+                let owner = self.clone();
+                let id = id.to_owned();
+                let re = record["id"].clone();
+                tokio::spawn(async move {
+                    owner.complete(&id, re, done.await.unwrap_or(false));
+                });
                 return;
             }
             entries.remove(id);

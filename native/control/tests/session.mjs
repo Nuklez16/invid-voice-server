@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { request } from "node:https";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -42,17 +43,26 @@ try {
   mkdirSync(join(dir, "tls"));
   writeFileSync(cert, pair.cert);
   writeFileSync(key, pair.key, { mode: 0o600 });
-  child = legacy ? spawn(join(program, "invid-voice"), [], {
-    env: { ...process.env, INVID_VOICE_DATA: dir, INVID_VOICE_KEYS: issuer.keysFile },
-    stdio: "ignore",
-  }) : spawn(program, ["serve-admission", db, cert, key, issuer.keysFile],
-    { stdio: ["ignore", "pipe", "inherit"] });
   let port = 9987;
-  if (!legacy) {
-    const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
-    assert.match(String(line), /^127\.0\.0\.1:\d+\n$/);
-    port = Number(String(line).split(":")[1]);
+  async function start() {
+    child = legacy ? spawn(join(program, "invid-voice"), [], {
+      env: { ...process.env, INVID_VOICE_DATA: dir, INVID_VOICE_KEYS: issuer.keysFile },
+      stdio: "ignore",
+    }) : spawn(program, ["serve-staged-admission", db, cert, key, issuer.keysFile],
+      { stdio: ["ignore", "pipe", "inherit"] });
+    if (!legacy) {
+      const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
+      assert.match(String(line), /^127\.0\.0\.1:\d+\n$/);
+      port = Number(String(line).split(":")[1]);
+    }
   }
+  async function restart() {
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+    await start();
+  }
+  await start();
   const pass = () => issuer.pass(server, { id: 7, name: "Sam" });
   function check(extra) {
     return execFileSync(probe, { input: JSON.stringify({server, port, password, pin,
@@ -69,7 +79,21 @@ try {
     assert.equal(check({pass:signed}), "Hello");
     assert.equal(check({pass:signed}), "BadPass");
     if (process.env.INVID_TEST_PROTECTED === "1") {
+      if (!legacy) {
+        // Reject the second write. Even the member row must be absent.
+        const setup = new DatabaseSync(db);
+        setup.exec("CREATE TRIGGER abort_test BEFORE INSERT ON devices BEGIN SELECT RAISE(ABORT,'fixture'); END");
+        setup.close();
+        await restart();
+        assert.equal(check({protected: []}), "Registration");
+        const rollback = new DatabaseSync(db);
+        assert.equal(rollback.prepare("SELECT count(*) AS n FROM members WHERE id=7").get().n, 0);
+        rollback.exec("DROP TRIGGER abort_test");
+        rollback.close();
+        await restart();
+      }
       assert.equal(check({protected: [pass()]}), "Hello");
+      if (!legacy) await restart();
       assert.equal(check({protected: [], account: 9}), "Credential");
       assert.equal(check({protected: []}), "Registration");
     }
@@ -100,7 +124,19 @@ try {
     assert.match(grant.token, /^[a-zA-Z0-9_-]{43}$/);
     assert.equal((await login({pass:signed})).error, "bad_pass");
     assert.equal((await login({pass:issuer.pass(server,{id:9,name:"Full"})})).error, "full");
-    assert.deepEqual(readFileSync(db),before);
+    if (process.env.INVID_TEST_PROTECTED !== "1") assert.deepEqual(readFileSync(db),before);
+    else {
+      const saved = new DatabaseSync(db,{readOnly:true});
+      assert.equal(saved.prepare("SELECT username FROM members WHERE id=7").get().username, "Sam");
+      assert.equal(saved.prepare("SELECT count(*) AS n FROM devices WHERE user_id=7").get().n, 1);
+      assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=8").get().n, 1);
+      assert.deepEqual(saved.prepare("PRAGMA foreign_key_check").all(), []);
+      saved.close();
+    }
+    const external = new DatabaseSync(db);
+    external.prepare("UPDATE settings SET value=? WHERE key='serverPassword'").run(hashPassword("changed"));
+    external.close();
+    assert.equal((await login()).error, "unavailable");
   }
   console.log("Desktop to server session checks passed");
 } finally {

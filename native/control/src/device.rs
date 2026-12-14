@@ -2,11 +2,13 @@
 //! Never accept a device identifier without both signatures and matching pins.
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bundle {
     v: u8,
@@ -69,64 +71,118 @@ impl Bundle {
     }
 }
 
-pub(super) struct Registry {
-    pins: HashMap<String, Pin>,
-    counts: HashMap<u64, usize>,
-    added: usize,
+pub(super) struct Registration {
+    pub user: u64,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub device: String,
+    pub challenge: String,
+    pub record: Value,
+    pub deadline: Instant,
 }
 
-impl Registry {
-    pub(super) fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut registry = Self {
-            pins: HashMap::new(),
-            counts: HashMap::new(),
-            added: 0,
-        };
-        let mut stmt = tx.prepare("SELECT device_id,user_id,bundle FROM devices")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let user = u64::try_from(row.get::<_, i64>(1)?)?;
-            let bundle: Bundle = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            let pin = bundle.pin(user, &id).ok_or("invalid stored device")?;
-            if registry.pins.insert(id, pin).is_some() {
-                return Err("duplicate device".into());
-            }
-            *registry.counts.entry(user).or_default() += 1;
-        }
-        Ok(registry)
-    }
-
-    /// This development listener operates on a read-only copy. Keep new
-    /// public pins in memory until shutdown and never evict existing trust.
-    pub(super) fn register(
-        &mut self,
-        user: u64,
-        device: &str,
-        challenge: &str,
-        record: &Value,
-    ) -> Option<()> {
-        let bundle = Bundle::deserialize(record.get("bundle")?).ok()?;
-        let pin = bundle.pin(user, device)?;
+impl Registration {
+    fn verified(&self) -> Option<(Bundle, Pin)> {
+        let bundle = Bundle::deserialize(self.record.get("bundle")?).ok()?;
+        let pin = bundle.pin(self.user, &self.device)?;
         let mut signed = b"invid-device-proof-v2\n".to_vec();
-        serde_json::to_writer(&mut signed, &(device, challenge)).ok()?;
-        let proof = fixed::<64>(record["proof"].as_str()?)?;
+        serde_json::to_writer(&mut signed, &(&self.device, &self.challenge)).ok()?;
+        let proof = fixed::<64>(self.record["proof"].as_str()?)?;
         UnparsedPublicKey::new(&ED25519, pin.ed)
             .verify(&signed, &proof)
             .ok()?;
-        if let Some(existing) = self.pins.get(device) {
-            return (existing == &pin).then_some(());
+        Some((bundle, pin))
+    }
+
+    fn save(&self, db: &mut Connection, version: i64) -> Result<(), Box<dyn std::error::Error>> {
+        let (bundle, pin) = self.verified().ok_or("invalid device")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // An external writer may have revoked access or changed server policy.
+        // Refuse further grants until the staged service reloads the snapshot.
+        if !unchanged(&tx, version) || self.deadline <= Instant::now() {
+            return Err("stale policy or challenge".into());
         }
-        if self.added >= 4096 {
-            return None;
+        let user = i64::try_from(self.user)?;
+        if tx
+            .prepare_cached("SELECT 1 FROM bans WHERE member_id=?1")?
+            .exists([user])?
+        {
+            return Err("banned".into());
         }
-        let count = self.counts.entry(user).or_default();
-        if *count >= 10 {
-            return None;
+        let existing = tx
+            .prepare_cached("SELECT user_id,bundle FROM devices WHERE device_id=?1")?
+            .query_row([&self.device], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if let Some((owner, stored)) = existing {
+            let old: Bundle = serde_json::from_str(&stored)?;
+            if owner != user || old.pin(self.user, &self.device).as_ref() != Some(&pin) {
+                return Err("changed device".into());
+            }
+        } else if tx
+            .prepare_cached("SELECT count(*) FROM devices WHERE user_id=?1")?
+            .query_row([user], |row| row.get::<_, i64>(0))?
+            >= 10
+        {
+            return Err("device limit".into());
         }
-        self.pins.insert(device.to_owned(), pin);
-        *count += 1;
-        self.added += 1;
-        Some(())
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        tx.prepare_cached("INSERT INTO members (id,username,avatar,first_seen,last_seen)
+            VALUES (?1,?2,?3,?4,?4) ON CONFLICT(id) DO UPDATE SET
+            username=excluded.username, avatar=excluded.avatar, last_seen=excluded.last_seen,left_server_at=NULL")?
+            .execute(params![user,self.name,self.avatar,now])?;
+        tx.prepare_cached(
+            "INSERT INTO devices(device_id,user_id,bundle,created_at,last_seen)
+            VALUES(?1,?2,?3,?4,?4) ON CONFLICT(device_id) DO UPDATE SET
+            bundle=excluded.bundle,last_seen=excluded.last_seen",
+        )?
+        .execute(params![
+            self.device,
+            user,
+            serde_json::to_string(&bundle)?,
+            now
+        ])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn unchanged(db: &Connection, version: i64) -> bool {
+    db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        .is_ok_and(|v| v == version)
+}
+
+struct Work {
+    request: Option<Registration>,
+    done: oneshot::Sender<bool>,
+}
+
+/// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
+/// block the QUIC accept loop or hold a forwarding lock.
+pub(super) struct Worker(mpsc::Sender<Work>);
+impl Worker {
+    pub fn start(mut db: Connection, version: i64) -> std::io::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<Work>(32);
+        std::thread::Builder::new()
+            .name("voice-db".into())
+            .spawn(move || {
+                while let Some(work) = rx.blocking_recv() {
+                    if work.done.is_closed() {
+                        continue;
+                    }
+                    let ok = match work.request {
+                        Some(request) => request.save(&mut db, version).is_ok(),
+                        None => unchanged(&db, version),
+                    };
+                    let _ = work.done.send(ok);
+                }
+            })?;
+        Ok(Self(tx))
+    }
+    pub fn submit(&self, request: Option<Registration>) -> Option<oneshot::Receiver<bool>> {
+        let (done, rx) = oneshot::channel();
+        self.0.try_send(Work { request, done }).ok()?;
+        Some(rx)
     }
 }

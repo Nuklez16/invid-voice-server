@@ -44,8 +44,17 @@ fn snapshot(
     path: &Path,
     keys: Option<Keys>,
 ) -> Result<(Info, Option<Security>), Box<dyn std::error::Error>> {
-    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    let flags = if keys.is_some() {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let mut conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+    if keys.is_none() {
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+    }
     let tx = conn.transaction()?;
     crate::validate_snapshot(&tx)?;
     let setting = |key: &str| {
@@ -83,16 +92,19 @@ fn snapshot(
             .query_map([], |row| row.get::<_, i64>(0))?
             .map(|id| Ok(u64::try_from(id?)?))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        let version = tx.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        tx.commit()?;
         Some(Security {
-            registry: std::sync::Mutex::new(crate::device::Registry::load(&tx)?),
+            database: crate::device::Worker::start(conn, version)?,
+
             password,
             banned,
             keys,
         })
     } else {
+        tx.commit()?;
         None
     };
-    tx.commit()?;
     Ok((info, security))
 }
 
