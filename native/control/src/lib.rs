@@ -42,6 +42,7 @@ pub mod password;
 pub mod permissions;
 mod schema;
 mod sessions;
+mod status;
 pub mod update;
 
 /// Check the administrator-owned installation and a stopped database copy

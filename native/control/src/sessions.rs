@@ -42,7 +42,7 @@ struct Entry {
     saving: bool,
     deadline: Option<Instant>,
     member: Option<crate::device::Member>,
-    registered_at: Option<Instant>,
+    status: crate::status::State,
     _lease: Lease,
 }
 
@@ -144,13 +144,15 @@ impl Sessions {
                     .map(|devices| {
                         let e = devices
                             .iter()
-                            .max_by_key(|d| d.registered_at)
+                            .max_by_key(|d| d.status.active)
                             .expect("nonempty");
                         let member = e.member.as_ref().expect("registered");
+                        let away=devices.iter().all(|d|d.status.away);
+                        let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
                         json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":null,
-                        "muted":false,"deafened":false,"serverMuted":member.server_muted,
-                        "admin":member.roles.iter().any(|role|role=="admin"),"away":false,
-                        "awayMessage":"","roles":member.roles,"devices":devices.len(),
+                        "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
+                        "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
+                        "awayMessage":message,"roles":member.roles,"devices":devices.len(),
                         "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
                     })
                     .collect();
@@ -310,7 +312,7 @@ impl Sessions {
                 saving: false,
                 deadline: Some(at + Duration::from_secs(30)),
                 member: None,
-                registered_at: None,
+                status: Default::default(),
                 _lease: lease,
             },
         );
@@ -362,7 +364,7 @@ impl Sessions {
             }
             let registered = entries.get_mut(id).expect("current session");
             registered.member = Some(member);
-            registered.registered_at = Some(Instant::now());
+            registered.status.active = Some(Instant::now());
             self.changed.notify_one();
             registered.saving = false;
             registered.deadline = None;
@@ -383,6 +385,27 @@ impl Sessions {
         if entry.deadline.is_some_and(|d| d <= Instant::now()) {
             entries.remove(id);
             return;
+        }
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && let Some(reply) = entry.status.handle(&event["record"])
+        {
+            if reply["ok"] == true && event["record"]["op"] == "voice.state" {
+                self.changed.notify_one();
+            }
+            if self
+                .relay
+                .apply(Command::Deliver {
+                    session: Some(id.into()),
+                    sessions: vec![],
+                    record: reply,
+                    text: false,
+                })
+                .is_ok()
+            {
+                return;
+            }
         }
         if event["event"] == "record"
             && event["text"] == false

@@ -11,6 +11,7 @@ import { tmpdir, networkInterfaces } from "node:os";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { seedSidebar } from "./sidebar.mjs";
+import { exerciseStatus } from "./status.mjs";
 import { Store } from "../../../src/store.ts";
 import { hashPassword } from "../../../src/auth.ts";
 import { makeSelfSigned } from "../../../src/tls.ts";
@@ -165,6 +166,7 @@ try {
       assert.deepEqual(saved.prepare("PRAGMA foreign_key_check").all(), []);
       saved.close();
     }
+    if (process.argv[5]) await exerciseStatus(process.argv[5], pair.cert, login, sidebar);
     const external = new DatabaseSync(db);
     external.prepare("UPDATE settings SET value=? WHERE key='serverPassword'").run(hashPassword("changed"));
     external.close();
