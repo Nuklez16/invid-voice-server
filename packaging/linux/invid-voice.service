@@ -15,6 +15,9 @@ RuntimeDirectoryMode=0750
 ExecStart=/opt/invid-voice/invid-voice
 Restart=on-failure
 RestartSec=5
+# The parent delivers the closing notice via the relay. Only terminate the
+# whole group forcibly if the parent exits or the stop deadline expires.
+KillMode=mixed
 TimeoutStopSec=20
 LimitNOFILE=65536
 

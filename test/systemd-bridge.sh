@@ -97,12 +97,14 @@ systemctl daemon-reload
 systemctl reset-failed
 update
 check 1.0.0
+[[ $(systemctl show "$service" -p KillMode --value) == mixed ]]
 cmp /run/before.crt "$data/tls/self-signed.crt"
 snapshot | cmp - /run/expected
 systemctl is-active --quiet invid-voice-update.timer
 systemctl is-active --quiet invid-voice-update.path
 systemctl restart "$service"
 check 1.0.0
+[[ $(systemctl show "$service" -p KillMode --value) == mixed ]]
 snapshot | cmp - /run/expected
 systemctl stop "$service"
 runuser -u invid-voice -- "$prefix/node/bin/node" "$prefix/app/src/upgrade.ts" data "$data"

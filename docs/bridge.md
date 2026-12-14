@@ -82,3 +82,11 @@ Keep both program trees and all data. Move the candidate aside on its own filesy
 An owner dispatch of Release packages on develop builds the two 1.0.0 archives, verifies their checksums after download and runs the Linux interruption test and Windows Server 2025 service test in separate disposable hosted guests. Each test pins its 0.5.4 input. Only a version tag can reach the separate draft job. The build and installation jobs have read-only repository access. The workflow does not publish an update feed.
 
 The workflow passed actionlint and the inline Windows step passed PowerShell syntax validation. GitHub declined the earlier private package run before starting a runner because of account billing or spending controls. No hosted Windows service result is available. Tray integration still needs the interactive guest test above. Do not assign destructive installer tests to a persistent runner.
+
+### Parent-first stop on Debian
+
+The service now uses `KillMode=mixed`. The launcher replaces itself with the main process, which delivers the closing notice over the child relay before stopping it. Sending SIGTERM to the entire group can kill the relay before the notice goes out. systemd retains forced cleanup of remaining processes and the existing 20 second stop timeout.
+
+On 15 December 2026 the rebuilt Debian archive had SHA-256 `030bf2509c95b5b39f59ad265e84b62bd173473cdb2a146ddf85732f781a7b13`. Comparing regular file contents against the earlier Debian 12 compatible package found only the service unit changed. Use the Debian 12 sysroot for the C compiler as well as the Rust target linker. Using it only at link time reproduced unresolved C23 symbols in AWS-LC.
+
+The signed fixture on both Debian 12 and 13 passed tamper rejection, failed-start rollback, upgrade, restart and data checks. Both guests reported the installed kill mode as mixed before and after restart. The separate SIGKILL installer recovery test passed on this archive. The paired browser test on Linux received the shutdown reason when signalling the main process. That browser test ran separately from the systemd guests.
