@@ -1,0 +1,82 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+# Use only on a disposable, clean Windows x64 guest. The guest is discarded
+# after inspection. Never run against an operator's installed instance.
+param(
+  [Parameter(Mandatory)][string]$LegacyZip,
+  [Parameter(Mandatory)][string]$CandidateZip,
+  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$CandidateSHA256,
+  [Parameter(Mandatory)][ValidateSet('Service', 'Tray')][string]$Mode,
+  [Parameter(Mandatory)][switch]$DisposableGuest
+)
+$ErrorActionPreference = 'Stop'
+if (-not $DisposableGuest -or $env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess) {
+  throw 'An isolated 64-bit Windows guest is required.'
+}
+$program = Join-Path $env:ProgramFiles 'Invid Voice Server'
+$data = Join-Path $env:ProgramData 'InvidVoice'
+$service = 'InvidVoiceServer'
+$account = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($account -eq 'S-1-5-18') { throw 'Use an elevated desktop session.' }
+foreach ($path in @($program, "$program.old", "$program.new", $data, 'HKLM:\SOFTWARE\Invid\Voice Server')) {
+  if (Test-Path -LiteralPath $path) { throw 'Existing installation or staging data detected.' }
+}
+if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+    (Get-ChildItem -LiteralPath $env:ProgramData -Filter 'InvidVoice-before-upgrade-*')) {
+  throw 'Use a clean snapshot.'
+}
+if ((Get-FileHash -LiteralPath $LegacyZip).Hash -ne '73862c398aede7b8c4870866c254e75ba7a88ff53e59e5bc7114ac1d1e9b70a1' -or
+    (Get-FileHash -LiteralPath $CandidateZip).Hash -ne $CandidateSHA256) {
+  throw 'Unexpected input package.'
+}
+$root = Join-Path $env:ProgramFiles ('InvidBridgeTest-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $root | Out-Null
+function Install-BridgeFixture([string]$zip, [string]$version) {
+  $dest = Join-Path $root $version
+  Expand-Archive -LiteralPath $zip -DestinationPath $dest
+  $package = Join-Path $dest "invid-voice-server-$version-win-x64"
+  if ((Get-Content -LiteralPath (Join-Path $package 'VERSION') -Raw).Trim() -ne $version) { throw 'Wrong package version.' }
+  $options = @()
+  if ($version -eq '0.5.4') { $options = @('-Mode', $Mode, '-User', $account) }
+  # Suppress setup codes. The second invocation must infer the installed mode.
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File (Join-Path $package 'install.ps1') @options *> $null
+  if ($LASTEXITCODE -ne 0) { throw "Installation failed for $version." }
+}
+function Assert-BridgeState([string]$version) {
+  $running = $false
+  for ($i = 0; $i -lt 45; $i++) {
+    try {
+      $state = Invoke-RestMethod -Uri 'http://127.0.0.1:9988/api/state' -TimeoutSec 2 -MaximumRedirection 0
+      if ($state.version -eq $version) { $running = $true; break }
+    } catch { Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Milliseconds 500
+  }
+  if (-not $running) { throw 'Panel did not return the expected version.' }
+  $config = Get-Content -LiteralPath (Join-Path $data 'run-mode.json') -Raw | ConvertFrom-Json
+  if ($config.mode -ne $Mode -or $config.userSid -ne $account) { throw 'Installation mode or account changed.' }
+  $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
+  if (($Mode -eq 'Service') -ne ($svc -and $svc.Status -eq 'Running')) { throw 'Unexpected service state.' }
+  if (-not (Get-Process -Name 'invid-relay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $program 'app\bin\invid-relay.exe') })) {
+    throw 'The installed relay did not start.'
+  }
+}
+Install-BridgeFixture $LegacyZip '0.5.4'
+Assert-BridgeState '0.5.4'
+$cert = Join-Path $data 'tls\self-signed.crt'
+$before = (Get-FileHash -LiteralPath $cert).Hash
+Install-BridgeFixture $CandidateZip '1.0.0'
+Assert-BridgeState '1.0.0'
+if ((Get-FileHash -LiteralPath $cert).Hash -ne $before) { throw 'Certificate changed.' }
+$snapshots = @(Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'InvidVoice-before-upgrade-*')
+if ($snapshots.Count -ne 1) { throw 'Expected one pre-upgrade backup.' }
+$backup = $snapshots[0].FullName
+$acl = Get-Acl -LiteralPath $backup
+if (-not $acl.AreAccessRulesProtected) { throw 'Backup inherits permissions.' }
+foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544')) {
+    throw 'Unexpected backup access.'
+  }
+}
+& (Join-Path $program 'node.exe') (Join-Path $program 'app\src\upgrade.ts') data (Join-Path $backup 'data')
+if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
+Write-Output "Bridge install and backup checks passed in $Mode mode."

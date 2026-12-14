@@ -21,12 +21,12 @@ On a failed start the installer attempts to stop the candidate, retain the chang
 
 ## Evidence on Debian 13 x64, 15 December 2026
 
-- TypeScript checks, 139 Node tests, 10 Cargo tests, Clippy and the database fixture passed. The native command `invid-control check-bridge <program-directory> <snapshot.db>` requires matching VERSION and package identity, schema 11, integrity, foreign keys and a server ID. It checks compatibility only. Wiring it into a native installer remains pending.
+- TypeScript checks, 140 Node tests, 10 Cargo tests, Clippy and the database fixture passed. The native command `invid-control check-bridge <program-directory> <snapshot.db>` requires matching VERSION and package identity, schema 11, integrity, foreign keys and a server ID. It checks compatibility only. Wiring it into a native installer remains pending.
 - Built internal TAR.GZ, ZIP and NSIS setup files using the isolated packaging tree `native/target/bridge-build/dist`. The ZIP passed CRC checks and the installer and upgrade sources matched the checkout. No production signatures or manifests were made.
 - In a disposable root-capable environment, run `bash test/bridge-linux.sh <trusted-0.5.4.tar.gz> <trusted-1.0.0.tar.gz>`. The test ran real application and relay binaries on loopback with simulated systemd and account management. It passed a failed start, restoration and retry. The certificate and server ID were retained. A database table and file created during the failed start survived only in the recovery copy.
 - The desktop engine ran 12 encrypted integration tests against each packaged server. This used synthetic voice input. No hardware latency conclusion follows.
 
-Windows service and tray upgrades, power interruption recovery, populated archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
+Windows service and tray upgrades, power interruption recovery, full archive migrations, full native server operation, panel and permissions parity, hardware and 512-client acceptance are outstanding. Follow the [migration ledger](native-migration.md) for the rest of the acceptance gates. After approval deploy compatible server support before desktops at each stage. Require a separate readiness review before advancing the native feed.
 
 ## Bridge measurements
 
@@ -50,3 +50,15 @@ bash test/systemd-bridge.sh ROOTFS VERIFIED_0.5.4_TAR_GZ CANDIDATE_TAR_GZ SIGNED
 The production 0.5.4 updater read a locally supplied signed 1.0.0 feed and package. Only download transport was replaced. No live feed was changed. Both guests rejected a modified package on SHA-256 mismatch. A forced candidate start failure restored the previous program, data and certificate and quarantined writes from the failed start. A clean retry, restart, panel version, relay process, certificate comparison, update path and timer and offline data validation all passed. The candidate SHA-256 was `55b59de7a03806b085615b10d26aadc7ef44955c72c497989e680ce483cf1b24`.
 
 Debian 12 exposed a dependency on GLIBC_2.38 in both the original relay and the first candidate. Restoring 0.5.4 restores that limitation on Debian 12. Its panel still runs. Rebuilding against a Debian 12 sysroot lowered the candidate relay requirement to GLIBC_2.34. Packaging now checks the actual Node and relay ELF requirements with binutils before archiving. Repeat the rehearsal on any newly built release archive. On both systems the 0.5.4 Store populated a member, role, override, channel, sealed message, attachment and channel file. A digest over the corresponding tables, server ID and both file contents matched after rollback, upgrade and restart. Random opaque fixture bytes validate preservation only. Decryption with a returning device and abrupt power loss remain outstanding.
+
+## Returning device and Windows validation
+
+On Debian 13 the desktop Playwright upgrade fixture used the packaged 0.5.4 and 1.0.0 runtimes and the same data directory. Two clients exchanged an encrypted message and picture on 0.5.4. After both closed and the server changed, the recipient reopened the message and image without the sender present. Certificate, server ID and public device bundles matched. See the [desktop reproduction steps](https://github.com/Nuklez16/invid-desktop-app/blob/8e43e53/docs/native/bridge.md). The client retained its existing browser profile. This does not cover GPUI import, rollback after new messages or a production updater download.
+
+Run the following only inside a clean, disposable Windows x64 VM with an interactive desktop and an elevated 64-bit Windows PowerShell 5.1 session. Use a verified 0.5.4 Windows ZIP and the candidate ZIP. Authenticate the candidate digest against the signed update manifest independently before starting. The script checks file hashes but does not authenticate the manifest itself. Isolate the VM from production update feeds and discard the VM after inspection.
+
+```powershell
+.\test\windows-bridge.ps1 -LegacyZip $old -CandidateZip $new -CandidateSHA256 $verifiedDigest -Mode Service -DisposableGuest
+```
+
+Repeat from a clean snapshot with `-Mode Tray`. The second installation must inherit the original mode, user and certificate. Check the panel, service, relay and private backup automatically, then inspect tray interaction, firewall rules, scheduled tasks, mode switching and a restart manually. The scripts parsed under PowerShell 7.7.1 on Linux. No Windows execution is claimed. Private Actions run 49340180372 was refused before starting due to the account billing or spending limit. No self-hosted runner was available in this repository.
