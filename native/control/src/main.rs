@@ -4,6 +4,19 @@ use std::{env, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, db, cert, key] = args.as_slice()
+        && command == "serve-discovery"
+    {
+        return match invid_control::discovery::run(Path::new(db), Path::new(cert), Path::new(key)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!(
+                    "Cannot serve discovery. Check the database snapshot, certificate, key and listener."
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [command, prefix, data] = args.as_slice()
         && command == "check-new-install"
     {
@@ -58,5 +71,6 @@ fn usage() -> ExitCode {
     eprintln!("Usage: invid-control check-database <snapshot.db>");
     eprintln!("       invid-control check-bridge <program directory> <snapshot.db>");
     eprintln!("       invid-control check-new-install <program directory> <data directory>");
+    eprintln!("       invid-control serve-discovery <snapshot.db> <chain.pem> <key.pem>");
     ExitCode::from(2)
 }

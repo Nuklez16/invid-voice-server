@@ -30,3 +30,4 @@ jobs:
           cargo test --manifest-path native/Cargo.toml --locked --workspace
           cargo build --manifest-path native/Cargo.toml --locked -p invid-control
           node native/control/tests/database.mjs native/target/debug/invid-control
+          node native/control/tests/discovery.mjs native/target/debug/invid-control

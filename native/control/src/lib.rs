@@ -9,11 +9,17 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let tx = db.transaction()?;
+    validate_snapshot(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version != 11 {
         return Err("expected voice database schema 11".into());
     }
-    schema::check(&tx)?;
+    schema::check(tx)?;
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" || tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
@@ -24,10 +30,10 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("server identity is missing".into());
     }
-    permissions::read_rules(&tx, &[])?;
-    tx.commit()?;
+    permissions::read_rules(tx, &[])?;
     Ok(())
 }
+pub mod discovery;
 pub mod pass;
 pub mod permissions;
 mod schema;
