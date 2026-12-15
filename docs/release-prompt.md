@@ -1,66 +1,41 @@
-# Release prompt: Invid Voice Server
+# Release checklist for Invid Voice Server 1.1.0
 
-Paste this into Claude Code from `/srv/invid-voice-server` on the release machine, with `$VERSION` filled in. It is how 0.5.2 was released. Everything is built and published on this machine: GitHub Actions doesn't run on this private repo. See [Releasing](../README.md#releasing).
+The [release workflow](../.github/workflows/release.yml) builds one Linux archive, one Windows archive and the Windows setup executable. Its `packages` artifact includes `SHA256SUMS` for all three and `BUILD_COMMIT` for their source. The pinned toolchain builds Linux on Ubuntu 22.04 for Debian 12 and 13. The release machine uses the existing R2 credentials and Ed25519 private key in the protected release environment. The Actions workflow reads the source and packages and runs isolated checks.
 
-````markdown
-# Release Invid Voice Server $VERSION
+## Develop checks
 
-Release server $VERSION from develop. Stop and tell me if any step fails. Don't work around it. Never print the contents of release.env.
+1. Synchronize `package.json`, the npm lock's root entries, both Rust manifests and both workspace package versions in `native/Cargo.lock`. Check the regular CI results for the exact candidate commit.
+2. Run `gh workflow run release.yml --ref develop` and wait for **Release packages** to succeed. Record its run ID as `build_run`.
+3. Run `gh workflow run release.yml --ref develop -f candidate_run="$build_run"`. This installs the published 1.0.0 bridge, provokes a native installation failure and checks recovery, then upgrades with the unchanged candidate archive. It exercises systemd on Debian 12 and 13, Service mode on Windows Server 2022 and 2025, and Tray mode on Server 2025. Require every result before proposing a merge.
+4. To rerun the bridge rehearsal independently of the native packages, dispatch on `develop` with `recheck_bridge=true`. The workflow uses the published 1.0.0 assets and their pinned checksums.
 
-Servers on 0.5.2 or later install every published version on their own within about 6 hours. A publish reaches every live server, so the tests must pass first.
+## Approved master artifact and signed rehearsal
 
-## 1. Preflight
-- On develop, the working tree is clean and matches origin/develop.
-- `/root/.config/invid/release.env` is mode 600 and has R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and INVID_SERVER_UPDATE_KEY set. Check that each is set without showing the values.
-- `export PATH=/tmp/invid-v2/tools/bin:$PATH`. It holds the Rust toolchain with the Windows target. mingw-w64 and nasm come from apt.
-- Read the commits since the last tag for the notes.
+1. After the approved merge, require regular CI to pass and dispatch Release packages on `master`. Record its run ID as `master_run`. Download `packages` into a new directory supplied as `artifacts` below. Check `BUILD_COMMIT` against the approved master commit.
+2. Run the read-only preflight. It verifies the three local hashes, signing key and current public feeds against authenticated R2.
 
-## 2. Bump the version (4 places, nothing else)
-- package.json
-- package-lock.json (2 places: the root and packages[""])
-- native/Cargo.toml
-- native/Cargo.lock (the invid-relay entry)
+   ```sh
+   node packaging/publish.ts --artifacts "$artifacts" --preflight
+   ```
 
-## 3. Test
-- `npm run typecheck` and `npm test`: everything must pass.
+3. After approval, sign the package metadata locally into a new file supplied as `fixture`. The signed envelope describes the official package URLs, byte lengths and SHA-256 digests.
 
-## 4. Commit, merge and tag
-Every commit message ends in `[skip ci]`.
-- On develop, commit "Release $VERSION: <one-line summary> [skip ci]".
-- On master, run `git merge --no-ff develop -m "Merge server $VERSION [skip ci]"`. Check that `git diff master develop` is empty.
-- `git tag -a v$VERSION -m "Invid Voice Server $VERSION"`, then push master, develop and the tag.
+   ```sh
+   node packaging/publish.ts --artifacts "$artifacts" --fixture "$fixture"
+   jq -n --arg candidate_run "$master_run" --rawfile signed_fixture "$fixture" \
+     '{candidate_run: $candidate_run, signed_fixture: $signed_fixture}' |
+     gh workflow run release.yml --ref master --json
+   ```
 
-## 5. Build
-- Remove the old packages from dist/, then `npm run package`.
-- Unpack both packages into /var/tmp and check:
-  - VERSION is $VERSION;
-  - the Linux package has the invid-voice-update service, timer and path units;
-  - the Windows package has update.ps1 and tray/tray.ps1;
-  - the relay is x86-64 ELF in the Linux package and PE32+ in the Windows package.
+4. Require all five signed jobs. They verify the original bridge packages and candidate digests, keep the installed 1.0.0 updater intact, and use only a loopback TLS server inside the guests. They require rejection of a changed archive, preservation of the previous service after an installer failure and a successful installation of the reviewed signed bytes. Check the certificate, database, application records, private recovery copies, installed executable and service configuration. The fixture's detached signature and metadata can appear in the public Actions run. Keep the private key and release environment on the release machine.
 
-## 6. Notes
-Write the release notes with these sections:
-- which Invid Desktop versions it works with;
-- **What's new**;
-- **Security**: the hybrid post-quantum MLS suite comes from pinned release-candidate libraries and has **not had an independent cryptographic audit**. Server passwords and bans decide who can join, and devices are trusted on first use;
-- anything not yet tried on Windows;
-- **Updating**, with the install table from the README.
+## Approved promotion
 
-## 7. Publish
-`npm run publish:update -- --github --notes <notes file>`. This:
-- uploads both packages to voice-server/$VERSION/ on R2 and reads them back;
-- signs and replaces voice-server/latest.json;
-- creates the GitHub release with SHA256SUMS.
+1. Check that the approved `v1.1.0` tag points to the same `BUILD_COMMIT`. Supply the signed envelope from the successful rehearsal and the approved release notes. The publisher can update a matching incomplete GitHub draft and refuses any differing assets. It verifies the public package bytes before making `stable-v1.json` serve the new release.
 
-## 8. Verify
-- Fetch https://updates.invid.au/voice-server/latest.json. Verify it with `readFeed(text, publicKey())` from src/updater.ts.
-- Download both packages from the feed. Check each against the feed's size and sha256, and against dist/.
-- With `decide()`, a server on $VERSION must answer "current", and one on the previous version must answer "install".
-- `gh release download v$VERSION` and `sha256sum -c SHA256SUMS`.
+   ```sh
+   node packaging/publish.ts --artifacts "$artifacts" --signed "$fixture" --github --notes "$notes" --preflight
+   node packaging/publish.ts --artifacts "$artifacts" --signed "$fixture" --github --notes "$notes"
+   ```
 
-## 9. Report
-Give me:
-- the release URL;
-- what the feed serves;
-- what still needs a check on a real Windows or Linux server.
-````
+2. Verify the GitHub release assets against `SHA256SUMS`. Confirm the signed public `stable-v1.json` serves the reviewed version and packages, and `latest.json` still serves the original signed 1.0.0 bridge. Record the commits, run URLs and artifact hashes alongside the release evidence.

@@ -57,7 +57,7 @@ npm run package              # dist/*.tar.gz and dist/*.zip
 
 ## Releasing
 
-Releases are built and published from a release machine, not GitHub Actions. Building the Windows package on Linux needs `gcc-mingw-w64-x86-64`, `nasm` and Rust's `x86_64-pc-windows-gnu` target. Publishing needs the AWS CLI and a release env file, by default `/root/.config/invid/release.env` (set `INVID_RELEASE_ENV` to use another), readable only by its owner:
+The Release packages workflow builds the native packages for review. Promotion runs on the release machine. See the [release checklist](docs/release-prompt.md) for the package and upgrade checks. The local publisher uses the AWS CLI and a release env file at `/root/.config/invid/release.env` by default. Set `INVID_RELEASE_ENV` to use another file and keep it readable only by its owner.
 
 | Name | Value |
 | --- | --- |
@@ -67,14 +67,7 @@ Releases are built and published from a release machine, not GitHub Actions. Bui
 
 Keep a backup of the signing key. Installed servers accept only updates it signs, and its public half is `UPDATE_PUBLIC_KEY` in `src/updater.ts`.
 
-```sh
-# after bumping the version and tagging v<version>
-npm ci && npm run typecheck && npm test
-npm run package
-npm run publish:update -- --github --notes notes.md   # R2 feed, then the GitHub release
-```
-
-`publish:update` uploads both packages to `voice-server/<version>/` and reads them back, then signs and replaces `voice-server/latest.json`, which servers check every 6 hours (see [Automatic updates](docs/operating.md#automatic-updates)). It refuses a version that isn't newer than the published one. `release.yml` still builds the same packages when Actions can run.
+`publish:update` verifies the reviewed artifact and signed envelope before uploading. It verifies each package through the public origin before publishing the GitHub release and promoting `voice-server/stable-v1.json`. The publisher verifies that `voice-server/latest.json` still serves the same signed 1.0.0 bridge. See [Automatic updates](docs/operating.md#automatic-updates).
 
 To connect without Invid.au, point the server at a key you control: `node src/main.ts --data ./.data --keys ./my-keys.json`, where the file is a JWKS like the one `test/helpers.ts` writes.
 
