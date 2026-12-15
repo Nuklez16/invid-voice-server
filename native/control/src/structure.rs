@@ -748,12 +748,6 @@ fn channel_op(
         }
         "channel.delete" => {
             let gone = channel(tx, &record["channelId"])?;
-            if gone.kind == "thread" {
-                return Err((
-                    "unavailable",
-                    "Threads can't be deleted on this server yet.".into(),
-                ));
-            }
             if gone.default {
                 return Err((
                     "invalid",

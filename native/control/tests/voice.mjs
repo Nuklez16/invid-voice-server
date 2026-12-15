@@ -631,10 +631,19 @@ try {
   assert.deepEqual([gone.id, gone.sealed, gone.mentions, gone.reactions, gone.replyTo], [sent.id, null, null, [], null]);
   assert.equal((await ben.ask({ op: "text.edit", messageId: sent.id, sealed: seal(ben, chat.generation) })).error, "not_found");
   assert.equal((await ana.ask({ op: "text.history", channelId: studio.id })).messages[1].replyTo.deleted, true);
+  // A thread goes with a message's summary of it; whoever only reads it cannot remove it.
+  const loose = (await back.ask({ op: "thread.create", channelId: studio.id, name: "Loose", messageId: reply.id })).thread;
+  await ana.next(r => r.event === "message.updated" && r.message.thread?.id === loose.id);
+  assert.equal((await back.ask({ op: "channel.delete", channelId: loose.id })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "channel.delete", channelId: loose.id })).ok, true);
+  assert.deepEqual(await back.next(r => r.event === "thread.deleted"), { event: "thread.deleted", threadId: loose.id, parentId: studio.id });
+  await back.next(r => r.event === "message.updated" && r.message.id === reply.id && r.message.thread === null);
+  assert.equal((await back.ask({ op: "text.prepare", channelId: loose.id })).error, "forbidden");
   // Channel changes are rationed for each person, allowed or not.
   const hurried = [];
   for (let i = 0; i < 12; i += 1) hurried.push((await back.ask({ op: "channel.create", name: "Flood" }, true)).error);
-  assert(hurried.slice(0, 10).every(error => error === "forbidden") && hurried[11] === "slow_down", JSON.stringify(hurried));
+  // One was already spent on the thread above.
+  assert(hurried.slice(0, 9).every(error => error === "forbidden") && hurried[11] === "slow_down", JSON.stringify(hurried));
   // A newcomer changes who reads the channel: the old group ends and a message sealed for it is refused.
   const ivy = await connect(11, "ivy");
   await ben.next(r => r.event === "text.expired" && r.generation === chat.generation && r.channelId === studio.id);
@@ -721,6 +730,7 @@ try {
       ["ana|member.roles|ben: Mods", "ana|member.roles|ben: none", "ana|member.roles|cal: Admin"]);
     assert.equal(all.filter(entry => entry.includes("|channel.permissions|Lobby: ")).length, 3);
     const log = all.filter(entry => /\|member\.(mute|unmute|move|timeout|kick|ban)\|/.test(entry));
+    assert.deepEqual(all.filter(entry => entry.includes("|thread.delete|")), ["ana|thread.delete|Loose"]);
     assert.deepEqual(all.filter(entry => entry.includes("|message.delete|")), [`ana|message.delete|ben in ${studio.id}`]);
     assert.deepEqual(log, ["anti-spam|member.timeout|ivy: 5 minutes", "ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
       "ana|member.timeout|ben: 5 minutes", "ana|member.kick|cal: round is over", "ana|member.ban|ben: spam"]);

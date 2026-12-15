@@ -1435,6 +1435,70 @@ impl Work<'_, '_> {
     }
 }
 
+/// `channel.delete` for a thread: someone who manages its text, or the
+/// server's channels, removes it with what it kept. False for any other
+/// channel, which is not this module's to delete.
+pub(super) fn delete_thread(
+    tx: &Transaction<'_>,
+    request: &Request,
+    out: &mut Applied,
+) -> Result<bool, Refused> {
+    let id = i64::try_from(request.actor).map_err(failed)?;
+    let found = match request.record["channelId"].as_str() {
+        Some(id) => channel(tx, id)?,
+        None => None,
+    };
+    let Some(gone) = found.filter(|found| found.kind == "thread") else {
+        return Ok(false);
+    };
+    let mut access = read_access(tx, id).map_err(failed)?;
+    let grants = access.channel(&gone.id);
+    let moderates = grants.is_some_and(|grants| {
+        grants.contains(Permission::View) && grants.contains(Permission::ManageText)
+    });
+    if !moderates && !access.server().contains(Permission::ManageChannels) {
+        return Err(("forbidden", "You don't have permission to do that.".into()));
+    }
+    for table in ["files", "attachments"] {
+        let stored: Vec<String> = tx
+            .prepare(&format!("SELECT id FROM {table} WHERE channel_id=?1"))
+            .and_then(|mut s| s.query_map([&gone.id], |r| r.get(0))?.collect())
+            .map_err(failed)?;
+        out.remove.extend(stored);
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE channel_id=?1"),
+            [&gone.id],
+        )
+        .map_err(failed)?;
+    }
+    tx.execute(
+        "DELETE FROM channels WHERE id=?1 AND kind='thread'",
+        [&gone.id],
+    )
+    .map_err(failed)?;
+    tx.execute(
+        "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,'thread.delete',?3)",
+        params![now(), request.actor_name, gone.name],
+    )
+    .map_err(failed)?;
+    if let Some(parent) = &gone.parent {
+        out.viewers.push((
+            parent.clone(),
+            json!({"event":"thread.deleted","threadId":gone.id,"parentId":parent}),
+        ));
+        if let Some(origin) = gone.origin
+            && let Some(found) = rows(tx, "WHERE g.id=?1", &[&origin])?.into_iter().next()
+        {
+            let updated = messages(tx, vec![found])?.remove(0);
+            out.viewers.push((
+                parent.clone(),
+                json!({"event":"message.updated","message":updated}),
+            ));
+        }
+    }
+    Ok(true)
+}
+
 /// One emoji character with its modifiers and joiners.
 fn standard_emoji(text: &str) -> bool {
     let all: Vec<char> = text.chars().collect();

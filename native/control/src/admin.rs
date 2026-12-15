@@ -646,6 +646,7 @@ pub(super) fn apply(
             out.rekey = Some(None);
         }
         "device.remove" => crate::keys::apply(tx, &actor, request, &mut out)?,
+        "channel.delete" if crate::messages::delete_thread(tx, request, &mut out)? => {}
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     if out.rekey.is_none() && !before.is_empty() {
