@@ -1,9 +1,9 @@
 // Two devices join a voice channel on the native control plane, agree a
 // group through it and exchange media through the relay it opens for them.
-//   node voice.mjs <invid-control> <peer>
+//   node voice.mjs <invid-control> <peer> [desktop voice_probe]
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { sign } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { sign, X509Certificate } from "node:crypto";
 import { request } from "node:https";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -15,7 +15,7 @@ import { Store } from "../../../src/store.ts";
 import { makeSelfSigned } from "../../../src/tls.ts";
 import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
 
-const [, , program, peer] = process.argv;
+const [, , program, peer, probe] = process.argv;
 const dir = mkdtempSync(join(tmpdir(), "invid-voice-"));
 const issuer = makeIssuer();
 const clients = [];
@@ -28,6 +28,7 @@ try {
   const small = store.createChannel({ name: "Duo", kind: "voice", userLimit: 1 });
   const locked = store.createChannel({ name: "Staff", kind: "voice" });
   store.setOverride(locked.id, "everyone", [], ["voice.connect"]);
+  const studio = store.createChannel({ name: "Studio", kind: "voice" });
   const hidden = store.createChannel({ name: "Hidden", kind: "voice" });
   store.setOverride(hidden.id, "everyone", [], ["channel.view"]);
   store.close();
@@ -211,6 +212,16 @@ try {
   const wait = await ben.ask({ op: "channel.join", channelId: lobby.id });
   assert.equal(wait.error, "busy");
   assert(wait.retryAfter > 0 && wait.retryAfter <= 30);
+  // Two native desktop cores with protected identities and real MLS, when
+  // the sibling voice_probe is given. Needs a disposable Secret Service.
+  if (probe) {
+    const result = spawnSync(probe, { input: JSON.stringify({ port, server, channel: studio.id,
+      pin: new X509Certificate(pair.cert).fingerprint256,
+      clients: [11, 12].map(id => ({ account: id, pass: issuer.pass(server, { id, name: `probe${id}` }) })) }),
+      timeout: 120000, encoding: "utf8", stdio: ["pipe", "pipe", "inherit"] });
+    assert.equal(result.stdout.trim(), "Secured");
+    console.log("Two native clients secured voice through the native server");
+  }
   console.log("Native voice room checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

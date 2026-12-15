@@ -291,6 +291,10 @@ impl Sessions {
         let Some(entry) = entries.remove(id) else {
             return;
         };
+        // One announcement for each registered device that goes.
+        if entry.member.is_some() {
+            self.changed.notify_one();
+        }
         if let Some(channel) = entry.channel.clone() {
             if keep_seat {
                 self.voice
@@ -301,9 +305,6 @@ impl Sessions {
             }
             drop(entry); // Revokes the relay peer before the roster changes.
             self.refresh(entries);
-        }
-        if keep_seat {
-            self.changed.notify_one();
         }
     }
 
@@ -866,9 +867,6 @@ impl Sessions {
             Some("stats") if entry.joined => return,
             // Never accept a room operation before registered device proof.
             _ => {}
-        }
-        if entry.member.is_some() {
-            self.changed.notify_one();
         }
         // The connection ended or broke the protocol. Its place in a
         // channel is kept for a while in case it dropped.
