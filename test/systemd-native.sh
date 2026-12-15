@@ -33,7 +33,8 @@ if [[ -f /fixtures/fixture.json ]]; then
   signed=yes
   cp /fixtures/{server.pem,server.key} "$work"
   printf '127.0.0.1 updates.invid.au\n' >> /etc/hosts
-  [[ $(getent ahostsv4 updates.invid.au | cut -d " " -f 1 | sort -u) == 127.0.0.1 ]]
+  # Use the same family-neutral lookup as Node in this loopback-only guest.
+  [[ $(getent ahosts updates.invid.au | awk '{print $1}' | sort -u) == 127.0.0.1 ]]
   python3 /fixtures/feed.py /fixtures/invid-voice-server-1.1.0-linux-x64.tar.gz /fixtures/fixture.json &
   for i in {1..100}; do
     [[ ! -f ready ]] || break
@@ -54,6 +55,10 @@ mkdir /run/bridge
 (tar xzf /fixtures/invid-voice-server-1.0.0-linux-x64.tar.gz -C /run/bridge --strip-components=1 && bash /run/bridge/install.sh) >/run/bridge-install.log
 install -m 755 "$prefix/node/bin/node" /run/fixture-node
 if [[ $signed == yes ]]; then
+  NODE_EXTRA_CA_CERTS=/fixtures/server.pem /run/fixture-node --input-type=module -e '
+    const response = await fetch("https://updates.invid.au/", { redirect: "error", signal: AbortSignal.timeout(5000) });
+    if (response.status !== 404) throw Error(`Unexpected fixture response ${response.status}`);
+  '
   mkdir -p "/run/systemd/system/$updater.d"
   cat >"/run/systemd/system/$updater.d/fixture.conf" <<'UNIT'
 [Service]
@@ -90,7 +95,7 @@ check 1.0.0
 if [[ $signed == yes ]]; then
   if systemctl start "$updater"; then exit 1; fi
   check 1.0.0
-  test -f requested-feed && test -f corrupt
+  [[ -f requested-feed && -f corrupt ]]
   /run/fixture-node -e 'const {message} = require(process.argv[1]); if (!message.includes("does not match the SHA-256")) throw Error(message)' "$data/update-status.json"
   echo 'NATIVE_TEST tampered package refused' >>/result
 fi
@@ -140,12 +145,13 @@ systemctl reset-failed
 if [[ $signed == yes ]]; then
   systemctl start "$path"
   request
-  check 1.1.0
-  for i in {1..60}; do
+  # The path unit runs asynchronously. Check the final updater status before checking readiness.
+  for i in {1..240}; do
     if grep -Eq '"state"[[:space:]]*:[[:space:]]*"done"' "$data/update-status.json"; then break; fi
-    sleep .2
+    sleep .25
   done
   /run/fixture-node -e 'const {state, target} = require(process.argv[1]); if (state !== "done" || target !== "1.1.0") throw Error(`${state} ${target}`)' "$data/update-status.json"
+  check 1.1.0
 else
   bash /run/candidate/install.sh
   check 1.1.0
