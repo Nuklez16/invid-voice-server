@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../../../src/store.ts";
 
+const { version } = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
 const dir = mkdtempSync(join(tmpdir(), "invid-discovery-"));
 const db = join(dir, "voice.db");
 const cert = join(dir, "chain.pem");
@@ -46,7 +47,7 @@ try {
   const res = await call();
   assert.equal(res.status, 200);
   assert.deepEqual(JSON.parse(res.body), { protocol: 2, serverId, name: "Local test",
-    passwordRequired: true, online: 0, maxUsers: 96, version: "1.1.0-dev", features: [] });
+    passwordRequired: true, online: 0, maxUsers: 96, version, features: [] });
   assert.equal(res.headers["cache-control"], "no-store");
   assert.equal((await call({ method: "OPTIONS" })).status, 204);
   assert.equal((await call({ method: "POST", path: "/api/session" })).status, 404);
