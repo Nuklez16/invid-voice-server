@@ -3,7 +3,7 @@ name: Release packages
 # Builds packages for review. The release machine promotes the verified bytes.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v1.1.0"]
   workflow_dispatch:
     inputs:
       test_setup:
@@ -175,6 +175,7 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   native-upgrade:
+    name: native-upgrade (${{ matrix.os }}, ${{ matrix.mode }})
     needs: native-inputs
     permissions:
       actions: read

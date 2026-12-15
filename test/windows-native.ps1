@@ -62,7 +62,8 @@ function Assert-Running([string]$version, [string]$currentMode = $Mode) {
   $config = Get-Content -LiteralPath (Join-Path $program 'run-mode.json') -Raw | ConvertFrom-Json
   $svc = Get-Service -Name $service -ErrorAction SilentlyContinue
   if ($config.mode -ne $currentMode -or $config.userSid -ne $account -or
-      (($currentMode -eq 'Service') -ne [bool]($svc -and $svc.Status -eq 'Running'))) {
+      ($currentMode -eq 'Service' -and (!$svc -or $svc.Status -ne 'Running')) -or
+      ($currentMode -eq 'Tray' -and $svc)) {
     throw 'Service or tray mode or its user changed.'
   }
   $name = if ($version -eq '1.0.0') { 'app\bin\invid-relay' } else { 'invid-voice' }
@@ -161,21 +162,19 @@ if ($Mode -eq 'Service') {
     Assert-Data
   }
 }
-if (!$Feed) {
-  $setupPath = (Resolve-Path -LiteralPath $Setup).Path
-  function Invoke-Setup {
-    $attempt = Start-Process -FilePath $setupPath -ArgumentList '/S' -PassThru
-    if (!$attempt.WaitForExit(300000)) { throw 'Silent setup did not exit.' }
-    return $attempt.ExitCode
-  }
-  $null = New-Item -Path "$program.new" -ItemType Directory
-  if ((Invoke-Setup) -ne 1) { throw 'Silent setup did not report a staging conflict.' }
-  Assert-Running '1.1.0'
-  Assert-Data
-  [IO.Directory]::Delete("$program.new")
-  if ((Invoke-Setup) -ne 0) { throw 'Silent setup could not reinstall the native package.' }
-  Assert-Running '1.1.0'
-  Assert-Data
-  Write-Output 'Silent setup reported the staging conflict and reinstalled the native package.'
+$setupPath = (Resolve-Path -LiteralPath $Setup).Path
+function Invoke-Setup {
+  $attempt = Start-Process -FilePath $setupPath -ArgumentList '/S' -PassThru
+  if (!$attempt.WaitForExit(300000)) { throw 'Silent setup did not exit.' }
+  return $attempt.ExitCode
 }
+$null = New-Item -Path "$program.new" -ItemType Directory
+if ((Invoke-Setup) -ne 1) { throw 'Silent setup did not report a staging conflict.' }
+Assert-Running '1.1.0'
+Assert-Data
+[IO.Directory]::Delete("$program.new")
+if ((Invoke-Setup) -ne 0) { throw 'Silent setup could not reinstall the native package.' }
+Assert-Running '1.1.0'
+Assert-Data
+Write-Output 'Silent setup reported the staging conflict and reinstalled the native package.'
 Write-Output "Native upgrade, private snapshots and recovery passed in $Mode mode."

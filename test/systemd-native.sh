@@ -151,7 +151,10 @@ else
   check 1.1.0
 fi
 [[ ! -e $prefix/node && ! -e $prefix/app && ! -e $prefix.old && ! -e $prefix.new ]]
-systemctl is-active --quiet "$timer" "$path"
+for unit in "$timer" "$path"; do
+  systemctl is-enabled --quiet "$unit"
+  systemctl is-active --quiet "$unit"
+done
 [[ $(systemctl show "$service" -p KillMode --value) == mixed ]]
 systemctl restart "$service"
 check 1.1.0
