@@ -1,5 +1,0 @@
-#!/bin/sh
-# Runs the server or one of its commands (setup-code, privilege-key,
-# reset-panel-password, service ...) with the bundled Node runtime.
-here="$(dirname "$(readlink -f "$0")")"
-exec "$here/node/bin/node" "$here/app/src/main.ts" "$@"

@@ -1,0 +1,56 @@
+#!/bin/sh
+# A stand-in for systemctl in the installer rehearsal (rehearse.sh): it runs
+# the unit's ExecStart as its User with its Environment, and answers the few
+# questions install.sh and uninstall.sh ask. Not systemd: no sandboxing, no
+# restarts, no timers.
+state=/run/fake-systemd
+mkdir -p "$state"
+unit_file=/etc/systemd/system/invid-voice.service
+pid() { cat "$state/pid" 2>/dev/null || echo 0; }
+alive() { [ "$(pid)" != 0 ] && kill -0 "$(pid)" 2>/dev/null; }
+stop() {
+  if alive; then
+    kill -TERM "$(pid)"
+    n=0
+    while alive; do
+      n=$((n+1)); [ "$n" -lt 200 ] || { kill -KILL "$(pid)"; break; }
+      sleep 0.1
+    done
+  fi
+  rm -f "$state/pid"
+}
+start() {
+  alive && return 0
+  [ -f "$unit_file" ] || { echo "Unit invid-voice.service not found." >&2; exit 5; }
+  user=$(sed -n 's/^User=//p' "$unit_file")
+  program=$(sed -n 's/^ExecStart=//p' "$unit_file")
+  rm -rf /run/invid-voice
+  install -d -m 0750 -o "$user" -g "$user" /run/invid-voice
+  # systemd starts the service itself; here it must not inherit the
+  # installer's lock (descriptor 9).
+  # shellcheck disable=SC2046
+  setsid setpriv --reuid "$user" --regid "$user" --init-groups \
+    env $(sed -n 's/^Environment=//p' "$unit_file") RUNTIME_DIRECTORY=/run/invid-voice \
+    $program >>"$state/journal" 2>&1 9>&- &
+  echo $! > "$state/pid"
+}
+verb=$1; shift
+case "$verb" in
+  daemon-reload) ;;
+  enable|disable)
+    now=no
+    for arg in "$@"; do
+      case "$arg" in
+        -q) ;;
+        --now) now=yes ;;
+        *) name=${arg%.service}
+           if [ "$verb" = enable ]; then touch "$state/enabled-$name"; else rm -f "$state/enabled-$name"; fi
+           if [ "$now" = yes ] && [ "$name" = invid-voice ]; then stop; fi ;;
+      esac
+    done ;;
+  start) for arg in "$@"; do [ "${arg%.service}" != invid-voice ] || start; done ;;
+  stop) for arg in "$@"; do [ "${arg%.service}" != invid-voice ] || stop; done ;;
+  is-active) alive ;;
+  show) if alive; then pid; else echo 0; fi ;;
+  *) echo "fake systemctl: unknown verb $verb" >&2; exit 1 ;;
+esac

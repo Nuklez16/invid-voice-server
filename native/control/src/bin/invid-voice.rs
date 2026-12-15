@@ -27,6 +27,10 @@ const HELP: &str = "Invid Voice Server
   reset-panel-password   forget the panel password and print a new setup code
   settings               print the settings
   set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)
+  service status [--json]
+                         how the server is run and whether it is running
+  service start|stop|restart|enable|disable
+                         root: the systemd unit
   update check           say whether a newer version is published
   update run [--install] root: install a newer version if one is due
                          (--install: even with automatic updates off)";
@@ -141,6 +145,7 @@ fn main() -> ExitCode {
         .filter(|keys| !keys.is_empty());
     let mut positional: Vec<String> = Vec::new();
     let mut install = false;
+    let mut json = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -159,6 +164,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--install" => install = true,
+            "--json" => json = true,
             "--data" | "--keys" => {
                 let Some(value) = inline.or_else(|| args.next()) else {
                     eprintln!("{name} needs a value.");
@@ -178,6 +184,13 @@ fn main() -> ExitCode {
     }
     let data = data.unwrap_or_else(runtime::default_data_dir);
     let data = std::path::absolute(&data).unwrap_or(data);
+    // The installer's checks; they take no data folder of their own.
+    if positional.first().map(String::as_str) == Some("upgrade") {
+        return ExitCode::from(invid_control::upgrade::command(&positional[1..]));
+    }
+    if positional.first().map(String::as_str) == Some("service") {
+        return ExitCode::from(invid_control::service::command(&positional[1..], json));
+    }
     if positional.first().map(String::as_str) == Some("update") {
         return update(&data, &positional[1..], install);
     }

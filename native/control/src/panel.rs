@@ -26,6 +26,10 @@ use tokio_rustls::TlsAcceptor;
 const SESSION_TTL_MS: i64 = 12 * 3_600_000;
 const COOKIE: &str = "invid_voice_panel";
 /// The name the panel's changes are recorded under.
+async fn service_info() -> Value {
+    (tokio::task::spawn_blocking(crate::service::info).await).unwrap_or(Value::Null)
+}
+
 pub(crate) const ACTOR: &str = "panel";
 const CONTENT_POLICY: &str = "default-src 'self'; img-src 'self' data: https://invid.au; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 /// Failed sign-ins allowed from one address in ten minutes.
@@ -497,6 +501,50 @@ impl Panel {
                     .await?;
                 self.restart.notify_one();
                 Ok(ok(json!({})))
+            }
+            // How the server is run. Reading systemd's state blocks briefly.
+            (&Method::GET, "/service") => Ok(send(StatusCode::OK, &service_info().await)),
+            (&Method::POST, "/service/mode") => match body.get("mode").and_then(Value::as_str) {
+                Some("service" | "tray") => Err(Refusal(
+                    StatusCode::CONFLICT,
+                    "invalid",
+                    "This server cannot switch to that mode from here.".into(),
+                )),
+                _ => Err(invalid("Unknown mode.")),
+            },
+            (&Method::POST, "/service/boot") => {
+                let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Err(invalid("enabled is true or false."));
+                };
+                let changed =
+                    tokio::task::spawn_blocking(move || crate::service::set_start_at_boot(enabled))
+                        .await;
+                match changed {
+                    Ok(Ok(())) => {}
+                    Ok(Err((status, message))) => {
+                        let status = StatusCode::from_u16(status)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        return Err(Refusal(status, "invalid", message));
+                    }
+                    Err(_) => {
+                        return Err(Refusal(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "invalid",
+                            "The service could not be changed.".into(),
+                        ));
+                    }
+                }
+                self.with(move |db| {
+                    store::audit(
+                        db,
+                        ACTOR,
+                        "service.boot",
+                        if enabled { "on" } else { "off" },
+                    )
+                    .map_err(broken)
+                })
+                .await?;
+                Ok(ok(json!({"service": service_info().await})))
             }
             // Updates: the status the privileged side wrote, and the operator's requests.
             (&Method::GET, "/update") => {

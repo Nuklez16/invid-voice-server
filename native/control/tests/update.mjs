@@ -172,6 +172,15 @@ try {
       [current, false, true, "current", { available: false, reason: "Updates install only on a server installed from a release package." }]);
     assert.deepEqual(await api("POST", "/update", { action: "check" }).then(r => [r.status, r.error, r.message]), [409, "invalid", shown.checkNow.reason]);
   });
+  // How the server is run: here by hand, with no systemd unit installed.
+  await panel(program, async api => {
+    const shown = await api("GET", "/service");
+    assert.deepEqual([shown.platform, shown.running, shown.packaged, shown.service.installed, shown.boot, shown.switchTo], ["linux", "manual", false, false, null, null]);
+    assert.deepEqual(await api("POST", "/service/boot", { enabled: true }).then(r => [r.status, r.message]), [409, "The systemd unit invid-voice is not installed."]);
+    assert.deepEqual(await api("POST", "/service/boot", { enabled: "yes" }).then(r => [r.status, r.message]), [400, "enabled is true or false."]);
+    assert.deepEqual(await api("POST", "/service/mode", { mode: "tray" }).then(r => [r.status, r.message]), [409, "This server cannot switch to that mode from here."]);
+    assert.deepEqual(await api("POST", "/service/mode", { mode: "loud" }).then(r => [r.status, r.message]), [400, "Unknown mode."]);
+  });
   await panel(join(prefix, "invid-voice"), async api => {
     assert.deepEqual(await api("GET", "/update").then(r => [r.packaged, r.checkNow]), [true, { available: true, reason: "" }]);
     assert.deepEqual(await api("POST", "/update", { action: "later" }).then(r => [r.status, r.message]), [400, "action is check or install."]);
@@ -192,7 +201,7 @@ try {
     const audit = (await api("GET", "/audit")).entries.map(e => e.action);
     assert(audit.includes("update.check") && audit.includes("update.install"));
   });
-  console.log("Signed updates were checked, refused when wrong, installed when right, and shown in the panel");
+  console.log("Signed updates were checked, refused when wrong, installed when right, and shown in the panel with the service state");
 } finally {
   if (child && child.exitCode === null) child.kill("SIGKILL");
   server.close();

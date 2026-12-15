@@ -244,7 +244,7 @@ Channel and category changes are rationed for each person (ten at once, one more
 
 Evidence: unit tests for the group manager (agreement, departure, two stalls), emoji and mention parsing; `control/tests/voice.mjs` drives five devices through a channel's text group and then each request and refusal above, a thread with its own group, a newcomer expiring the group, the anti-spam time-out and the change ration. The desktop probes still pass against this server. The test peer uses placeholder bytes for MLS and ciphertext; no native client sends text yet.
 
-Still outstanding: the history device, and the `emojis` and `limits` the 1.0.0 `hello` carries.
+Still outstanding: the history device, and the `limits` the 1.0.0 `hello` carries (`emojis` are now sent at registration).
 
 ### Files and attachments
 
@@ -252,7 +252,7 @@ Still outstanding: the history device, and the `emojis` and `limits` the 1.0.0 `
 
 Evidence: `control/tests/voice.mjs` uploads, lists, fetches and deletes a file with and without a sealed record, sends and fetches an attachment whole, by ranges and by `HEAD`, checks each refusal and status code, that another member cannot claim an attachment, and that stored bytes go when the record does. Unit tests cover file names and percent-coding.
 
-Still outstanding: adding and removing custom emoji and category icons (panel work); an upload that is cut short or overruns is handled but not yet exercised by a test; at most 64 HTTPS connections are served at once, transfers included; the sweep does not run while nobody is connected.
+Still outstanding: an upload that is cut short or overruns is handled but not yet exercised by a test; at most 64 HTTPS connections are served at once, transfers included; the sweep does not run while nobody is connected.
 
 ### Connection quality
 
@@ -275,7 +275,13 @@ Custom emoji and category icons are managed from the panel: an upload is checked
 
 Signed updates (`control/src/updater.rs`, on the feed verifier in `control/src/update.rs`): `invid-voice update check` and, for the privileged side, `invid-voice update run [--install]`, which reads `stable-v1.json`, decides as the 1.0.0 updater does (automatic or asked for; a version that failed is left for a day), downloads the package to a root-only folder, refuses it unless its size and SHA-256 are the signed feed's, unpacks it, checks its `VERSION` and runs its `install.sh`. The status and request files are the 1.0.0 ones, so the existing systemd timer and path units drive it unchanged. The panel shows the status and passes on Check now, Install now and the automatic-updates setting (`/api/update`). The package address must be exactly where a release publishes it, which is stricter than the 1.0.0 prefix rule. Evidence: unit tests and `control/tests/update.mjs`, which serves a feed signed with a test key; only a build for testing reads the feed address, key and install folder from the environment (`INVID_VOICE_UPDATE_*`, `INVID_VOICE_PREFIX`), a release build ignores them. Not yet done or run: the Windows side (the update task, `update finish`, tray mode), and a real package's `install.sh` replacing a running server.
 
-Outstanding: the panel's service routes (how the server is run, start at boot); history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
+How the server is run (`control/src/service.rs`): `invid-voice service status|start|stop|restart|enable|disable` for the systemd unit, and the panel's `/api/service` and `/api/service/boot`. Mode switching is Windows only and is refused here.
+
+The Linux package (`npm run package -- linux`) is now the native server: the `invid-voice` program with the relay inside it, the built panel, the installer and the units; no Node runtime. It is 5.8 MB where 0.5.4 was 49 MB. The installer's checks are the program's own (`invid-voice upgrade version|data|tree`, `control/src/upgrade.rs`): a native server installs on a clean machine or over 1.0.0 or a later native release, never over anything older and never as a downgrade; the data must be ordinary files, a database at a schema this server reads that passes SQLite's integrity checks, a server ID, and a self-signed certificate that matches its key. Building on a system newer than Debian 12 needs a Debian 12 sysroot for the C compiler and the linker: `packaging/sysroot.sh <folder>` makes one from packages checked against Debian's signed release file, and `INVID_VOICE_SYSROOT=<folder>` uses it. The linker must be given the sysroot's library folders by name, or the compiler's own search path links this machine's C library; and the sysroot's absolute links must be made relative. Built that way on Debian 13 the program needs nothing newer than GLIBC_2.34 and runs in a root made of Debian 12's libraries.
+
+Evidence: `packaging/linux/test/rehearse.sh <package>` runs the real `install.sh` and `uninstall.sh` in a private bubblewrap root: a fresh install that serves and shows a setup code; a reinstall that keeps the server ID and certificate and makes a private backup; a candidate that never becomes ready, after which the previous program and data are back and serving; uninstall with and without `--purge`; an upgrade over data written by the 1.0.0 store (server ID, certificate, name and a channel kept, the Node program gone); and a refused upgrade from 0.5.4 that changes nothing. systemd is a stand-in there (`packaging/linux/test/systemctl`), so the real units, their sandboxing, the update timer and path unit, and an update started by the installed 1.0.0 updater are not yet rehearsed; the systemd-nspawn rehearsal in docs/bridge.md needs repeating with this package on Debian 12 and 13.
+
+Outstanding: the Windows package, service and tray; history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
 
 ### Staged service measurement
 

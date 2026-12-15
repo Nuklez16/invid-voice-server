@@ -53,6 +53,7 @@ pub mod permissions;
 mod rooms;
 pub mod runtime;
 mod schema;
+pub mod service;
 mod sessions;
 mod status;
 pub mod store;
@@ -61,6 +62,7 @@ mod texts;
 mod transfer;
 pub mod update;
 pub mod updater;
+pub mod upgrade;
 
 /// Check the administrator-owned installation and a stopped database copy
 /// before the first native upgrade. This is a compatibility gate only.

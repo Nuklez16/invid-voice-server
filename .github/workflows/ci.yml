@@ -40,3 +40,21 @@ jobs:
           node native/control/tests/panel.mjs native/target/debug/invid-voice
           node native/control/tests/panel-manage.mjs native/target/debug/invid-voice native/target/debug/examples/peer
           sudo env "PATH=$PATH" node native/control/tests/update.mjs native/target/debug/invid-voice
+
+  linux-package:
+    # Ubuntu 22.04's C library is older than Debian 12's, so what is built
+    # here passes the package's own compatibility check without a sysroot.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: npm run build:panel
+      - run: node packaging/build.ts linux
+      - name: Rehearse the installer in a private root
+        run: sudo env "PATH=$PATH" packaging/linux/test/rehearse.sh dist/invid-voice-server-*-linux-x64.tar.gz

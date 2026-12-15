@@ -1,11 +1,13 @@
 import { checkLinuxBinary } from "./compatibility.ts";
-import { relayBinary } from "./relay.ts";
+import { nativeServer, relayBinary } from "./relay.ts";
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
 //   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
 //   invid-voice-server-<version>-win-x64-setup.exe  the same, as a setup wizard
-// Each holds the Node runtime, invid-relay, this app with its production
-// dependencies and the built panel, and an installer script. The setup wizard
+// The Linux package is the native server: one program (native/control's
+// invid-voice, with the relay inside it), the built panel and an installer
+// script. The Windows package still holds the Node runtime, invid-relay and
+// this app with its production dependencies. The setup wizard
 // (packaging/windows/setup/setup.nsi) runs that script; it needs NSIS's
 // makensis (Debian: apt install nsis) and is skipped, with a warning, without it.
 //
@@ -15,7 +17,7 @@ import { relayBinary } from "./relay.ts";
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { download, fromTar, NODE_VERSION, root } from "./fetch.ts";
+import { download, root } from "./fetch.ts";
 import { writeTrayIcons } from "./icons.ts";
 import { zip, type Entry } from "./zip.ts";
 
@@ -80,24 +82,27 @@ function buildSetup(stage: string, out: string): void {
   console.log(`dist/${relative(dist, out)}`);
 }
 
-rmSync(dist, { recursive: true, force: true });
+// Other versions' packages in dist/ are left alone.
+mkdirSync(dist, { recursive: true });
+rmSync(join(dist, "stage"), { recursive: true, force: true });
 const app = join(dist, "stage", "app");
-stageApp(app);
+if (targets.includes("win")) stageApp(app);
 
 if (targets.includes("linux")) {
-  const name = `invid-voice-server-${version}-linux-x64`;
+  const program = nativeServer();
+  checkLinuxBinary(program);
+  // The package is the version the program says it is: the installer and the
+  // updater both compare the two.
+  const built = execFileSync(program, ["--version"], { encoding: "utf8" }).trim();
+  const name = `invid-voice-server-${built}-linux-x64`;
   const stage = join(dist, "stage", name);
-  cpSync(app, join(stage, "app"), { recursive: true });
-  mkdirSync(join(stage, "app", "bin"), { recursive: true });
-  writeFileSync(join(stage, "app", "bin", "invid-relay"), relayBinary("linux"), { mode: 0o755 });
-  mkdirSync(join(stage, "node", "bin"), { recursive: true });
-  writeFileSync(join(stage, "node", "bin", "node"), await fromTar("node-linux-x64", `node-v${NODE_VERSION}-linux-x64/bin/node`), { mode: 0o755 });
-  checkLinuxBinary(join(stage, "app", "bin", "invid-relay"));
-  checkLinuxBinary(join(stage, "node", "bin", "node"));
-  for (const script of ["install.sh", "uninstall.sh", "invid-voice", "invid-voice.service", "invid-voice-update.service", "invid-voice-update.timer", "invid-voice-update.path"]) {
+  mkdirSync(stage, { recursive: true });
+  cpSync(program, join(stage, "invid-voice"));
+  cpSync(join(root, "panel", "dist"), join(stage, "panel", "dist"), { recursive: true });
+  for (const script of ["install.sh", "uninstall.sh", "invid-voice.service", "invid-voice-update.service", "invid-voice-update.timer", "invid-voice-update.path"]) {
     cpSync(join(root, "packaging", "linux", script), join(stage, script));
   }
-  writeFileSync(join(stage, "VERSION"), `${version}\n`);
+  writeFileSync(join(stage, "VERSION"), `${built}\n`);
   // Do not carry the checkout's group-write bits or build times into the
   // installed program. Preserve executability on directories and binaries.
   execFileSync("tar", ["-czf", join(dist, `${name}.tar.gz`), "--owner=0", "--group=0",

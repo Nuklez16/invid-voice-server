@@ -69,6 +69,9 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// The schema this server reads and writes.
+pub(crate) const SCHEMA_VERSION: i64 = 11;
+
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
 }
@@ -505,6 +508,11 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_schema_version_is_the_number_of_steps() {
+        assert_eq!(steps().len() as i64, SCHEMA_VERSION);
+    }
 
     fn fresh() -> (std::path::PathBuf, Connection) {
         let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
