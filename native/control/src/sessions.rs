@@ -874,7 +874,9 @@ impl Sessions {
                 })
                 .map(|(k, _)| k.clone());
             if let Some(old) = old {
-                // The device reconnected: its place in voice stays for it.
+                // The device reconnected: its place in voice stays for it,
+                // and the connection it replaces is told why it ends.
+                self.tell(&old, json!({"event":"replaced"}));
                 self.drop_entry(&mut entries, &old, true);
             }
             let order = {

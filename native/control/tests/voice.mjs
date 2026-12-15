@@ -275,6 +275,12 @@ try {
     saved.close();
   }
 
+  // The same device connecting again replaces its older connection, which is told so.
+  const second = await connect(1, "ana", ana.device);
+  assert.equal((await ana.next(r => r.event === "replaced")).event, "replaced");
+  await once(ana.process, "exit", { signal: AbortSignal.timeout(8000) });
+  assert.equal((await second.ask({ op: "activity" })).ok, true);
+
   // A member who never answers is put out of voice and has to wait before trying again.
   const dee = await connect(4, "dee");
   assert.equal((await dee.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
