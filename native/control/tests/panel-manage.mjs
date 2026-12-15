@@ -1,0 +1,305 @@
+// The web panel managing a server people are connected to: what it changes
+// reaches their applications, and what it lists is what the 1.0.0 server
+// reads from the same database.
+//   node panel-manage.mjs <invid-voice> <peer>
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { sign } from "node:crypto";
+import { request } from "node:https";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { createInterface } from "node:readline";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Store } from "../../../src/store.ts";
+import { CHANNEL_KEYS, SERVER_KEYS } from "../../../src/permissions.ts";
+import { CATEGORY_ICONS } from "../../../src/hub.ts";
+import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
+
+const [, , program, peer] = process.argv;
+const dir = mkdtempSync(join(tmpdir(), "invid-manage-"));
+const data = join(dir, "data");
+const issuer = makeIssuer();
+const peers = [];
+let child;
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  probe.close();
+  return port;
+}
+const cli = (...args) => {
+  const done = spawnSync(program, ["--data", data, ...args], { encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+  return done.stdout.trim();
+};
+try {
+  const [clientPort, panelPort] = [await freePort(), await freePort()];
+  cli("set", "clientPort", String(clientPort));
+  cli("set", "panelPort", String(panelPort));
+  const code = cli("setup-code");
+  const log = [];
+  // Housekeeping every second here, not every ten minutes (a build for testing reads this).
+  child = spawn(program, ["--data", data, "--keys", issuer.keysFile], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, INVID_VOICE_SWEEP_MS: "1000" } });
+  createInterface({ input: child.stdout }).on("line", line => log.push(line));
+  for (const end = Date.now() + 15000; !log.some(line => line.includes("Web panel: ")); await sleep(50)) assert(Date.now() < end, log.join("\n"));
+  const cert = readFileSync(join(data, "tls/self-signed.crt"), "utf8");
+
+  let cookie = "";
+  async function api(method, path, body) {
+    const response = await fetch(`http://127.0.0.1:${panelPort}/api${path}`, { method,
+      headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(cookie ? { Cookie: cookie } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const set = response.headers.get("set-cookie");
+    if (set) cookie = set.split(";")[0];
+    return { status: response.status, ...(await response.json()) };
+  }
+  const good = async (method, path, body) => {
+    const reply = await api(method, path, body);
+    assert.equal(reply.ok ?? reply.status === 200, true, `${method} ${path}: ${JSON.stringify(reply)}`);
+    return reply;
+  };
+  const refused = (reply, status, error, message) => assert.deepEqual([reply.status, reply.error, reply.message], [status, error, message], JSON.stringify(reply));
+  await good("POST", "/setup", { code, password: "correct horse battery" });
+
+  const https = (method, path, body) => new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port: clientPort, path, method, ca: cert, agent: false, servername: "localhost",
+      minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(8000) }, res => {
+      let text = "";
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, ...JSON.parse(text) }));
+    }).on("error", reject);
+    req.end(body && JSON.stringify(body));
+  });
+  const info = await https("GET", "/api/info");
+  async function connect(id, name, refused = false) {
+    const device = makeDevice(id);
+    const grant = await https("POST", "/api/session", { pass: issuer.pass(info.serverId, { id, name }), protocol: 2, deviceId: device.deviceId });
+    if (grant.status !== 200) return grant;
+    const process = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
+    peers.push(process);
+    const lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
+    const seen = [];
+    let n = 1, pending;
+    const client = { process,
+      send: record => process.stdin.write(JSON.stringify(record) + "\n"),
+      async next(matches, wait = 10000) {
+        const end = Date.now() + wait;
+        for (;;) {
+          const at = seen.findIndex(matches);
+          if (at >= 0) return seen.splice(at, 1)[0];
+          pending ??= lines.next();
+          const result = await Promise.race([pending, sleep(Math.max(1, end - Date.now()), null, { ref: false })]);
+          if (result) pending = undefined;
+          assert(result && !result.done, `${name}: nothing matched ${matches}; saw ${JSON.stringify(seen.filter(r => !r.devices)).slice(-700)}`);
+          seen.push(JSON.parse(result.value));
+        }
+      },
+      /** Drops what was already read and matches, so a later wait sees only what comes after. */
+      forget(matches) {
+        for (let at = seen.length; at--;) if (matches(seen[at])) seen.splice(at, 1);
+      },
+      async ask(record) {
+        const id = ++n;
+        client.send({ id, ...record });
+        return client.next(r => r.re === id);
+      },
+    };
+    client.send({ cert, port: grant.port, ticket: grant.ticket });
+    const hello = await client.next(r => r.event === "hello");
+    const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
+    client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
+    if (refused) return { told: await client.next(r => r.event === "too_many_devices"), reply: await client.next(r => r.re === 1) };
+    client.channels = (await client.next(r => r.event === "channels")).channels;
+    client.limits = (await client.next(r => r.event === "limits")).limits;
+    client.emojis = (await client.next(r => r.event === "emojis")).emojis;
+    client.deviceId = device.deviceId;
+    assert.equal((await client.next(r => r.re === 1)).ok, true);
+    return client;
+  }
+  const ana = await connect(1, "ana");
+  const ben = await connect(2, "ben");
+  const lobby = ana.channels[0].id;
+  // What the server accepts, as the 1.0.0 hello carried it.
+  assert.deepEqual(ana.limits, { message: 2000, bitrate: { min: 16000, default: 64000, max: 128000 }, file: { maxBytes: 100 * 1048576, enabled: true },
+    attachments: { image: 10 * 1048576, video: 50 * 1048576, audio: 20 * 1048576 }, mentions: { users: 20, roles: 5, total: 10 }, pins: 50, devices: 5 });
+  assert.equal((await ben.ask({ op: "channel.join", channelId: lobby })).ok, true);
+
+  // Channels and categories, as the panel's pages make them.
+  const made = (await good("POST", "/categories", { name: "Games", icon: "sports_esports" })).category;
+  assert.deepEqual([made.name, made.icon, made.image], ["Games", "sports_esports", null]);
+  const room = (await good("POST", "/channels", { name: "Strategy", kind: "voice", categoryId: made.id, userLimit: 4 })).channel;
+  assert.deepEqual([room.name, room.kind, room.categoryId, room.userLimit], ["Strategy", "voice", made.id, 4]);
+  await ana.next(r => r.event === "channels" && r.channels.some(c => c.id === room.id));
+  const notes = (await good("POST", "/channels", { name: "notes", kind: "text" })).channel;
+  assert.equal((await good("PATCH", `/channels/${room.id}`, { name: "Tactics", description: "Plans." })).channel.name, "Tactics");
+  assert.equal((await good("PATCH", `/categories/${made.id}`, { name: "Play" })).category.name, "Play");
+  refused(await api("POST", "/channels", { name: "", kind: "voice" }), 400, "invalid", "A channel name is needed.");
+  refused(await api("PATCH", "/channels/ch_nothing", { name: "x" }), 404, "not_found", "That channel no longer exists.");
+  // The panel is not rationed as a person is: a page of edits goes through.
+  for (let n = 0; n < 12; n += 1) await good("PATCH", `/channels/${notes.id}`, { topic: `topic ${n}` });
+  const listed = (await good("GET", "/channels")).channels;
+  await good("POST", "/channels/order", { ids: listed.map(c => c.id).reverse() });
+  assert.deepEqual((await good("GET", "/channels")).channels.map(c => c.id), listed.map(c => c.id).reverse());
+
+  // Roles: made, ordered, given to people; a permission reaches the person at once.
+  const mods = (await good("POST", "/roles", { name: "Mods", permissions: ["member.kick"], colour: "#ff8800", hoist: true })).role;
+  const helpers = (await good("POST", "/roles", { name: "Helpers", permissions: [] })).role;
+  await good("POST", "/roles/order", { roleIds: [helpers.id, mods.id] });
+  assert.equal((await good("PATCH", `/roles/${mods.id}`, { permissions: ["member.kick", "member.mute"] })).role.permissions.length, 2);
+  await good("POST", "/members/2/roles", { roleIds: [mods.id] });
+  assert.deepEqual((await ben.next(r => r.event === "me" && r.me.permissions.includes("member.mute"))).me.roles, [mods.id]);
+  await good("POST", "/members/2/admin", { admin: 1 });
+  await ben.next(r => r.event === "me" && r.me.admin);
+  await good("POST", "/members/2/admin", { admin: false });
+  await ben.next(r => r.event === "me" && !r.me.admin);
+  await good("DELETE", `/roles/${helpers.id}`);
+  refused(await api("DELETE", "/roles/admin"), 400, "invalid", (await api("DELETE", "/roles/admin")).message);
+
+  // A channel's overrides, read back as they were set.
+  const set = await good("PUT", `/channels/${room.id}/overrides`, { target: "everyone", allow: [], deny: ["voice.connect"] });
+  assert.deepEqual(set.overrides, [{ channelId: room.id, target: "everyone", allow: [], deny: ["voice.connect"] }]);
+  assert.deepEqual((await good("GET", `/channels/${room.id}/overrides`)).overrides, set.overrides);
+  assert.equal((await ana.ask({ op: "channel.join", channelId: room.id })).error, "forbidden");
+
+  // People: muted, moved, timed out, kicked and banned from the panel, whatever their roles.
+  await good("POST", "/members/2/mute", { muted: true });
+  assert.equal((await ben.next(r => r.event === "me" && r.me.serverMuted)).me.serverMuted, true);
+  await good("POST", "/members/2/mute", { muted: false });
+  await good("POST", "/members/2/move", { channelId: null });
+  assert.equal((await ben.next(r => r.event === "moved")).channelId, null);
+  await good("POST", "/members/2/timeout", { minutes: 5 });
+  assert((await ben.next(r => r.event === "me" && r.me.timeoutUntil)).me.timeoutUntil > Date.now());
+  await good("POST", "/members/2/timeout", { minutes: 0 });
+  refused(await api("POST", "/members/2/timeout", { minutes: -1 }), 400, "invalid", "A time-out must be between 0 and 10080.");
+  refused(await api("POST", "/members/77/kick", {}), 404, "not_found", "That person has not connected to this server.");
+
+  // What the panel lists is what the 1.0.0 server reads.
+  let store = new Store(join(data, "voice.db"));
+  const members = (await good("GET", "/members")).members;
+  assert.deepEqual(members.map(m => [m.id, m.online, m.channelId, m.devices, m.roles]), [[2, true, null, 1, [mods.id]], [1, true, null, 1, []]].sort((a, b) => members.findIndex(m => m.id === a[0]) - members.findIndex(m => m.id === b[0])));
+  assert.deepEqual(members.map(({ online, channelId, roles, devices, ...member }) => member), store.members());
+  assert.deepEqual((await good("GET", "/channels")).channels, store.channels());
+  assert.deepEqual((await good("GET", "/channels")).limits, { description: 2000, userLimit: 99 });
+  const categories = await good("GET", "/categories");
+  assert.deepEqual([categories.categories, categories.icons], [store.categories(), [...CATEGORY_ICONS]]);
+  const roles = await good("GET", "/roles");
+  assert.deepEqual([roles.roles, roles.keys], [store.roles(), { server: [...SERVER_KEYS], channel: [...CHANNEL_KEYS] }]);
+  assert.deepEqual((await good("GET", `/channels/${room.id}/overrides`)).overrides, store.overrides(room.id));
+  store.close();
+
+  await good("POST", "/members/2/kick", { reason: "break" });
+  assert.equal((await ben.next(r => r.event === "kicked")).reason, "break");
+  await good("POST", "/members/2/ban", { reason: "spam" });
+  store = new Store(join(data, "voice.db"));
+  const bans = (await good("GET", "/bans")).bans;
+  assert.deepEqual(bans, store.bans());
+  assert.deepEqual(bans.map(b => [b.memberId, b.username, b.reason, b.bannedBy]), [[2, "ben", "spam", "panel"]]);
+  store.close();
+  assert.equal((await connect(2, "ben")).code ?? (await connect(2, "ben")).error, "banned");
+  await good("DELETE", "/bans/2");
+  refused(await api("DELETE", "/bans/2"), 404, "not_found", "That person is not banned.");
+  assert.deepEqual((await good("GET", "/bans")).bans, []);
+
+  // Inactive members: counted, then removed, with connected people left alone.
+  refused(await api("GET", "/members/inactive/3"), 400, "invalid", "Days must be a whole number from 7 to 3650.");
+  assert.equal((await good("GET", "/members/inactive/30")).count, 0);
+  store = new Store(join(data, "voice.db"));
+  store.touchMember(7, "old", null);
+  store.close();
+  const db = new (await import("node:sqlite")).DatabaseSync(join(data, "voice.db"));
+  db.prepare("UPDATE members SET last_seen = ?, left_at = NULL WHERE id IN (1, 7)").run(Date.now() - 40 * 24 * 3600_000);
+  db.close();
+  assert.equal((await good("GET", "/members/inactive/30")).count, 1);
+  assert.equal((await good("POST", "/members/prune", { days: 30 })).removed, 1);
+  await ana.next(r => r.event === "member.forgotten" && r.userId === 7);
+  assert.deepEqual((await good("GET", "/members")).members.map(m => m.id).sort(), [1, 2]);
+
+  // Custom emoji and a category's own icon: checked by their bytes, told to
+  // applications, and served to the panel as the image they proved to be.
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(40, 7)]);
+  const gif = Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(30, 3)]);
+  refused(await api("POST", "/emojis", { name: "x", data: png.toString("base64") }), 400, "invalid", "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ.");
+  refused(await api("POST", "/emojis", { name: "gg" }), 400, "invalid", "Choose an image.");
+  refused(await api("POST", "/emojis", { name: "gg", data: Buffer.from("<svg onload=alert(1)>").toString("base64") }), 400, "invalid", "An emoji is a PNG, GIF, WebP or JPEG image.");
+  refused(await api("POST", "/emojis", { name: "gg", data: Buffer.concat([png, Buffer.alloc(256 * 1024)]).toString("base64") }), 413, "too_large", "An emoji can be up to 256 KB.");
+  const emoji = (await good("POST", "/emojis", { name: " :GG: ", data: png.toString("base64") })).emoji;
+  assert.deepEqual(emoji, { id: emoji.id, name: "gg", type: "image/png", size: png.length });
+  assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, [{ id: emoji.id, name: "gg" }]);
+  refused(await api("POST", "/emojis", { name: "gg", data: gif.toString("base64") }), 400, "invalid", "There is already an emoji called :gg:.");
+  store = new Store(join(data, "voice.db"));
+  assert.deepEqual((await good("GET", "/emojis")).emojis, store.emojis());
+  store.close();
+  const shown = await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([shown.status, shown.headers.get("content-type"), shown.headers.get("content-security-policy"), shown.headers.get("x-content-type-options")],
+    [200, "image/png", "default-src 'none'; sandbox", "nosniff"]);
+  assert.deepEqual(Buffer.from(await shown.arrayBuffer()), png);
+  assert.equal((await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`)).status, 401);
+  // Someone connecting now is told of it, and reacts with it.
+  const cat = await connect(3, "cat");
+  assert.deepEqual(cat.emojis, [{ id: emoji.id, name: "gg" }]);
+  await good("DELETE", `/emojis/${emoji.id}`);
+  assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, []);
+  refused(await api("DELETE", `/emojis/${emoji.id}`), 404, "not_found", "That emoji no longer exists.");
+  assert.equal((await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`, { headers: { Cookie: cookie } })).status, 404);
+  cat.process.stdin.end();
+
+  const iconed = (await good("PUT", `/categories/${made.id}/image`, { data: gif.toString("base64") })).category;
+  assert.equal(iconed.image, `/api/category-icons/${made.id}?v=1`);
+  const icon = await fetch(`http://127.0.0.1:${panelPort}${iconed.image}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([icon.status, icon.headers.get("content-type")], [200, "image/gif"]);
+  assert.deepEqual(Buffer.from(await icon.arrayBuffer()), gif);
+  assert.equal((await good("PUT", `/categories/${made.id}/image`, { data: png.toString("base64") })).category.image, `/api/category-icons/${made.id}?v=2`);
+  refused(await api("PUT", "/categories/cat_nothing/image", { data: png.toString("base64") }), 404, "not_found", "That category no longer exists.");
+  // Only the image in use is kept: the replaced one and the refused one are gone.
+  const kept = () => readdirSync(join(data, "files")).length;
+  assert.equal(kept(), 1);
+  assert.equal((await good("DELETE", `/categories/${made.id}/image`)).category.image, null);
+  for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed image stayed on disk");
+  refused(await api("GET", `/category-icons/${made.id}`), 404, "not_found", "That category has no icon.");
+
+  // A channel deleted from the panel goes for everyone.
+  await good("DELETE", `/channels/${notes.id}`);
+  await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
+  await good("DELETE", `/categories/${made.id}`);
+  refused(await api("GET", "/channels/a.b/overrides"), 404, "not_found", "Not found.");
+
+  // A device nobody has used for 90 days is removed; one connected now is not, however old its record.
+  ana.forget(r => r.event === "devices");
+  const direct = new DatabaseSync(join(data, "voice.db"));
+  direct.exec("PRAGMA busy_timeout=5000");
+  direct.prepare("INSERT INTO devices (device_id,user_id,bundle,created_at,last_seen) VALUES ('unused',1,?,1,1)").run(JSON.stringify({ deviceId: "unused" }));
+  direct.prepare("UPDATE devices SET last_seen=?").run(Date.now() - 91 * 24 * 3600_000);
+  direct.close();
+  const left = (await ana.next(r => r.event === "devices", 15000)).devices.map(d => d.deviceId);
+  assert(left.includes(ana.deviceId) && !left.includes("unused"), `after the sweep: ${left}`);
+  const after = new DatabaseSync(join(data, "voice.db"), { readOnly: true });
+  assert(after.prepare("SELECT last_seen FROM devices WHERE device_id=?").get(ana.deviceId).last_seen > Date.now() - 60_000);
+  assert.equal(after.prepare("SELECT count(*) AS n FROM devices WHERE device_id='unused'").get().n, 0);
+  after.close();
+
+  // Five devices of one person at once; a sixth is told why and turned away.
+  const many = [];
+  for (let n = 0; n < 5; n++) many.push(await connect(9, "eve"));
+  const sixth = await connect(9, "eve", true);
+  const why = "You can be connected from up to 5 devices at once. Disconnect one first.";
+  assert.deepEqual(sixth.told, { event: "too_many_devices", max: 5, message: why });
+  assert.deepEqual([sixth.reply.ok, sixth.reply.error], [false, "too_many_devices"]);
+  for (const client of many) client.process.kill();
+  const audit = (await good("GET", "/audit")).entries.map(e => `${e.actor}|${e.action}`);
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {
+    assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
+  }
+  child.kill("SIGTERM");
+  assert.equal((await once(child, "exit"))[0], 0);
+  console.log("The web panel managed channels, roles and people on a live server");
+} finally {
+  for (const process of peers) process.kill();
+  if (child && child.exitCode === null) child.kill("SIGKILL");
+  rmSync(dir, { recursive: true, force: true });
+}

@@ -34,7 +34,7 @@ const path = join(root, 'voice.db');
 const attachment = 'bridge-attachment';
 const file = 'bridge-file';
 if (action === 'seed') {
-  if (readFileSync(join(program, 'VERSION'), 'utf8').trim() !== '0.5.4') throw Error('Expected legacy install');
+  if (!['0.5.4', '1.0.0'].includes(readFileSync(join(program, 'VERSION'), 'utf8').trim())) throw Error('Expected legacy install');
   const { Store } = await import(pathToFileURL(join(program, 'app', 'src', 'store.ts')).href);
   const store = new Store(path);
   try {

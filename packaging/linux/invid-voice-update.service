@@ -1,7 +1,8 @@
 # Checks for an Invid Voice Server update and installs it, as root. Started
 # by invid-voice-update.timer (every 6 hours and after boot) and by
 # invid-voice-update.path when the web panel asks. The package is checked
-# against the signed feed before the installer runs (src/updater.ts).
+# against the signed feed before the installer runs
+# (native/control/src/updater.rs).
 [Unit]
 Description=Invid Voice Server update
 After=network-online.target

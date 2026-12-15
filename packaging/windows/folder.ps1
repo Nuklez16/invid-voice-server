@@ -54,13 +54,18 @@ function Test-Inside([string]$folder, [string]$parent) {
   return $folder.Equals($parent, [StringComparison]::OrdinalIgnoreCase) -or $folder.StartsWith($parent + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
+# Whether a folder holds the server: the native program, or 1.0.0's Node runtime.
+function Test-ServerFolder([string]$folder) {
+  return (Test-Path -LiteralPath (Join-Path $folder 'invid-voice.exe')) -or (Test-Path -LiteralPath (Join-Path $folder 'node.exe'))
+}
+
 # The program folder of the installed server, or $null when none is installed.
 # Installs from before the folder could be chosen are in Program Files and have
 # no InstallDir.
 function Get-InstalledPrefix {
   try { $value = [string](Get-ItemProperty -LiteralPath $InstallKey -Name InstallDir -ErrorAction Stop).InstallDir } catch { $value = '' }
-  if ($value -and (Test-Path -LiteralPath (Join-Path $value 'node.exe'))) { return $value }
-  if (Test-Path -LiteralPath (Join-Path $DefaultPrefix 'node.exe')) { return $DefaultPrefix }
+  if ($value -and (Test-ServerFolder $value)) { return $value }
+  if (Test-ServerFolder $DefaultPrefix) { return $DefaultPrefix }
   # No program anywhere: installed only if a service is left, in the recorded
   # folder, else the folder its wrapper runs from.
   if (-not (Get-Service -Name 'InvidVoiceServer' -ErrorAction SilentlyContinue)) { return $null }

@@ -1,0 +1,883 @@
+//! Changes to who may do what: roles a member holds, a channel's overrides
+//! and lifting a ban. One immediate transaction checks the person asking,
+//! makes the change with its audit entry and reads back what every
+//! connected member may now do, so sessions are brought into line at once.
+use crate::{
+    device::{Refused, Snapshot, snapshot},
+    permissions::{Permission, read_access},
+};
+use aws_lc_rs::digest::{SHA256, digest};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+pub(super) struct Request {
+    pub actor: u64,
+    pub actor_name: String,
+    /// From the web panel's signed-in operator: every permission, above every role.
+    pub panel: bool,
+    pub record: Value,
+    /// Members with a registered session, whose rights are read back.
+    pub online: Vec<u64>,
+    /// The device asking.
+    pub device: String,
+    /// Every connected device and its owner, longest connected first.
+    pub devices: Vec<(String, u64)>,
+    /// People kicked and not yet back.
+    pub kicked: Vec<u64>,
+    /// Whether this server has somewhere to keep files.
+    pub storage: bool,
+    /// The generation of each confirmed text group this device is in, by channel.
+    pub generations: HashMap<String, String>,
+}
+
+#[derive(Default)]
+pub(super) struct Applied {
+    /// Fields of the successful reply, beside `re` and `ok`.
+    pub reply: Map<String, Value>,
+    pub states: HashMap<u64, Snapshot>,
+    /// For every registered session.
+    pub everyone: Vec<Value>,
+    /// For sessions of people who may ban.
+    pub overseers: Vec<Value>,
+    /// For sessions of people who can see the named channel.
+    pub viewers: Vec<(String, Value)>,
+    /// Someone who may sign in again.
+    pub unbanned: Option<u64>,
+    /// A channel that is gone; whoever was in it is told so.
+    pub deleted: Option<String>,
+    /// Stored files that went with what was deleted.
+    pub remove: Vec<String>,
+    /// A poke: who sent it, who it is for and the record they get.
+    pub poke: Option<(u64, u64, Value)>,
+    /// Someone who left the server, whose sessions end after the reply.
+    pub left: Option<u64>,
+    /// Records for single devices, by device id.
+    pub deliveries: Vec<(String, Value)>,
+    /// Holders to ask for text epochs a device lacks.
+    pub needs: Vec<crate::keys::Need>,
+    /// Channels owed a new text epoch: all with text keys, or those named.
+    pub rekey: Option<Option<Vec<String>>>,
+    /// A channel's new text epoch.
+    pub created: Option<(String, u64)>,
+    /// A refusal that keeps what was written before it, with its extra fields.
+    pub refusal: Option<(&'static str, String, Map<String, Value>)>,
+    /// Records for every session of one person.
+    pub members: Vec<(u64, Value)>,
+    /// A channel whose text group was just used to seal a message.
+    pub used: Option<String>,
+    /// Someone typing in a channel, told to its other readers.
+    pub typing: Option<(String, u64)>,
+    /// A thread was made: who can see what is read again.
+    pub threads: bool,
+}
+
+/// The requests this module answers.
+pub(super) fn handles(op: &str) -> bool {
+    matches!(
+        op,
+        "member.roles"
+            | "member.admin"
+            | "member.unban"
+            | "bans.list"
+            | "channel.permissions"
+            | "member.list"
+            | "member.leave"
+            | "member.poke"
+            | "key.redeem"
+    ) || crate::keys::handles(op)
+        || crate::structure::handles(op)
+        || crate::messages::handles(op)
+        || crate::files::handles(op)
+}
+
+const FORBIDDEN: &str = "You don't have permission to do that.";
+const UNKNOWN: &str = "That person has not connected to this server.";
+
+pub(super) fn failed<E>(_: E) -> Refused {
+    ("unavailable", "The server could not save that.".to_owned())
+}
+
+/// What goes between colons, `:gg:` for an emoji named gg: 2 to 32 lower-case
+/// letters, digits or underscores.
+pub(super) fn emoji_name(value: &Value) -> Result<String, Refused> {
+    let name = value.as_str().unwrap_or("").trim().to_lowercase();
+    let name = name.strip_prefix(':').unwrap_or(&name);
+    let name = name.strip_suffix(':').unwrap_or(name);
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    if !(2..=32).contains(&name.len()) || !name.bytes().all(plain) {
+        return Err((
+            "invalid",
+            "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ."
+                .into(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// The server's emoji as applications are told of them.
+pub(super) fn emojis(tx: &Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut rows = tx.prepare_cached("SELECT id,name FROM emojis ORDER BY name")?;
+    let list = rows.query_map([], |r| {
+        Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+    })?;
+    Ok(list.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A list of distinct strings, as the 1.0.0 server reads one.
+pub(super) fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused> {
+    let invalid = || ("invalid", format!("{what} must be a list."));
+    let list = value
+        .as_array()
+        .filter(|l| l.len() <= max)
+        .ok_or_else(invalid)?;
+    let mut found = Vec::new();
+    for item in list {
+        let text = item.as_str().ok_or_else(invalid)?;
+        if !found.iter().any(|seen| seen == text) {
+            found.push(text.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+pub(super) struct Actor<'a> {
+    pub name: &'a str,
+    pub admin: bool,
+    /// The position of their highest role; above every role for an Admin.
+    pub highest: u32,
+    pub server: crate::permissions::Grants,
+}
+
+impl Actor<'_> {
+    pub fn require(&self, permission: Permission) -> Result<(), Refused> {
+        if self.server.contains(permission) {
+            Ok(())
+        } else {
+            Err(("forbidden", FORBIDDEN.into()))
+        }
+    }
+}
+
+fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+    let id = id
+        .as_u64()
+        .and_then(|id| i64::try_from(id).ok())
+        .ok_or(("not_found", UNKNOWN.to_owned()))?;
+    let name = tx
+        .query_row("SELECT username FROM members WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(failed)?
+        .ok_or(("not_found", UNKNOWN.to_owned()))?;
+    Ok((id, name))
+}
+
+pub(super) fn audit(
+    tx: &Transaction<'_>,
+    actor: &Actor<'_>,
+    action: &str,
+    detail: &str,
+) -> Result<(), Refused> {
+    tx.execute(
+        "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,?3,?4)",
+        params![now(), actor.name, action, detail],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+pub(super) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+const MEMBER_PAGE: usize = 1000;
+
+/// The roles someone holds, not counting everyone.
+fn held(tx: &Transaction<'_>, id: i64) -> Result<Vec<String>, Refused> {
+    tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone'")
+        .and_then(|mut s| s.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+        .map_err(failed)
+}
+
+/// A sealed poke's outside, as far as the server can check it: from and to
+/// whom, by a device of the sender's, wrapped only for the recipient's devices.
+fn check_poke(
+    tx: &Transaction<'_>,
+    sealed: &Value,
+    from: i64,
+    to: i64,
+    at: i64,
+) -> Result<Value, Refused> {
+    let invalid = |message: &str| ("invalid", message.to_owned());
+    if !sealed.is_object() {
+        return Err(invalid("A poke's note is sealed."));
+    }
+    if sealed.to_string().len() > 32_768 {
+        return Err(("too_large", "That poke is too long.".into()));
+    }
+    let owns = |device: &Value, user: i64| -> Result<bool, Refused> {
+        let Some(device) = device.as_str() else {
+            return Ok(false);
+        };
+        tx.prepare_cached("SELECT 1 FROM devices WHERE device_id=?1 AND user_id=?2")
+            .and_then(|mut s| s.exists(params![device, user]))
+            .map_err(failed)
+    };
+    if sealed["v"].as_f64() != Some(1.0)
+        || sealed["from"].as_i64() != Some(from)
+        || sealed["to"].as_i64() != Some(to)
+    {
+        return Err(invalid("That poke is addressed wrongly."));
+    }
+    if !owns(&sealed["device"], from)? {
+        return Err(invalid(
+            "That poke was sealed by a device that isn't yours.",
+        ));
+    }
+    if !sealed["sentAt"]
+        .as_i64()
+        .is_some_and(|sent| (at - sent).abs() <= 5 * 60_000)
+    {
+        return Err(invalid("That poke's time is off; check your clock."));
+    }
+    if !sealed["iv"].is_string() || !sealed["ct"].is_string() {
+        return Err(invalid("A poke's note is sealed."));
+    }
+    let wraps = (sealed["wraps"].as_array())
+        .filter(|wraps| !wraps.is_empty() && wraps.len() <= 10)
+        .ok_or_else(|| invalid("A poke is sealed for the person's devices."))?;
+    for wrap in wraps {
+        if !wrap.is_object() || !owns(&wrap["device"], to)? {
+            return Err(invalid(
+                "A poke is sealed only for the person's own devices.",
+            ));
+        }
+    }
+    Ok(sealed.clone())
+}
+
+/// One person as `member.list` gives them; none once banned or gone.
+pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
+    let row = tx
+        .query_row(
+            "SELECT username,left_at FROM members WHERE id=?1 AND left_server_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM bans WHERE member_id=?1)",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(failed)?;
+    let Some((name, last_seen)) = row else {
+        return Ok(None);
+    };
+    let roles = tx
+        .prepare("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone'")
+        .and_then(|mut s| s.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+        .map_err(failed)?;
+    Ok(Some(json!({"event":"member.known",
+        "member":{"userId":id,"name":name,"roleIds":roles,"lastSeen":last_seen}})))
+}
+
+fn bans(tx: &Transaction<'_>) -> Result<Value, Refused> {
+    let list = tx
+        .prepare("SELECT member_id,username,reason,banned_by,created_at FROM bans ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({"memberId":r.get::<_,i64>(0)?,"username":r.get::<_,String>(1)?,
+                    "reason":r.get::<_,String>(2)?,"bannedBy":r.get::<_,String>(3)?,
+                    "createdAt":r.get::<_,i64>(4)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<Value>>>()
+        })
+        .map_err(failed)?;
+    Ok(Value::Array(list))
+}
+
+/// Gives someone exactly `wanted`, which never names the everyone role.
+fn set_roles(
+    tx: &Transaction<'_>,
+    actor: &Actor<'_>,
+    target: &Value,
+    wanted: Vec<String>,
+    out: &mut Applied,
+) -> Result<(), Refused> {
+    actor.require(Permission::ManageRoles)?;
+    let (id, name) = member(tx, target)?;
+    let position = |role: &str| -> Result<Option<(String, u32)>, Refused> {
+        tx.query_row("SELECT name,position FROM roles WHERE id=?1", [role], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(failed)
+    };
+    let mut names = Vec::new();
+    for role in &wanted {
+        if role == "everyone" {
+            return Err(("invalid", "Everybody holds the everyone role.".into()));
+        }
+        let (name, _) =
+            position(role)?.ok_or(("not_found", "That role no longer exists.".to_owned()))?;
+        names.push(name);
+    }
+    if !actor.admin && read_access(tx, id).map_err(failed)?.highest() >= actor.highest {
+        return Err((
+            "forbidden",
+            format!("{name}'s role is as high as yours or higher."),
+        ));
+    }
+    let held = tx
+        .prepare("SELECT role_id FROM member_roles WHERE member_id=?1")
+        .and_then(|mut s| {
+            s.query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        })
+        .map_err(failed)?;
+    let changed = (wanted.iter().filter(|role| !held.contains(role))).chain(
+        held.iter()
+            .filter(|role| !wanted.contains(role) && *role != "everyone"),
+    );
+    for role in changed {
+        if let Some((name, at)) = position(role)?
+            && at >= actor.highest
+        {
+            return Err((
+                "forbidden",
+                format!("{name} is as high as your highest role or higher."),
+            ));
+        }
+    }
+    for role in held.iter().filter(|role| !wanted.contains(role)) {
+        tx.execute(
+            "DELETE FROM member_roles WHERE member_id=?1 AND role_id=?2",
+            params![id, role],
+        )
+        .map_err(failed)?;
+    }
+    for role in &wanted {
+        tx.execute(
+            "INSERT OR IGNORE INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (?1,?2,?3,?4)",
+            params![id, role, now(), actor.name],
+        )
+        .map_err(failed)?;
+    }
+    let list = if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    };
+    audit(tx, actor, "member.roles", &format!("{name}: {list}"))?;
+    out.everyone.extend(known(tx, id)?);
+    Ok(())
+}
+
+fn overrides(
+    tx: &Transaction<'_>,
+    actor: &Actor<'_>,
+    record: &Value,
+    out: &mut Applied,
+) -> Result<(), Refused> {
+    actor.require(Permission::ManageChannels)?;
+    let gone = || ("not_found", "That channel no longer exists.".to_owned());
+    let channel = record["channelId"].as_str().ok_or_else(gone)?;
+    let (name, kind): (String, String) = tx
+        .query_row(
+            "SELECT name,kind FROM channels WHERE id=?1",
+            [channel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(failed)?
+        .ok_or_else(gone)?;
+    if kind == "thread" {
+        return Err((
+            "invalid",
+            "A thread follows its channel's permissions.".into(),
+        ));
+    }
+    let missing = || ("not_found", "That role no longer exists.".to_owned());
+    let target = record["target"].as_str().ok_or_else(missing)?;
+    let role: String = tx
+        .query_row("SELECT name FROM roles WHERE id=?1", [target], |r| r.get(0))
+        .optional()
+        .map_err(failed)?
+        .ok_or_else(missing)?;
+    let list = |field: &str, what: &str| match &record[field] {
+        Value::Null => Ok(Vec::new()),
+        value => strings(value, what, 11),
+    };
+    let allow = list("allow", "Allowed permissions")?;
+    let deny = list("deny", "Denied permissions")?;
+    for key in allow.iter().chain(&deny) {
+        // Only what a channel can change; server permissions belong to roles.
+        let scoped = serde_json::from_value::<Permission>(json!(key))
+            .is_ok_and(|p| (p as u32) < Permission::ManageChannels as u32);
+        if !scoped {
+            return Err(("invalid", format!("{key} can't be set per channel.")));
+        }
+    }
+    if allow.iter().any(|key| deny.contains(key)) {
+        return Err((
+            "invalid",
+            "A permission can't be both allowed and denied.".into(),
+        ));
+    }
+    if allow.is_empty() && deny.is_empty() {
+        tx.execute(
+            "DELETE FROM channel_overrides WHERE channel_id=?1 AND target=?2",
+            params![channel, target],
+        )
+    } else {
+        tx.execute(
+            "INSERT INTO channel_overrides (channel_id,target,allow,deny) VALUES (?1,?2,?3,?4)
+            ON CONFLICT (channel_id,target) DO UPDATE SET allow=excluded.allow, deny=excluded.deny",
+            params![
+                channel,
+                target,
+                json!(allow).to_string(),
+                json!(deny).to_string()
+            ],
+        )
+    }
+    .map_err(failed)?;
+    audit(tx, actor, "channel.permissions", &format!("{name}: {role}"))?;
+    out.viewers
+        .push((channel.to_owned(), overrides_of(tx, channel)?));
+    Ok(())
+}
+
+/// The `overrides` record of one channel.
+pub(super) fn overrides_of(tx: &Transaction<'_>, channel: &str) -> Result<Value, Refused> {
+    let rows = tx
+        .prepare(
+            "SELECT target,allow,deny FROM channel_overrides WHERE channel_id=?1 ORDER BY target",
+        )
+        .and_then(|mut s| {
+            s.query_map([channel], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(failed)?;
+    let mut list = Vec::new();
+    for (target, allow, deny) in rows {
+        let (allow, deny): (Value, Value) = (
+            serde_json::from_str(&allow).map_err(failed)?,
+            serde_json::from_str(&deny).map_err(failed)?,
+        );
+        list.push(json!({"channelId":channel,"target":target,"allow":allow,"deny":deny}));
+    }
+    Ok(json!({"event":"overrides","channelId":channel,"overrides":list}))
+}
+
+pub(super) fn apply(
+    tx: &Transaction<'_>,
+    state: &mut crate::messages::State,
+    request: &Request,
+) -> Result<Applied, Refused> {
+    let record = &request.record;
+    let mut out = Applied::default();
+    let op = record["op"].as_str().unwrap_or("");
+    // The database was changed from outside (the command line): everything
+    // held about who may do what is read again.
+    if op == "resync" {
+        let bans = tx
+            .prepare("SELECT member_id FROM bans")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            })
+            .map_err(failed)?;
+        let setting = |key: &str| -> Result<Option<String>, Refused> {
+            tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(failed)
+        };
+        out.reply.insert("bans".into(), bans.into());
+        out.reply
+            .insert("password".into(), setting("serverPassword")?.into());
+        out.reply
+            .insert("maxUsers".into(), setting("maxUsers")?.into());
+        out.reply
+            .insert("name".into(), setting("serverName")?.into());
+        let colour = setting("nameColour")?.filter(|colour| !colour.is_empty());
+        out.reply.insert("nameColour".into(), colour.into());
+        // The history device follows its setting; first, so the state each
+        // person is sent below already shows it.
+        crate::keys::sync_history(tx, request, &mut out)?;
+        for &user in &request.online {
+            let id = i64::try_from(user).map_err(failed)?;
+            out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+        }
+        return Ok(out);
+    }
+    // The server's own housekeeping has nobody behind it.
+    if op == "sweep" {
+        crate::files::apply(tx, request, &mut out)?;
+        return Ok(out);
+    }
+    let id = i64::try_from(request.actor).map_err(failed)?;
+    let actor = if request.panel {
+        Actor {
+            name: &request.actor_name,
+            admin: true,
+            highest: u32::MAX,
+            server: crate::permissions::Grants::all(),
+        }
+    } else {
+        let access = read_access(tx, id).map_err(failed)?;
+        Actor {
+            name: &request.actor_name,
+            admin: access.admin(),
+            highest: if access.admin() {
+                u32::MAX
+            } else {
+                access.highest()
+            },
+            server: access.server(),
+        }
+    };
+    if request.panel {
+        // What the panel may ask for: the server's structure and its people.
+        match op {
+            "members.inactive" | "members.prune" => {
+                let days = crate::structure::whole(&record["days"], 7, 3650, "Days")?;
+                let before = now() - days * 24 * 3_600_000;
+                let idle = tx
+                    .prepare(
+                        "SELECT id FROM members WHERE left_server_at IS NULL AND COALESCE(left_at,last_seen)<?1
+                        AND id NOT IN (SELECT member_id FROM bans) ORDER BY id",
+                    )
+                    .and_then(|mut s| s.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
+                    .map_err(failed)?;
+                let idle: Vec<i64> = (idle.into_iter())
+                    .filter(|id| !u64::try_from(*id).is_ok_and(|id| request.online.contains(&id)))
+                    .collect();
+                out.reply.insert("count".into(), idle.len().into());
+                if op == "members.inactive" || idle.is_empty() {
+                    return Ok(out);
+                }
+                // As member.leave does for each of them, with one rekey for all.
+                for id in &idle {
+                    for sql in [
+                        "DELETE FROM member_roles WHERE member_id=?1",
+                        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+                        "DELETE FROM devices WHERE user_id=?1",
+                    ] {
+                        tx.execute(sql, [id]).map_err(failed)?;
+                    }
+                    tx.execute(
+                        "UPDATE members SET left_server_at=?1 WHERE id=?2",
+                        params![now(), id],
+                    )
+                    .map_err(failed)?;
+                    out.everyone
+                        .push(json!({"event":"member.forgotten","userId":id}));
+                }
+                audit(
+                    tx,
+                    &actor,
+                    "members.prune",
+                    &format!("{} inactive for {days}+ days", idle.len()),
+                )?;
+                let devices = crate::device::bundles(tx).map_err(failed)?;
+                out.everyone
+                    .push(json!({"event":"devices","devices":devices}));
+                out.rekey = Some(None);
+                return Ok(out);
+            }
+            // An image the panel has already checked and stored under `file`.
+            "emoji.add" => {
+                let name = emoji_name(&record["name"])?;
+                let taken = tx
+                    .prepare("SELECT 1 FROM emojis WHERE name=?1")
+                    .and_then(|mut found| found.exists([&name]))
+                    .map_err(failed)?;
+                if taken {
+                    return Err((
+                        "invalid",
+                        format!("There is already an emoji called :{name}:."),
+                    ));
+                }
+                let (file, kind, size) = (&record["file"], &record["type"], &record["size"]);
+                tx.execute(
+                    "INSERT INTO emojis (id,name,type,size,created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![file.as_str(), name, kind.as_str(), size.as_i64(), now()],
+                )
+                .map_err(failed)?;
+                audit(tx, &actor, "emoji.add", &format!(":{name}:"))?;
+                out.everyone
+                    .push(json!({"event":"emojis","emojis":emojis(tx).map_err(failed)?}));
+                out.reply.insert(
+                    "emoji".into(),
+                    json!({"id":file,"name":name,"type":kind,"size":size}),
+                );
+                return Ok(out);
+            }
+            "emoji.delete" => {
+                let id = record["id"].as_str().unwrap_or("");
+                let name: Option<String> = tx
+                    .query_row("SELECT name FROM emojis WHERE id=?1", [id], |r| r.get(0))
+                    .optional()
+                    .map_err(failed)?;
+                let name = name.ok_or(("not_found", "That emoji no longer exists.".to_owned()))?;
+                tx.execute("DELETE FROM emojis WHERE id=?1", [id])
+                    .map_err(failed)?;
+                out.remove.push(id.to_owned());
+                audit(tx, &actor, "emoji.delete", &format!(":{name}:"))?;
+                out.everyone
+                    .push(json!({"event":"emojis","emojis":emojis(tx).map_err(failed)?}));
+                return Ok(out);
+            }
+            "member.roles"
+            | "member.admin"
+            | "member.unban"
+            | "channel.permissions"
+            | "category.image" => {}
+            op if crate::structure::handles(op) => {}
+            _ => return Err(("invalid", "Unknown request.".into())),
+        }
+    }
+    if crate::files::handles(op) || crate::files::internal(op) {
+        crate::files::apply(tx, request, &mut out)?;
+        return Ok(out);
+    }
+    if matches!(op, "e2ee.keys" | "e2ee.commit") {
+        crate::keys::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::messages::handles(op) {
+        crate::messages::apply(tx, state, request, &mut out)?;
+        // A new thread is one more place its channel's readers can see.
+        if out.threads {
+            for &user in &request.online {
+                let id = i64::try_from(user).map_err(failed)?;
+                out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+            }
+        }
+        return Ok(out);
+    }
+    // Who can read each channel with text keys, to see whose readers change.
+    let before = crate::keys::readers(tx)?;
+    match op {
+        "member.roles" => {
+            let wanted = strings(&record["roleIds"], "Roles", 1000)?;
+            set_roles(tx, &actor, &record["userId"], wanted, &mut out)?;
+        }
+        // A shortcut for giving or taking the Admin role.
+        "member.admin" => {
+            let (target, _) = member(tx, &record["userId"])?;
+            let mut wanted = tx
+                .prepare("SELECT role_id FROM member_roles WHERE member_id=?1 AND role_id NOT IN ('admin','everyone')")
+                .and_then(|mut s| s.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(failed)?;
+            if record["admin"] == true {
+                wanted.push("admin".into());
+            }
+            set_roles(tx, &actor, &record["userId"], wanted, &mut out)?;
+        }
+        "channel.permissions" => overrides(tx, &actor, record, &mut out)?,
+        "member.unban" => {
+            actor.require(Permission::Ban)?;
+            let target = record["userId"]
+                .as_u64()
+                .and_then(|id| i64::try_from(id).ok());
+            let lifted = match target {
+                Some(id) => tx
+                    .execute("DELETE FROM bans WHERE member_id=?1", [id])
+                    .map_err(failed)?,
+                None => 0,
+            };
+            let Some(target) = target.filter(|_| lifted > 0) else {
+                return Err(("not_found", "That person is not banned.".into()));
+            };
+            audit(tx, &actor, "member.unban", &target.to_string())?;
+            // Back in the member list, and their devices can be trusted again.
+            out.everyone.extend(known(tx, target)?);
+            let devices = crate::device::bundles(tx).map_err(failed)?;
+            out.everyone
+                .push(json!({"event":"devices","devices":devices}));
+            out.overseers.push(json!({"event":"bans","bans":bans(tx)?}));
+            out.unbanned = Some(target as u64);
+        }
+        "bans.list" => {
+            actor.require(Permission::Ban)?;
+            out.reply.insert("bans".into(), bans(tx)?);
+            return Ok(out);
+        }
+        // A page of everyone the server knows, by user id, banned people left out.
+        "member.list" => {
+            let after = match &record["after"] {
+                Value::Null => -1,
+                value => crate::structure::whole(value, 0, (1 << 53) - 1, "`after`")?,
+            };
+            let mut page = tx
+                .prepare(
+                    "SELECT id,username,left_at FROM members WHERE id>?1 AND left_server_at IS NULL
+                    AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?2",
+                )
+                .and_then(|mut s| {
+                    s.query_map(params![after, MEMBER_PAGE as i64 + 1], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<(i64, String, Option<i64>)>>>()
+                })
+                .map_err(failed)?;
+            let more = page.len() > MEMBER_PAGE;
+            page.truncate(MEMBER_PAGE);
+            let mut members = Vec::new();
+            for (member, name, last_seen) in page {
+                members.push(json!({"userId":member,"name":name,
+                    "roleIds":held(tx, member)?,"lastSeen":last_seen}));
+            }
+            out.reply.insert("members".into(), members.into());
+            out.reply.insert("more".into(), more.into());
+            return Ok(out);
+        }
+        "member.poke" => {
+            actor.require(Permission::Poke)?;
+            let (target, name) = member(tx, &record["userId"])?;
+            if target == id {
+                return Err(("invalid", "You can't poke yourself.".into()));
+            }
+            if !request.online.contains(&(target as u64)) {
+                return Err(("not_found", format!("{name} isn't connected.")));
+            }
+            let at = now();
+            let until: Option<i64> = tx
+                .query_row("SELECT timeout_until FROM members WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(failed)?;
+            if until.is_some_and(|until| until > at) {
+                return Err((
+                    "timed_out",
+                    "You are timed out and can't post for now.".into(),
+                ));
+            }
+            let sealed = match &record["sealed"] {
+                Value::Null => Value::Null,
+                sealed => check_poke(tx, sealed, id, target, at)?,
+            };
+            out.poke = Some((
+                request.actor,
+                target as u64,
+                json!({"event":"poke","from":id,"at":at,"sealed":sealed}),
+            ));
+            return Ok(out);
+        }
+        // A privilege key makes whoever redeems it an Admin, once.
+        "key.redeem" => {
+            let key = crate::structure::text(record["key"].as_str(), 64, "A privilege key", true)?;
+            let hash: String = (digest(&SHA256, key.as_bytes()).as_ref().iter())
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let used = tx
+                .execute(
+                    "UPDATE privilege_keys SET used_by=?1, used_at=?2 WHERE key_hash=?3 AND used_at IS NULL",
+                    params![actor.name, now(), hash],
+                )
+                .map_err(failed)?;
+            if used == 0 {
+                return Err((
+                    "invalid_key",
+                    "That privilege key is wrong or was already used.".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (?1,'admin',?2,'privilege key')",
+                params![id, now()],
+            )
+            .map_err(failed)?;
+            // The first-start key was kept readable for the panel; once any key is spent it goes.
+            tx.execute(
+                "DELETE FROM settings WHERE key='secret.initialPrivilegeKey'",
+                [],
+            )
+            .map_err(failed)?;
+            audit(tx, &actor, "key.redeem", "became admin")?;
+            out.everyone.extend(known(tx, id)?);
+        }
+        // Out of the member list until they sign in again: roles and devices go.
+        "member.leave" => {
+            for sql in [
+                "DELETE FROM member_roles WHERE member_id=?1",
+                "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+                "DELETE FROM devices WHERE user_id=?1",
+            ] {
+                tx.execute(sql, [id]).map_err(failed)?;
+            }
+            tx.execute(
+                "UPDATE members SET left_server_at=?1, left_at=?1 WHERE id=?2",
+                params![now(), id],
+            )
+            .map_err(failed)?;
+            audit(tx, &actor, "member.leave", actor.name)?;
+            let devices = crate::device::bundles(tx).map_err(failed)?;
+            out.everyone
+                .push(json!({"event":"member.forgotten","userId":id}));
+            out.everyone
+                .push(json!({"event":"devices","devices":devices}));
+            out.left = Some(request.actor);
+            out.rekey = Some(None);
+        }
+        "device.remove" => crate::keys::apply(tx, &actor, request, &mut out)?,
+        "channel.delete" if crate::messages::delete_thread(tx, request, &mut out)? => {}
+        // A category's own icon, checked and stored by the panel; none clears it.
+        "category.image" if request.panel => {
+            let id = record["categoryId"].as_str().unwrap_or("");
+            let found: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT name,image_file FROM categories WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(failed)?;
+            let (name, previous) =
+                found.ok_or(("not_found", "That category no longer exists.".to_owned()))?;
+            let file = record["file"].as_str();
+            tx.execute(
+                "UPDATE categories SET image_file=?1,image_type=?2,image_size=?3,image_version=image_version+?4 WHERE id=?5",
+                params![
+                    file,
+                    file.and(record["type"].as_str()),
+                    file.and(record["size"].as_i64()).unwrap_or(0),
+                    i64::from(file.is_some()),
+                    id
+                ],
+            )
+            .map_err(failed)?;
+            out.remove.extend(previous);
+            let what = if file.is_some() { "set" } else { "removed" };
+            audit(tx, &actor, "category.image", &format!("{name}: {what}"))?;
+            out.reply
+                .insert("category".into(), crate::structure::category_json(tx, id)?);
+        }
+        op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
+    }
+    if out.rekey.is_none() && !before.is_empty() {
+        let after = crate::keys::readers(tx)?;
+        let changed: Vec<String> = (after.into_iter())
+            .filter(|(channel, readers)| before.get(channel) != Some(readers))
+            .map(|(channel, _)| channel)
+            .collect();
+        if !changed.is_empty() {
+            out.rekey = Some(Some(changed));
+        }
+    }
+    for &user in &request.online {
+        let id = i64::try_from(user).map_err(failed)?;
+        out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+    }
+    Ok(out)
+}

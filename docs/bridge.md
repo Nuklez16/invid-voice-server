@@ -1,13 +1,15 @@
 # Voice Server upgrade path
 
-[Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23) covers two releases. Both are unreleased. Keep the signed update keys, platform paths and Protocol 2.
+[Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23) covers two releases. [Voice Server 1.0.0](https://github.com/Nuklez16/invid-voice-server/releases/tag/v1.0.0) was published on 15 December 2026 (Melbourne). The native successor remains in development. Keep the signed update keys, platform paths and Protocol 2.
 
 | Stage | Existing installation | Required result |
 |---|---|---|
 | 1.0.0 | New install or supported legacy server | Retain bundled Node, compiled panel and native relay. Start on the original data with schema 11 and the existing server ID. |
 | 1.1.0 | Verified 1.0.0 installation | Replace Node with native services only after parity, permission, data recovery and load tests pass. |
 
-Legacy clients read `voice-server/latest.json`. After approval the bridge publisher must first seed `voice-server/stable-v1.json`, verify the public copy, then expose the same signed 1.0.0 release at the legacy URL. Keep that release and its packages available indefinitely. Only the second URL advances to 1.1.0. Both are stable feeds. Do not publish a 1.0.x substitute. Neither forced updates nor a missing installation qualify for a direct native upgrade.
+Legacy clients read `voice-server/latest.json`. After approval the bridge publisher must first seed `voice-server/stable-v1.json`, verify the public copy, then expose the same signed 1.0.0 release at the legacy URL. Keep that release and its packages available indefinitely. Only the second URL advances to 1.1.0. Both are stable feeds. Do not publish a 1.0.x substitute. A forced update or missing version file cannot skip the bridge. New operators with no installation or retained data may install 1.1.0 directly once released.
+
+The separate native preflight `invid-control check-new-install <program directory> <data directory>` checks for absent program, data, .old and .new paths. It is read-only. The eventual installer must resolve the registered paths and check service registration, selected installation mode, retained backups and update ownership under an installation lock. It must reserve new paths exclusively. Ambiguous state needs recovery, never automatic initialisation. The published upgrade path continues to require 1.0.0 before a legacy server can receive 1.1.0.
 
 ## Recovery
 
@@ -130,3 +132,17 @@ The pinned recheck workflow now uses this second run. The TAR.GZ hash was unchan
 In all three cases the original setup executable refused to proceed and retained both trees. Recovery at this exact point was manual. The test confirmed that the normal path was absent, .old contained 0.5.4 and .new contained 1.0.0. It moved the staged tree aside, restored .old, reinstated the original run mode and account, then checked panel health, relay, certificate and stored data before retrying setup. Both private backup copies passed the data and access checks. The Linux interruption test also passed.
 
 This procedure assumes the new program has never run. If that cannot be established, preserve the live data, both program trees and the backup for reconciliation before attempting recovery. Never overwrite newer writes with a snapshot. Process termination does not cover power loss or storage failure.
+
+### Native 1.1.0 database preflight
+
+The read-only control command checks the 20 application tables in the same transaction as the integrity, foreign-key and identity checks. The fixture in `native/control/src/schema-11.json` comes from a fresh 1.0.0 Store. Each tuple records the column name, declared type, NOT NULL flag and primary-key position in SQLite column order. The application tables must be ordinary strict rowid tables. Unrelated operator tables are allowed. Do not repair the database by changing user_version or recreating a missing archive table.
+
+Run `cargo build --locked --manifest-path native/Cargo.toml -p invid-control` followed by `node native/control/tests/database.mjs native/target/debug/invid-control`. The fixture checks intact databases and rejects a missing epoch table, renamed override field, missing sealed messages field and a view substituted for devices. This check cannot prove that every historical record is present, validate all constraints or authenticate the installation.
+
+### Production bridge verification
+
+The v1.0.0 tag resolves to a16ae0e78dfdc41bc900488e369f6c9cc902dab1. The four release assets came from [master build 49380221739](https://github.com/Nuklez16/invid-voice-server/actions/runs/49380221739). The merged Windows relay differed from the earlier candidate. Both [setup and recovery](https://github.com/Nuklez16/invid-voice-server/actions/runs/49381498637) and [signed update and rollback](https://github.com/Nuklez16/invid-voice-server/actions/runs/49381543461) passed again against the actual release packages. The signed public latest.json and stable-v1.json were identical. Both public archives matched the signed lengths and digests and the original build bytes.
+
+The installed updater checks periodically. Updates may be disabled or held on individual installations. Check the panel version and logs before concluding an upgrade succeeded. Keep the original data and any pre-upgrade backup until server identity, channels, certificates and encrypted history have been verified.
+
+The same database preflight now parses stored roles, overrides and thread parents using the native permission evaluator. Invalid permissions and missing thread parents block the check. The database worker can read one member's grants using `permissions::read_access` in its current transaction. Rebuild snapshots after membership, grant, override or channel changes. A grant snapshot alone must never authorise a live packet. The native session and forwarding paths still require integration with device, moderation, encryption and subscription state.

@@ -15,6 +15,20 @@ function check(status) {
   assert.equal(child.status, status);
 }
 try {
+  const program = join(dir, "program");
+  const data = join(dir, "data");
+  function fresh(status) {
+    const child = spawnSync(process.argv[2], ["check-new-install", program, data]);
+    assert.ifError(child.error);
+    assert.equal(child.status, status);
+  }
+  fresh(0);
+  assert(!existsSync(program) && !existsSync(data));
+  for (const existing of [program, data, program + ".old", program + ".new"]) {
+    mkdirSync(existing);
+    fresh(1);
+    rmSync(existing, { recursive: true });
+  }
   check(1);
   assert(!existsSync(path));
   const store = new Store(path);
@@ -43,6 +57,26 @@ try {
     const db = new DatabaseSync(path);
     try { db.exec(sql); } finally { db.close(); }
   }
+  // Each rejected copy still has schema version 11 and a valid server ID.
+  for (const sql of [
+    "DROP TABLE epoch_wraps",
+    "UPDATE roles SET permissions='invalid' WHERE id='everyone'",
+    "UPDATE roles SET permissions='[\"*\"]' WHERE id='everyone'",
+    "UPDATE channels SET kind='thread', parent_id=NULL",
+    "ALTER TABLE channel_overrides RENAME COLUMN target TO other",
+    "ALTER TABLE messages DROP COLUMN sealed",
+    "ALTER TABLE devices RENAME TO original_devices; CREATE VIEW devices AS SELECT * FROM original_devices"
+  ]) {
+    edit(sql);
+    const changed = readFileSync(path);
+    bridge(1);
+    check(1);
+    assert.deepEqual(readFileSync(path), changed);
+    writeFileSync(path, before);
+    bridge(0);
+  }
+  edit("CREATE TABLE operator_notes (note TEXT)");
+  bridge(0);
   edit("PRAGMA user_version=12");
   bridge(1);
   check(1);

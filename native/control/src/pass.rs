@@ -48,6 +48,26 @@ pub struct Identity {
 
 pub struct Keys(HashMap<String, [u8; 32]>);
 impl Keys {
+    /// No keys: every pass is refused until some are fetched.
+    pub fn none() -> Self {
+        Self(HashMap::new())
+    }
+
+    /// Whether the key a pass says it was signed with is held. A pass that
+    /// names none counts as known: fetching keys again would not help it.
+    pub fn knows(&self, pass: &str) -> bool {
+        let header = pass
+            .split('.')
+            .next()
+            .and_then(|part| B64.decode(part).ok());
+        let header: Option<serde_json::Value> =
+            header.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        match header.as_ref().and_then(|header| header["kid"].as_str()) {
+            Some(kid) => self.0.contains_key(kid),
+            None => true,
+        }
+    }
+
     /// Reject ambiguous key IDs. Leave the previous key set in use on error.
     pub fn from_jwks(data: &[u8]) -> Result<Self, Refusal> {
         #[derive(Deserialize)]

@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
     #[serde(rename = "channel.view")]
     View,
@@ -48,6 +48,10 @@ pub enum Permission {
 #[derive(Default, Clone, Copy)]
 pub struct Grants(u32);
 impl Grants {
+    /// Every permission, as an Admin or the panel holds them.
+    pub fn all() -> Self {
+        Grants(u32::MAX)
+    }
     pub fn contains(self, key: Permission) -> bool {
         self.0 & (1 << key as u32) != 0
     }
@@ -195,6 +199,43 @@ impl Access {
         }
         Ok(result)
     }
+    /// Server-wide permissions by name, as the application reads them:
+    /// `*` alone for an Admin.
+    pub fn keys(&self) -> Vec<serde_json::Value> {
+        use Permission::*;
+        if self.admin {
+            return vec!["*".into()];
+        }
+        [
+            View,
+            Connect,
+            Speak,
+            Share,
+            Send,
+            Attach,
+            React,
+            MentionEveryone,
+            ManageText,
+            BypassSlowmode,
+            CreateThread,
+            ManageChannels,
+            Poke,
+            Kick,
+            Move,
+            Mute,
+            Ban,
+            ManageRoles,
+            ManageServer,
+        ]
+        .into_iter()
+        .filter(|key| self.server.contains(*key))
+        .filter_map(|key| serde_json::to_value(key).ok())
+        .collect()
+    }
+    /// Holds every permission and outranks everyone.
+    pub fn admin(&self) -> bool {
+        self.admin
+    }
     pub fn highest(&self) -> u32 {
         self.highest
     }
@@ -221,4 +262,287 @@ impl Access {
         self.cache.insert(base.to_owned(), grants);
         Some(grants)
     }
+}
+
+/// Read one consistent set of channel and role rules from a schema 11
+/// transaction. Only the database worker should call this. Session checks,
+/// device revocation and subscriptions remain separate requirements.
+pub fn read_access(
+    tx: &rusqlite::Transaction<'_>,
+    member_id: i64,
+) -> Result<Access, Box<dyn std::error::Error>> {
+    if !tx
+        .prepare("SELECT 1 FROM members WHERE id=?1")?
+        .exists([member_id])?
+    {
+        return Err("unknown member".into());
+    }
+    let held = tx
+        .prepare("SELECT role_id FROM member_roles WHERE member_id=?1")?
+        .query_map([member_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    read_rules(tx, &held)
+}
+
+/// Parse every rule during preflight, including rules for currently empty roles.
+pub(crate) fn read_rules(
+    tx: &rusqlite::Transaction<'_>,
+    held: &[String],
+) -> Result<Access, Box<dyn std::error::Error>> {
+    Policy::load(tx)?.with(held)
+}
+
+/// Every role, override and channel, read once to work out what many
+/// members may do.
+pub(crate) struct Policy {
+    roles: Vec<Role>,
+    overrides: Vec<Override>,
+    channels: HashSet<String>,
+    parents: HashMap<String, String>,
+    held: HashMap<i64, Vec<String>>,
+}
+
+impl Policy {
+    pub fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut roles = Vec::new();
+        let mut stmt = tx.prepare("SELECT id, position, permissions FROM roles")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            roles.push(Role {
+                id: row.get(0)?,
+                position: row.get(1)?,
+                permissions: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+            });
+        }
+        let mut channels = HashSet::new();
+        let mut parents = HashMap::new();
+        let mut stmt = tx.prepare("SELECT id, kind, parent_id FROM channels")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if id.is_empty() {
+                return Err("missing channel id".into());
+            }
+            match row.get_ref(1)?.as_str()? {
+                "voice" | "text" => {
+                    channels.insert(id);
+                }
+                "thread" => {
+                    parents.insert(id, row.get(2)?);
+                }
+                _ => return Err("unknown channel kind".into()),
+            }
+        }
+        let mut overrides = Vec::new();
+        let mut stmt =
+            tx.prepare("SELECT channel_id, target, allow, deny FROM channel_overrides")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            overrides.push(Override {
+                channel_id: row.get(0)?,
+                target: row.get(1)?,
+                allow: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+                deny: serde_json::from_str(row.get_ref(3)?.as_str()?)?,
+            });
+        }
+        let mut held: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut stmt = tx.prepare("SELECT member_id, role_id FROM member_roles")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            held.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        Ok(Self {
+            roles,
+            overrides,
+            channels,
+            parents,
+            held,
+        })
+    }
+
+    fn with(&self, held: &[String]) -> Result<Access, Box<dyn std::error::Error>> {
+        Access::new(
+            &self.roles,
+            held,
+            &self.overrides,
+            self.channels.clone(),
+            self.parents.clone(),
+        )
+        .map_err(|_| "invalid stored permission policy".into())
+    }
+
+    /// What `user` may do, from the roles they hold.
+    pub fn access(&self, user: i64) -> Result<Access, Box<dyn std::error::Error>> {
+        self.with(self.held.get(&user).map_or(&[], Vec::as_slice))
+    }
+}
+
+/// Protocol 2 sidebar events for a verified member. Build the entire view
+/// from the registration transaction before sending any part of it.
+/// What a member may do in each voice channel they can see, and whether
+/// they manage channels (which lets them into a full one).
+pub(crate) fn voice(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+) -> Result<(HashMap<String, crate::device::Voice>, bool), Box<dyn std::error::Error>> {
+    use Permission::*;
+    let mut access = read_access(tx, user)?;
+    let manage = access.server().contains(ManageChannels);
+    let mut rights = HashMap::new();
+    let mut stmt = tx.prepare_cached(
+        "SELECT id,bitrate,screenshare,user_limit,name FROM channels WHERE kind='voice'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let grants = access.channel(&id).ok_or("missing channel")?;
+        if !grants.contains(View) {
+            continue;
+        }
+        rights.insert(
+            id,
+            crate::device::Voice {
+                connect: grants.contains(Connect),
+                speak: grants.contains(Speak),
+                share: grants.contains(Share) && r.get::<_, bool>(2)?,
+                bitrate: u32::try_from(r.get::<_, i64>(1)?)?.clamp(6000, 510_000),
+                limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
+                name: r.get(4)?,
+            },
+        );
+    }
+    Ok((rights, manage))
+}
+
+pub(crate) fn sidebar(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    use Permission::*;
+    use serde_json::{Value, json};
+    let mut access = read_access(tx, user)?;
+    let mut channels = Vec::new();
+    let mut permissions = serde_json::Map::new();
+    let mut used = HashSet::new();
+    let mut stmt = tx.prepare_cached("SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit FROM channels WHERE kind != 'thread' ORDER BY position,created_at")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let grants = access.channel(&id).ok_or("missing channel")?;
+        if !grants.contains(View) {
+            continue;
+        }
+        let category: Option<String> = r.get(10)?;
+        if let Some(id) = &category {
+            used.insert(id.clone());
+        }
+        let allowed: Vec<_> = [
+            View,
+            Connect,
+            Speak,
+            Share,
+            Send,
+            Attach,
+            React,
+            MentionEveryone,
+            ManageText,
+            BypassSlowmode,
+            CreateThread,
+        ]
+        .into_iter()
+        .filter(|p| grants.contains(*p))
+        .collect();
+        permissions.insert(id.clone(), serde_json::to_value(allowed)?);
+        channels.push(json!({
+            "id":id,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
+            "topic":r.get::<_,String>(3)?,"position":r.get::<_,i64>(4)?,
+            "parentId":r.get::<_,Option<String>>(5)?,"codec":"opus","bitrate":r.get::<_,i64>(6)?,
+            "screenshare":r.get::<_,bool>(7)?,"isDefault":r.get::<_,bool>(8)?,
+            "slowmode":r.get::<_,i64>(9)?,"categoryId":category,
+            "description":r.get::<_,String>(11)?,"userLimit":r.get::<_,i64>(12)?
+        }));
+    }
+    let mut categories = Vec::new();
+    let mut stmt=tx.prepare_cached("SELECT id,name,icon,position,image_file IS NOT NULL,image_version FROM categories ORDER BY position,created_at")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        if !access.server().contains(ManageChannels) && !used.contains(&id) {
+            continue;
+        }
+        let image = if r.get::<_, bool>(4)? {
+            Value::String(format!(
+                "/api/category-icons/{id}?v={}",
+                r.get::<_, i64>(5)?
+            ))
+        } else {
+            Value::Null
+        };
+        categories.push(json!({"id":id,"name":r.get::<_,String>(1)?,"icon":r.get::<_,String>(2)?,"position":r.get::<_,i64>(3)?,"image":image}));
+    }
+    let events = vec![
+        json!({"event":"channels","channels":channels}),
+        json!({"event":"categories","categories":categories}),
+        json!({"event":"permissions","permissions":permissions}),
+    ];
+    if serde_json::to_vec(&events)?.len() > 4 * 1024 * 1024 {
+        return Err("sidebar too large".into());
+    }
+    Ok(events)
+}
+
+#[test]
+fn sidebar_matches_store_and_rechecks_role_changes() {
+    use serde_json::{Value, json};
+    let fixture = std::process::Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+      import { Store } from '../../src/store.ts';
+      import { seedSidebar } from './tests/sidebar.mjs';
+      import { mkdtempSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+      const dir=mkdtempSync(join(tmpdir(),'invid-sidebar-'));
+      const store=new Store(join(dir,'fixture.db'));
+      store.touchMember(7,'Sam',null);
+      const expected=seedSidebar(store);
+      const all=store.channels();
+      const categories=store.categories();
+      store.close();
+      console.log(JSON.stringify({dir,expected,all,categories}));
+    "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let data: Value = serde_json::from_slice(&fixture.stdout).unwrap();
+    let dir = std::path::Path::new(data["dir"].as_str().unwrap());
+    let mut db = rusqlite::Connection::open(dir.join("fixture.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let expected = &data["expected"];
+    let normal = vec![
+        json!({"event":"channels","channels":expected["channels"]}),
+        json!({"event":"categories","categories":expected["categories"]}),
+        json!({"event":"permissions","permissions":expected["channelPermissions"]}),
+    ];
+    assert!(sidebar(&tx, 99).is_err());
+    assert_eq!(sidebar(&tx, 7).unwrap(), normal);
+    tx.execute("INSERT INTO member_roles(member_id,role_id,granted_by,granted_at) VALUES(7,'admin','test',1)",[]).unwrap();
+    let admin = sidebar(&tx, 7).unwrap();
+    assert_eq!(admin[0]["channels"], data["all"]);
+    assert_eq!(admin[1]["categories"], data["categories"]);
+    assert_ne!(admin, normal);
+    tx.execute("DELETE FROM member_roles WHERE member_id=7", [])
+        .unwrap();
+    assert_eq!(sidebar(&tx, 7).unwrap(), normal);
+    tx.rollback().unwrap();
+    drop(db);
+    std::fs::remove_file(dir.join("fixture.db")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

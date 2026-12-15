@@ -1,0 +1,2318 @@
+//! Protocol 2 admission against a fixed read-only policy snapshot. A connected
+//! peer is awaiting device registration and holds no channel or media rights.
+//! A registered device may join one voice channel it is allowed to connect
+//! to. Media opens only through a confirmed group (see rooms.rs).
+use crate::{
+    admission::{Admission, Error, Policy},
+    lease::Lease,
+    pass::{Keys, Passes, Refusal},
+    rooms::{Out, Participant, Rooms},
+};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use http_body_util::BodyExt;
+use hyper::{
+    Request, StatusCode as Code,
+    body::{Bytes, Incoming},
+};
+use invid_relay::{Command, Grant, Relay};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use zeroize::Zeroizing;
+
+pub(super) struct Security {
+    pub database: crate::device::Worker,
+    /// Invid's public keys, replaced whole when they are fetched again.
+    pub keys: std::sync::RwLock<Arc<Keys>>,
+    /// Where newer keys come from, when this service fetches them itself.
+    pub source: Option<crate::fetch::Source>,
+    pub password: std::sync::RwLock<Option<Zeroizing<String>>>,
+    /// Whether a change made by another program is taken up (the service)
+    /// or ends every session (a staged copy under test).
+    pub adopt: bool,
+    /// Replaced whole when someone is banned here; a login reads one copy.
+    pub banned: std::sync::RwLock<Arc<HashSet<u64>>>,
+    /// Where uploads and icons are kept, beside the database.
+    pub files: Option<std::path::PathBuf>,
+}
+
+struct Entry {
+    /// The connection's measured round trip, in milliseconds.
+    ping: Option<u64>,
+    /// A digest of the session token, which opens file transfers over HTTPS.
+    token: [u8; 32],
+    user: u64,
+    name: String,
+    avatar: Option<String>,
+    challenge: String,
+    device: String,
+    joined: bool,
+    saving: bool,
+    deadline: Option<Instant>,
+    member: Option<crate::device::Member>,
+    status: crate::status::State,
+    /// The device's Ed25519 key, once registered.
+    signing_key: String,
+    /// The voice channel this device is in.
+    channel: Option<String>,
+    voice: HashMap<String, crate::device::Voice>,
+    manage: bool,
+    /// May ban, and so is told when the ban list changes.
+    overseer: bool,
+    /// The sidebar and identity records last sent, by event name, so only
+    /// what changed is sent again.
+    seen: HashMap<String, String>,
+    opened: Instant,
+    /// Channels and threads this member can see.
+    visible: HashSet<String>,
+    /// The connection figures this device last reported, and when.
+    stats: Option<(Instant, Value)>,
+    frame_ms: u32,
+    /// Registration order. The earliest member of a channel leads its group.
+    order: u64,
+    lease: Lease,
+}
+
+/// How long a dropped connection's place in a full channel is kept for it.
+const SEAT: Duration = Duration::from_secs(120);
+/// Pokes one person may send in a window, to anyone.
+/// Channel and category changes one person may make at once; one more each second.
+const CHANGES: f64 = 10.0;
+const QUALITY: Duration = Duration::from_secs(5);
+const SWEEP: Duration = Duration::from_secs(10 * 60);
+
+/// How often housekeeping runs. A build for testing may shorten it.
+fn sweep_every() -> Duration {
+    let asked = cfg!(debug_assertions)
+        .then(|| std::env::var("INVID_VOICE_SWEEP_MS").ok())
+        .flatten();
+    asked
+        .and_then(|ms| ms.parse().ok())
+        .map_or(SWEEP, Duration::from_millis)
+}
+const POKE_BURST: usize = 5;
+const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// How long a device has to answer a request for a text epoch, and how
+/// often holders are asked to share one.
+const TEXT_ASK: Duration = Duration::from_secs(30);
+
+/// A text epoch a channel is owed.
+#[derive(Default)]
+struct Pending {
+    epoch: u64,
+    asked: Option<String>,
+    tried: HashSet<String>,
+    since: Option<Instant>,
+}
+const STRIKE: Duration = Duration::from_secs(30);
+const STRIKE_MAX: Duration = Duration::from_secs(600);
+const REJECTS_PER_LEADER: usize = 3;
+const FAILED: &str =
+    "Voice encryption could not be confirmed. Check device security codes and rejoin.";
+
+/// Voice state shared by every session. Lock it only while holding the
+/// sessions lock, never the other way round.
+#[derive(Default)]
+struct Voice {
+    rooms: Rooms,
+    /// Places kept for members whose connection dropped, by user.
+    seats: HashMap<u64, (String, Instant)>,
+    /// Devices that stalled or spoiled a group, kept out of voice for a while.
+    strikes: HashMap<String, (u32, Instant)>,
+    /// When each leader reported a bad key package, by device.
+    rejects: HashMap<String, Vec<Instant>>,
+    /// When connection quality was last compared, and what was last sent.
+    quality: (Option<Instant>, String),
+    /// What each person has left to spend on channel and category changes.
+    budgets: HashMap<u64, (f64, Instant)>,
+    /// The groups that protect each channel's text.
+    texts: crate::texts::Texts,
+    /// When each person last poked someone, to keep pokes from flooding.
+    pokes: HashMap<u64, Vec<Instant>>,
+    /// Channels owed a new text epoch, and which device was asked for it.
+    rekeys: HashMap<String, Pending>,
+    /// Set when who is connected changed while an epoch is owed.
+    redispatch: bool,
+    /// When holders were last asked to share a channel's epochs with a device.
+    needs: HashMap<String, Instant>,
+    /// People kicked and not yet back: new text keys are withheld from them.
+    kicked: HashSet<u64>,
+    registered: u64,
+}
+
+impl Voice {
+    fn strike(&mut self, device: &str, now: Instant) {
+        let count = self.strikes.get(device).map_or(0, |(count, _)| *count) + 1;
+        let wait = STRIKE
+            .saturating_mul(1u32 << (count - 1).min(8))
+            .min(STRIKE_MAX);
+        self.strikes.insert(device.to_owned(), (count, now + wait));
+    }
+    /// Seconds this device must wait before joining voice again, or 0.
+    fn cooldown(&self, device: &str, now: Instant) -> u64 {
+        self.strikes.get(device).map_or(0, |(_, until)| {
+            until.saturating_duration_since(now).as_secs_f64().ceil() as u64
+        })
+    }
+}
+
+pub(super) struct Sessions {
+    relay: Arc<Relay>,
+    admission: Admission,
+    security: Security,
+    /// What apps are told of the server; its name can change while it runs.
+    server: std::sync::RwLock<Value>,
+    max_users: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+    invalid: AtomicBool,
+    /// Off while the operator has stopped voice from the panel.
+    enabled: AtomicBool,
+    entries: Mutex<HashMap<String, Entry>>,
+    voice: Mutex<Voice>,
+    /// Bytes of uploads still arriving, which count against the storage limit.
+    pub(super) incoming: std::sync::atomic::AtomicI64,
+    swept: Mutex<Instant>,
+}
+
+fn digest(token: &[u8]) -> [u8; 32] {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token);
+    hash.as_ref().try_into().expect("SHA-256")
+}
+
+fn random() -> Result<String, Error> {
+    let mut value = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(&mut *value)
+        .map_err(|_| Error::Unavailable)?;
+    Ok(B64.encode(value.as_slice()))
+}
+
+fn failure(status: Code, error: &str) -> (Code, Bytes) {
+    let body = json!({"ok":false,"error":error,"message":"Session request refused."});
+    (status, Bytes::from(body.to_string()))
+}
+
+impl Sessions {
+    pub(super) fn new(
+        security: Security,
+        info: &super::discovery::Info,
+        relay: Arc<Relay>,
+    ) -> Self {
+        Self {
+            admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
+            server: std::sync::RwLock::new(
+                json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour}),
+            ),
+            max_users: (info.max_users as usize).into(),
+            entries: Mutex::default(),
+            voice: Mutex::default(),
+            incoming: Default::default(),
+            swept: Mutex::new(Instant::now()),
+            changed: Default::default(),
+            invalid: AtomicBool::new(false),
+            enabled: AtomicBool::new(true),
+            security,
+            relay,
+        }
+    }
+
+    /// Another program changed the database (a setting, a privilege key, a
+    /// ban): what each session may do is read again, and what changed is sent.
+    /// False when it could not be read, and is owed again.
+    async fn resync(&self) -> bool {
+        self.security.database.adopt().await;
+        let Ok(now) = self.internal(None, json!({"op":"resync"})).await else {
+            return false;
+        };
+        let bans: HashSet<u64> = (now["bans"].as_array().into_iter().flatten())
+            .filter_map(Value::as_u64)
+            .collect();
+        {
+            let mut entries = self.entries.lock().expect("sessions");
+            let gone: Vec<String> = (entries.iter())
+                .filter(|(_, e)| bans.contains(&e.user))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in gone {
+                self.drop_entry(&mut entries, &id, false);
+            }
+        }
+        *self.security.banned.write().expect("bans") = Arc::new(bans);
+        let password = now["password"].as_str().filter(|hash| !hash.is_empty());
+        *self.security.password.write().expect("password") =
+            password.map(|hash| Zeroizing::new(hash.to_owned()));
+        if let Some(most) = now["maxUsers"]
+            .as_str()
+            .and_then(|text| text.parse::<usize>().ok())
+        {
+            self.max_users.store(most, Ordering::Relaxed);
+        }
+        let renamed = {
+            let mut server = self.server.write().expect("server");
+            let before = server.clone();
+            if let Some(name) = now["name"].as_str() {
+                server["name"] = name.into();
+            }
+            server["nameColour"] = now["nameColour"].clone();
+            (*server != before).then(|| server.clone())
+        };
+        if let Some(server) = renamed {
+            let entries = self.entries.lock().expect("sessions");
+            for (id, _) in entries.iter().filter(|(_, e)| e.member.is_some()) {
+                self.tell(id, json!({"event":"server","server":server}));
+            }
+        }
+        true
+    }
+
+    /// The parts of the public description that can change while running.
+    pub(super) fn describe(&self, info: &mut crate::discovery::Info) {
+        info.online = self.online();
+        info.max_users = self.max_users.load(Ordering::Relaxed) as u32;
+        info.password_required = self.security.password.read().expect("password").is_some();
+        if let Some(name) = self.server.read().expect("server")["name"].as_str() {
+            info.name = name.to_owned();
+        }
+    }
+
+    /// Whether applications may sign in. Turning it off ends every session.
+    pub(super) fn enable(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+        if !on {
+            self.close_all("Voice was stopped from the panel.");
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Reads again what another connection wrote, now instead of at the next check.
+    pub(super) async fn reread(&self) {
+        self.resync().await;
+    }
+
+    /// Tells every connected device the server is going, and ends its session.
+    pub(super) fn close_all(&self, reason: &str) {
+        let mut entries = self.entries.lock().expect("sessions");
+        let ids: Vec<String> = entries.keys().cloned().collect();
+        for id in ids {
+            if entries.get(&id).is_some_and(|e| e.member.is_some()) {
+                self.tell(&id, json!({"event":"closing","reason":reason}));
+            }
+            self.drop_entry(&mut entries, &id, false);
+        }
+        self.voice.lock().expect("voice").seats.clear();
+    }
+
+    // External edits invalidate the whole staged policy snapshot. Never
+    // keep existing grants alive until a subsequent login happens to check.
+    fn invalidate(&self) {
+        let mut entries = self.entries.lock().expect("sessions");
+        self.invalid.store(true, Ordering::Release);
+        entries.clear(); // Dropping every lease revokes tickets and peers.
+        self.voice.lock().expect("voice").seats.clear();
+        self.refresh(&mut entries);
+    }
+
+    fn tell(&self, session: &str, record: Value) -> bool {
+        self.relay
+            .apply(Command::Deliver {
+                session: Some(session.to_owned()),
+                sessions: vec![],
+                record,
+                text: false,
+            })
+            .is_ok()
+    }
+
+    /// Bring every voice room in line with who is in each channel now and
+    /// what they may publish. Call after anything that changes either, with
+    /// the sessions lock held. Unchanged rosters only have grants refreshed.
+    fn refresh(&self, entries: &mut HashMap<String, Entry>) {
+        let mut voice = self.voice.lock().expect("voice");
+        let now = Instant::now();
+        let mut out = Vec::new();
+        voice.rooms.sync(Self::participants(entries), now, &mut out);
+        if self.apply(entries, &mut voice, out, now) {
+            // Someone was put out of voice: the rosters without them.
+            let mut out = Vec::new();
+            voice.rooms.sync(Self::participants(entries), now, &mut out);
+            self.apply(entries, &mut voice, out, now);
+        }
+        // Text groups follow who is connected and may read each channel.
+        let mut out = Vec::new();
+        (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
+        self.text_tells(out);
+    }
+
+    fn tell_text(&self, session: &str, record: Value) -> bool {
+        self.relay
+            .apply(Command::Deliver {
+                session: Some(session.to_owned()),
+                sessions: vec![],
+                record,
+                text: true,
+            })
+            .is_ok()
+    }
+
+    /// What text groups have to say to their readers.
+    fn text_tells(&self, out: Vec<Out>) {
+        for item in out {
+            if let Out::Tell(session, record) = item {
+                self.tell_text(&session, record);
+            }
+        }
+    }
+
+    /// The connected devices that may read a channel's text, in the order
+    /// they registered: the first leads the channel's group.
+    fn readers(entries: &HashMap<String, Entry>, channel: &str) -> Vec<Participant> {
+        let mut list: Vec<(u64, Participant)> = (entries.iter())
+            .filter(|(_, e)| e.member.is_some() && e.visible.contains(channel))
+            .map(|(id, e)| {
+                let reader = Participant {
+                    session: id.clone(),
+                    device: e.device.clone(),
+                    sender: e.lease.sender(),
+                    user: e.user,
+                    channel: channel.to_owned(),
+                    microphone: false,
+                    screenshare: false,
+                    bitrate: 0,
+                    frame_ms: e.frame_ms,
+                    signing_key: e.signing_key.clone(),
+                };
+                (e.order, reader)
+            })
+            .collect();
+        list.sort_by_key(|(order, _)| *order);
+        list.into_iter().map(|(_, reader)| reader).collect()
+    }
+
+    /// A step in agreeing a channel's text group.
+    fn text_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let now = Instant::now();
+        let channel = record["channelId"].as_str().unwrap_or("").to_owned();
+        let mut out = Vec::new();
+        let mut voice = self.voice.lock().expect("voice");
+        let reply = if record["op"] == "text.prepare" {
+            let readers = Self::readers(entries, &channel);
+            match voice.texts.prepare(&channel, id, readers, now, &mut out) {
+                Ok((generation, ready)) => {
+                    json!({"re":re,"ok":true,"generation":generation,"ready":ready})
+                }
+                Err(crate::texts::Busy(code, message, wait)) => {
+                    let mut refusal = json!({"re":re,"ok":false,"error":code,"message":message});
+                    if let Some(wait) = wait {
+                        refusal["retryAfter"] = wait.into();
+                    }
+                    refusal
+                }
+            }
+        } else {
+            match voice.texts.handle(id, record, now, &mut out) {
+                Ok(()) => json!({"re":re,"ok":true}),
+                Err(crate::rooms::Refusal(code, message)) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+            }
+        };
+        let mut left = false;
+        for item in out {
+            match item {
+                Out::Tell(session, record) => {
+                    self.tell_text(&session, record);
+                }
+                Out::Reject { offender, leader } => {
+                    let key = entries.get(&leader).map(|e| e.device.clone());
+                    let recent = key.map_or(0, |device| {
+                        let list = voice.rejects.entry(device).or_default();
+                        list.retain(|at| now.saturating_duration_since(*at) < STRIKE_MAX);
+                        list.push(now);
+                        list.len()
+                    });
+                    if recent > REJECTS_PER_LEADER {
+                        // A leader rejecting everyone is the likelier fault.
+                        left |= self.eject(entries, &mut voice, &leader, true, now);
+                    } else {
+                        // The device whose key package failed sits out; the rest start again.
+                        voice.texts.strike(&channel, &offender, now);
+                        let mut out = Vec::new();
+                        (voice.texts).sync(
+                            |channel| Self::readers(entries, channel),
+                            now,
+                            &mut out,
+                        );
+                        self.text_tells(out);
+                    }
+                }
+                Out::Publish(_) => {}
+            }
+        }
+        drop(voice);
+        if left {
+            self.refresh(entries);
+        }
+        reply
+    }
+
+    fn participants(entries: &HashMap<String, Entry>) -> Vec<Participant> {
+        let mut list: Vec<(u64, Participant)> = entries
+            .iter()
+            .filter_map(|(id, e)| {
+                let member = e.member.as_ref()?;
+                let channel = e.channel.as_ref()?;
+                let rights = e.voice.get(channel).filter(|rights| rights.connect)?;
+                Some((
+                    e.order,
+                    Participant {
+                        session: id.clone(),
+                        device: e.device.clone(),
+                        sender: e.lease.sender(),
+                        user: e.user,
+                        channel: channel.clone(),
+                        microphone: rights.speak
+                            && !member.server_muted
+                            && !e.status.muted
+                            && !e.status.deafened,
+                        screenshare: rights.share && !member.server_muted,
+                        bitrate: rights.bitrate,
+                        frame_ms: e.frame_ms,
+                        signing_key: e.signing_key.clone(),
+                    },
+                ))
+            })
+            .collect();
+        list.sort_by_key(|(order, _)| *order);
+        list.into_iter().map(|(_, member)| member).collect()
+    }
+
+    /// Carry out what the rooms decided. Returns whether anyone left voice.
+    fn apply(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        voice: &mut Voice,
+        out: Vec<Out>,
+        now: Instant,
+    ) -> bool {
+        let mut left = false;
+        for item in out {
+            match item {
+                Out::Publish(media) => {
+                    let open = !media.room.is_empty();
+                    let grant =
+                        Grant::initial(media.session, media.device, media.user, media.sender)
+                            .media(
+                                open.then_some(media.room),
+                                media.microphone,
+                                media.screenshare,
+                                media.bitrate,
+                                media.frame_ms,
+                            );
+                    // The relay revokes a session whose identity disagrees.
+                    let _ = self.relay.apply(Command::Update { grant });
+                }
+                Out::Tell(session, record) => {
+                    self.tell(&session, record);
+                }
+                Out::Reject { offender, leader } => {
+                    let key = entries.get(&leader).map(|e| e.device.clone());
+                    let recent = key.map_or(0, |device| {
+                        let list = voice.rejects.entry(device).or_default();
+                        list.retain(|at| now.saturating_duration_since(*at) < STRIKE_MAX);
+                        list.push(now);
+                        list.len()
+                    });
+                    // A leader rejecting everyone is the likelier fault.
+                    let blamed = if recent > REJECTS_PER_LEADER {
+                        leader
+                    } else {
+                        offender
+                    };
+                    left |= self.eject(entries, voice, &blamed, true, now);
+                }
+            }
+        }
+        left
+    }
+
+    /// Put one session out of voice after a failed negotiation. Chat and
+    /// the member's other sessions are untouched.
+    fn eject(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        voice: &mut Voice,
+        session: &str,
+        strike: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = entries.get_mut(session) else {
+            return false;
+        };
+        if entry.channel.take().is_none() {
+            return false;
+        }
+        voice.seats.remove(&entry.user);
+        if strike {
+            voice.strike(&entry.device, now);
+        }
+        self.tell(
+            session,
+            json!({"event":"moved","channelId":null,"reason":FAILED}),
+        );
+        self.changed.notify_one();
+        true
+    }
+
+    /// Remove a session. A device that was in voice keeps its place in the
+    /// channel for a while, so a dropped connection can come back to it.
+    fn drop_entry(&self, entries: &mut HashMap<String, Entry>, id: &str, keep_seat: bool) {
+        let Some(entry) = entries.remove(id) else {
+            return;
+        };
+        // One announcement for each registered device that goes.
+        if entry.member.is_some() {
+            self.changed.notify_one();
+            {
+                let mut voice = self.voice.lock().expect("voice");
+                voice.redispatch = true;
+                // The text groups it was reading go on without it.
+                voice.texts.forget(id);
+                let mut out = Vec::new();
+                let now = Instant::now();
+                (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
+                self.text_tells(out);
+            }
+            let online = |e: &Entry| e.user == entry.user && e.member.is_some();
+            if !entries.values().any(online) {
+                self.security.database.left(entry.user);
+            }
+        }
+        if let Some(channel) = entry.channel.clone() {
+            if keep_seat {
+                self.voice
+                    .lock()
+                    .expect("voice")
+                    .seats
+                    .insert(entry.user, (channel, Instant::now() + SEAT));
+            }
+            drop(entry); // Revokes the relay peer before the roster changes.
+            self.refresh(entries);
+        }
+    }
+
+    /// A request that changes who may do what. The database worker checks
+    /// it and answers; a refusal to queue it is returned to send now.
+    fn administer(
+        self: &Arc<Self>,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Option<Value> {
+        let re = record["id"].clone();
+        let entry = entries.get(id).expect("current session");
+        if record["op"] == "member.poke" {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.pokes.entry(entry.user).or_default();
+            recent.retain(|at| now.saturating_duration_since(*at) < POKE_WINDOW);
+            if recent.len() >= POKE_BURST {
+                let wait = (recent[0] + POKE_WINDOW).saturating_duration_since(now);
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait.as_millis() as u64}),
+                );
+            }
+        }
+        // Each of these can send everyone a channel list, so one person
+        // looping them would flood every connection.
+        if matches!(
+            record["op"].as_str(),
+            Some(
+                "channel.create"
+                    | "channel.update"
+                    | "channel.delete"
+                    | "channel.reorder"
+                    | "channel.permissions"
+                    | "category.create"
+                    | "category.update"
+                    | "category.delete"
+            )
+        ) {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            if voice.budgets.len() > 10_000 {
+                voice.budgets.clear();
+            }
+            let (tokens, at) = voice.budgets.entry(entry.user).or_insert((CHANGES, now));
+            *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64()).min(CHANGES);
+            *at = now;
+            if *tokens < 1.0 {
+                let wait = ((1.0 - *tokens) * 1000.0).ceil() as u64;
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing channels too quickly.","retryAfter":wait}),
+                );
+            }
+            *tokens -= 1.0;
+        }
+        let request = self.request(entries, Some(id), record.clone());
+        let text = record["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("text."));
+        let Some(done) = self.security.database.administer(request) else {
+            return Some(
+                json!({"re":re,"ok":false,"error":"busy","message":"The server is busy. Try again."}),
+            );
+        };
+        let (owner, id) = (self.clone(), id.to_owned());
+        let record_id = re.clone();
+        tokio::spawn(async move {
+            let mut left = None;
+            let mut rekey = None;
+            let reply = match done.await {
+                Ok(Ok(mut change)) => {
+                    let mut reply = std::mem::take(&mut change.reply);
+                    left = change.left;
+                    rekey = change.rekey.take();
+                    let refusal = change.refusal.take();
+                    owner.applied(change);
+                    reply.insert("re".into(), re);
+                    match refusal {
+                        None => {
+                            reply.insert("ok".into(), true.into());
+                        }
+                        Some((code, message, extra)) => {
+                            reply = extra;
+                            reply.insert("re".into(), record_id.clone());
+                            reply.insert("ok".into(), false.into());
+                            reply.insert("error".into(), code.into());
+                            reply.insert("message".into(), message.into());
+                        }
+                    }
+                    Value::Object(reply)
+                }
+                Ok(Err((code, message))) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+                Err(_) => {
+                    json!({"re":re,"ok":false,"error":"unavailable","message":"The server could not save that."})
+                }
+            };
+            match text {
+                true => owner.tell_text(&id, reply),
+                false => owner.tell(&id, reply),
+            };
+            if rekey.is_some() {
+                owner.rekey(rekey).await;
+            }
+            // After the reply: the leaver's application sees ok first, then
+            // "left" as its sessions end.
+            if let Some(user) = left {
+                let mut entries = owner.entries.lock().expect("sessions");
+                owner.voice.lock().expect("voice").seats.remove(&user);
+                let ids: Vec<String> = (entries.iter())
+                    .filter(|(_, e)| e.user == user)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in ids {
+                    owner.tell(&id, json!({"event":"left","reason":""}));
+                    owner.drop_entry(&mut entries, &id, false);
+                }
+            }
+        });
+        None
+    }
+
+    /// A request as the database worker takes it, from a session or, with
+    /// none, from the server itself.
+    fn request(
+        &self,
+        entries: &HashMap<String, Entry>,
+        id: Option<&str>,
+        record: Value,
+    ) -> crate::admin::Request {
+        let entry = id.and_then(|id| entries.get(id));
+        let mut online: Vec<u64> = (entries.values())
+            .filter(|e| e.member.is_some())
+            .map(|e| e.user)
+            .collect();
+        online.sort_unstable();
+        online.dedup();
+        // One lock at a time: a guard taken inside the request would be held to its end.
+        let (kicked, generations) = {
+            let voice = self.voice.lock().expect("voice");
+            let generations = match (id, record["op"].as_str()) {
+                (Some(id), Some("text.send" | "text.edit")) => voice.texts.generations(id),
+                _ => HashMap::new(),
+            };
+            (voice.kicked.iter().copied().collect(), generations)
+        };
+        crate::admin::Request {
+            actor: entry.map_or(0, |e| e.user),
+            actor_name: entry.map_or_else(String::new, |e| e.name.clone()),
+            panel: false,
+            record,
+            online,
+            device: entry.map_or_else(String::new, |e| e.device.clone()),
+            devices: Self::devices(entries),
+            kicked,
+            storage: self.security.files.is_some(),
+            generations,
+        }
+    }
+
+    /// The registered session a token belongs to, while its connection is open.
+    pub(super) fn caller(&self, token: &str) -> Option<String> {
+        use subtle::ConstantTimeEq;
+        let given = digest(token.as_bytes());
+        let entries = self.entries.lock().expect("sessions");
+        (entries.iter())
+            .find(|(_, e)| e.member.is_some() && bool::from(e.token.ct_eq(&given)))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Where stored files are kept, if anywhere.
+    pub(super) fn storage(&self) -> Option<&std::path::Path> {
+        self.security.files.as_deref()
+    }
+
+    /// A step the server takes for itself, for `session` or for nobody: the
+    /// reply's fields, or a refusal with its extra fields.
+    /// A change the signed-in operator asked the web panel for.
+    pub(super) async fn panel(
+        &self,
+        record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        match self.run(None, record.clone(), true).await {
+            // Something else wrote to the database since it was last read
+            // (the panel's own connection, or the command line): read it and ask again.
+            Err(("unavailable", ..)) => {
+                self.resync().await;
+                self.run(None, record, true).await
+            }
+            done => done,
+        }
+    }
+
+    pub(super) async fn internal(
+        &self,
+        session: Option<&str>,
+        record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        self.run(session, record, false).await
+    }
+
+    async fn run(
+        &self,
+        session: Option<&str>,
+        record: Value,
+        panel: bool,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        let busy = || {
+            (
+                "busy",
+                "The server is busy. Try again.".to_owned(),
+                Default::default(),
+            )
+        };
+        let request = {
+            let entries = self.entries.lock().expect("sessions");
+            if session.is_some_and(|id| entries.get(id).is_none_or(|e| e.member.is_none())) {
+                return Err((
+                    "signed_out",
+                    "Connect to the server first.".into(),
+                    Default::default(),
+                ));
+            }
+            let mut request = self.request(&entries, session, record);
+            if panel {
+                request.panel = true;
+                request.actor_name = crate::panel::ACTOR.to_owned();
+            }
+            request
+        };
+        let done = self
+            .security
+            .database
+            .administer(request)
+            .ok_or_else(busy)?;
+        match done.await {
+            Ok(Ok(mut change)) => {
+                let reply = std::mem::take(&mut change.reply);
+                let refusal = change.refusal.take();
+                self.applied(change);
+                match refusal {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(reply),
+                }
+            }
+            Ok(Err((code, message))) => Err((code, message, Default::default())),
+            Err(_) => Err((
+                "unavailable",
+                "The server could not save that.".into(),
+                Default::default(),
+            )),
+        }
+    }
+
+    /// Every connected device and its owner, longest connected first.
+    fn devices(entries: &HashMap<String, Entry>) -> Vec<(String, u64)> {
+        let mut list: Vec<&Entry> = entries.values().filter(|e| e.member.is_some()).collect();
+        list.sort_by_key(|e| e.opened);
+        (list.into_iter().map(|e| (e.device.clone(), e.user))).collect()
+    }
+
+    /// Ask a connected device for each text epoch still owed. `requested`
+    /// adds channels: all with text keys after a ban, kick or device
+    /// removal, or those whose readers changed. A device that has not
+    /// committed within TEXT_ASK is passed over for the next, and after
+    /// every one has been tried the first is asked again.
+    async fn rekey(&self, requested: Option<Option<Vec<String>>>) {
+        let request = {
+            let entries = self.entries.lock().expect("sessions");
+            let mut voice = self.voice.lock().expect("voice");
+            voice.redispatch = false;
+            if requested.is_none() && voice.rekeys.is_empty() {
+                return;
+            }
+            let mut online: Vec<u64> = Self::devices(&entries)
+                .into_iter()
+                .map(|(_, user)| user)
+                .collect();
+            online.sort_unstable();
+            online.dedup();
+            crate::device::RekeyRequest {
+                requested,
+                pending: voice.rekeys.keys().cloned().collect(),
+                online,
+                kicked: voice.kicked.iter().copied().collect(),
+            }
+        };
+        let Some(done) = self.security.database.rekeys(request) else {
+            // Tried again on the next tick.
+            self.voice.lock().expect("voice").redispatch = true;
+            return;
+        };
+        let Ok(Some(state)) = done.await else {
+            return;
+        };
+        let entries = self.entries.lock().expect("sessions");
+        let mut voice = self.voice.lock().expect("voice");
+        for channel in &state.requested {
+            if let Some(found) = state.channels.get(channel) {
+                let pending = Pending {
+                    epoch: found.latest + 1,
+                    ..Pending::default()
+                };
+                voice.rekeys.insert(channel.clone(), pending);
+            }
+        }
+        let online = Self::devices(&entries);
+        let now = Instant::now();
+        let mut ask = Vec::new();
+        voice.rekeys.retain(|channel, pending| {
+            let Some(found) = state.channels.get(channel) else {
+                return true;
+            };
+            if found.latest >= pending.epoch || !found.exists {
+                return false;
+            }
+            let seeing = |device: &str| {
+                (online.iter()).any(|(id, user)| id == device && found.viewers.contains(user))
+            };
+            if pending.asked.as_deref().is_some_and(seeing) {
+                return true;
+            }
+            let candidates: Vec<&String> = (online.iter())
+                .filter(|(_, user)| found.viewers.contains(user))
+                .map(|(device, _)| device)
+                .collect();
+            let fresh = candidates.iter().find(|id| !pending.tried.contains(**id));
+            let chosen = match (fresh, candidates.first()) {
+                (Some(fresh), _) => Some((*fresh).clone()),
+                (None, Some(first)) => {
+                    pending.tried.clear();
+                    Some((*first).clone())
+                }
+                (None, None) => None,
+            };
+            pending.asked = chosen.clone();
+            pending.since = chosen.as_ref().map(|_| now);
+            if let Some(device) = chosen {
+                pending.tried.insert(device.clone());
+                ask.push((
+                    device,
+                    json!({"event":"e2ee.rekey","scope":"text","channelId":channel,
+                    "epoch":found.latest + 1,"devices":found.devices}),
+                ));
+            }
+            true
+        });
+        for (device, record) in ask {
+            let session = (entries.iter()).find(|(_, e)| e.device == device && e.member.is_some());
+            if let Some((id, _)) = session {
+                self.tell(id, record);
+            }
+        }
+    }
+
+    /// Take up what a member may now do, and return the sidebar and identity
+    /// records that differ from what this session was last sent.
+    fn adopt(entry: &mut Entry, state: &crate::device::Snapshot) -> Vec<Value> {
+        entry.member = Some(crate::device::Member {
+            roles: state.member.roles.clone(),
+            server_muted: state.member.server_muted,
+            timeout_until: state.member.timeout_until,
+        });
+        entry.manage = state.manage;
+        entry.overseer = state.overseer;
+        entry.visible = state.visible.clone();
+        let mut changed = Vec::new();
+        for record in &state.events {
+            let text = record.to_string();
+            let name = record["event"].as_str().unwrap_or("").to_owned();
+            if entry.seen.get(&name) != Some(&text) {
+                entry.seen.insert(name, text);
+                changed.push(record.clone());
+            }
+        }
+        changed
+    }
+
+    /// Requests answered from what the sessions themselves hold.
+    fn inform(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let now = Instant::now();
+        if record["op"] == "stats.report" {
+            let number = |field: &str| record[field].as_f64().filter(|n| *n > 0.0);
+            let count = |field: &str, max: f64| number(field).map_or(0.0, |n| n.round().min(max));
+            let percent = |field: &str| number(field).map_or(0.0, |n| n.min(100.0));
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let stats = json!({"at":at,
+                "bytesSent":count("bytesSent", 1e13),"bytesReceived":count("bytesReceived", 1e13),
+                "rateSent":count("rateSent", 1e9),"rateReceived":count("rateReceived", 1e9),
+                "lossSent":percent("lossSent"),"lossReceived":percent("lossReceived"),
+                "voiceBitrate":count("voiceBitrate", 1e7)});
+            if let Some(entry) = entries.get_mut(id) {
+                entry.stats = Some((now, stats));
+            }
+            return json!({"re":re,"ok":true});
+        }
+        // member.info: what a person sees when they ask about someone here.
+        let target = record["userId"].as_u64();
+        let list: Vec<&Entry> = (entries.values())
+            .filter(|e| Some(e.user) == target && e.member.is_some())
+            .collect();
+        let active = |e: &Entry| e.status.active.unwrap_or(e.opened);
+        // The device in voice, or else the one used most recently.
+        let main = (list.iter().find(|e| e.channel.is_some()))
+            .or_else(|| list.iter().max_by_key(|e| active(e)));
+        let Some(main) = main else {
+            return json!({"re":re,"ok":false,"error":"not_found","message":"That person is not connected."});
+        };
+        let since = |at: Option<Instant>| {
+            at.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64)
+        };
+        // Figures older than this are from a media connection that has ended.
+        let stats = (main.stats.as_ref())
+            .filter(|(at, _)| {
+                main.channel.is_some()
+                    && now.saturating_duration_since(*at) < Duration::from_secs(15)
+            })
+            .map(|(_, stats)| stats.clone());
+        let admin =
+            (main.member.as_ref()).is_some_and(|m| m.roles.iter().any(|role| role == "admin"));
+        json!({"re":re,"ok":true,"info":{"id":main.user,"username":main.name,"admin":admin,
+            "channelId":main.channel,"connectedMs":since(list.iter().map(|e| e.opened).min()),
+            "idleMs":since(list.iter().map(|e| active(e)).max()),"ping":main.ping,"stats":stats,
+            "devices":list.len()}})
+    }
+
+    /// How good each person's connection is: the round trip of the device
+    /// in voice, or else the one used most recently, and its packet loss
+    /// while in a channel.
+    fn quality(entries: &HashMap<String, Entry>) -> Value {
+        let now = Instant::now();
+        let mut users: std::collections::BTreeMap<u64, Vec<&Entry>> = Default::default();
+        for entry in entries.values().filter(|e| e.member.is_some()) {
+            users.entry(entry.user).or_default().push(entry);
+        }
+        let members: Vec<Value> = (users.into_iter())
+            .map(|(id, list)| {
+                let main = (list.iter().find(|e| e.channel.is_some()))
+                    .or_else(|| {
+                        list.iter()
+                            .max_by_key(|e| e.status.active.unwrap_or(e.opened))
+                    })
+                    .expect("nonempty");
+                let recent =
+                    |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(15);
+                let loss = (main.stats.as_ref())
+                    .filter(|(at, _)| main.channel.is_some() && recent(at))
+                    .map(|(_, stats)| {
+                        let worst = |a: &Value, b: &Value| {
+                            a.as_f64().unwrap_or(0.0).max(b.as_f64().unwrap_or(0.0))
+                        };
+                        (worst(&stats["lossSent"], &stats["lossReceived"]) * 10.0).round() / 10.0
+                    });
+                json!({"id":id,"ping":main.ping,"loss":loss})
+            })
+            .collect();
+        json!({"event":"quality","members":members})
+    }
+
+    /// Bring every session into line with a recorded change: what each may
+    /// see and do, who is told what, and who may no longer be in voice.
+    fn applied(&self, change: crate::admin::Applied) {
+        let mut entries = self.entries.lock().expect("sessions");
+        if let Some(user) = change.unbanned {
+            let mut bans = self.security.banned.write().expect("bans");
+            let mut next = (**bans).clone();
+            next.remove(&user);
+            *bans = Arc::new(next);
+        }
+        let mut out = Vec::new();
+        let mut left = Vec::new();
+        {
+            let mut voice = self.voice.lock().expect("voice");
+            // The epoch that was owed has been made.
+            if let Some((channel, epoch)) = &change.created
+                && voice
+                    .rekeys
+                    .get(channel)
+                    .is_some_and(|pending| *epoch >= pending.epoch)
+            {
+                voice.rekeys.remove(channel);
+            }
+            let now = Instant::now();
+            for need in &change.needs {
+                let key = format!("{}\0{}", need.channel, need.device);
+                let recent = |at: &Instant| now.saturating_duration_since(*at) < TEXT_ASK;
+                if voice.needs.get(&key).is_some_and(recent) {
+                    continue;
+                }
+                voice.needs.retain(|_, at| recent(at));
+                voice.needs.insert(key, now);
+                for (holder, epochs) in &need.tells {
+                    let found =
+                        (entries.iter()).find(|(_, e)| e.device == *holder && e.member.is_some());
+                    if let Some((id, _)) = found {
+                        out.push((
+                            id.clone(),
+                            json!({"event":"e2ee.need","channelId":need.channel,
+                            "device":need.device,"epochs":epochs}),
+                        ));
+                    }
+                }
+            }
+        }
+        for (device, record) in &change.deliveries {
+            let found = (entries.iter()).find(|(_, e)| e.device == *device && e.member.is_some());
+            if let Some((id, _)) = found {
+                out.push((id.clone(), record.clone()));
+            }
+        }
+        if let Some(channel) = &change.used {
+            let mut voice = self.voice.lock().expect("voice");
+            voice.texts.touch(channel, Instant::now());
+        }
+        for (user, record) in &change.members {
+            for (id, _) in (entries.iter()).filter(|(_, e)| e.user == *user && e.member.is_some()) {
+                out.push((id.clone(), record.clone()));
+            }
+        }
+        if let Some((from, to, record)) = &change.poke {
+            let mut voice = self.voice.lock().expect("voice");
+            voice.pokes.entry(*from).or_default().push(Instant::now());
+            for (id, _) in entries
+                .iter()
+                .filter(|(_, e)| e.user == *to && e.member.is_some())
+            {
+                out.push((id.clone(), record.clone()));
+            }
+        }
+        for (id, entry) in entries.iter_mut().filter(|(_, e)| e.member.is_some()) {
+            // A session that registered while this was decided keeps what it
+            // was just given, read after the change.
+            let Some(state) = change.states.get(&entry.user) else {
+                continue;
+            };
+            for record in Self::adopt(entry, state) {
+                out.push((id.clone(), record));
+            }
+            // Voice needs both sight of the channel and the right to connect.
+            let gone = (entry.channel.as_ref())
+                .filter(|channel| !state.voice.get(*channel).is_some_and(|v| v.connect))
+                .and_then(|channel| entry.voice.get(channel))
+                .map(|old| match &change.deleted {
+                    Some(deleted) if Some(deleted) == entry.channel.as_ref() => {
+                        "The channel was deleted.".to_owned()
+                    }
+                    _ => format!("You can no longer be in {}.", old.name),
+                });
+            entry.voice = state.voice.clone();
+            if let Some(reason) = gone {
+                entry.channel = None;
+                left.push(entry.user);
+                out.push((
+                    id.clone(),
+                    json!({"event":"moved","channelId":null,"reason":reason}),
+                ));
+            }
+        }
+        if !left.is_empty() || change.deleted.is_some() {
+            let mut voice = self.voice.lock().expect("voice");
+            for user in left {
+                voice.seats.remove(&user);
+            }
+            // Nobody waits to come back to a channel that is gone.
+            (voice.seats).retain(|_, (channel, _)| Some(&*channel) != change.deleted.as_ref());
+        }
+        // Ids this server made; anything else is left where it is.
+        let plain = |name: &String| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if let Some(dir) = &self.security.files {
+            let stored: Vec<_> = (change.remove.iter().filter(|name| plain(name)))
+                .map(|name| dir.join(name))
+                .collect();
+            if !stored.is_empty() {
+                tokio::task::spawn_blocking(move || {
+                    for path in stored {
+                        let _ = std::fs::remove_file(path);
+                    }
+                });
+            }
+        }
+        let registered = |keep: &dyn Fn(&Entry) -> bool| -> Vec<String> {
+            (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && keep(e))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut groups = Vec::new();
+        for record in change.everyone {
+            groups.push((registered(&|_| true), record));
+        }
+        for record in change.overseers {
+            groups.push((registered(&|e| e.overseer), record));
+        }
+        for (channel, record) in change.viewers {
+            groups.push((registered(&|e| e.visible.contains(&channel)), record));
+        }
+        if let Some((channel, typist)) = change.typing {
+            // Not to the typist's own devices.
+            let others = registered(&|e| e.user != typist && e.visible.contains(&channel));
+            let record = json!({"event":"typing","channelId":channel,"userId":typist});
+            groups.push((others, record));
+        }
+        for (session, record) in out {
+            self.tell(&session, record);
+        }
+        for (sessions, record) in groups {
+            if !sessions.is_empty() {
+                // Messages go out on the text stream, in order with each other.
+                let text = matches!(
+                    record["event"].as_str(),
+                    Some("message" | "message.updated")
+                );
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text,
+                });
+            }
+        }
+        self.changed.notify_one();
+        self.refresh(&mut entries);
+    }
+
+    /// A moderator's request. Returns a refusal to send now; otherwise the
+    /// database worker checks permission and rank and the reply follows.
+    /// What a kick, ban, mute, time-out or move asks for, and of whom.
+    fn moderation(
+        record: &Value,
+    ) -> Result<(crate::device::Action, u64), (&'static str, &'static str)> {
+        use crate::device::Action;
+        // Control characters are dropped, as the 1.0.0 server does.
+        let reason = || -> Option<String> {
+            let text: String = (record["reason"].as_str().unwrap_or(""))
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                .collect();
+            let text = text.trim();
+            (text.encode_utf16().count() <= 200).then(|| text.to_owned())
+        };
+        let action = match record["op"].as_str() {
+            Some("member.kick") => reason().map(Action::Kick),
+            Some("member.ban") => reason().map(Action::Ban),
+            Some("member.mute") => Some(Action::ServerMute(record["muted"] == true)),
+            Some("member.timeout") => match record["minutes"].as_u64() {
+                Some(minutes @ 0..=10_080) => Some(Action::Timeout(minutes as u32)),
+                _ => return Err(("invalid", "A time-out must be between 0 and 10080.")),
+            },
+            _ => match &record["channelId"] {
+                Value::Null => Some(Action::Move(None)),
+                Value::String(channel) => Some(Action::Move(Some(channel.clone()))),
+                _ => return Err(("not_found", "That channel no longer exists.")),
+            },
+        };
+        let action = action.ok_or(("invalid", "A reason can be up to 200 characters."))?;
+        let target = (record["userId"].as_u64())
+            .ok_or(("not_found", "That person has not connected to this server."))?;
+        Ok((action, target))
+    }
+
+    /// A kick, ban, mute, time-out or move from the web panel.
+    pub(super) async fn panel_moderate(
+        self: &Arc<Self>,
+        record: &Value,
+    ) -> Result<(), (String, String)> {
+        use crate::device::Action;
+        let mut retried = false;
+        let change = loop {
+            let (action, target) = Self::moderation(record)
+                .map_err(|(code, message)| (code.to_owned(), message.to_owned()))?;
+            let online = {
+                let entries = self.entries.lock().expect("sessions");
+                entries
+                    .values()
+                    .any(|e| e.user == target && e.member.is_some())
+            };
+            let request = crate::device::Moderation {
+                actor: 0,
+                actor_name: crate::panel::ACTOR.to_owned(),
+                panel: true,
+                target,
+                action,
+                online,
+            };
+            let busy = || {
+                (
+                    "busy".to_owned(),
+                    "The server is busy. Try again.".to_owned(),
+                )
+            };
+            let done = self.security.database.moderate(request).ok_or_else(busy)?;
+            match done.await {
+                Ok(Ok(change)) => break change,
+                // Something else wrote to the database since it was last read: read it and ask again.
+                Ok(Err((code, _))) if code == "unavailable" && !retried => {
+                    retried = true;
+                    self.resync().await;
+                }
+                Ok(Err((code, message))) => return Err((code.to_owned(), message)),
+                Err(_) => {
+                    return Err((
+                        "unavailable".to_owned(),
+                        "The server could not save that.".to_owned(),
+                    ));
+                }
+            }
+        };
+        // Text keys are remade without someone kicked or banned.
+        let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+        self.moderated(change);
+        if out {
+            self.rekey(Some(None)).await;
+        }
+        Ok(())
+    }
+
+    fn moderate(
+        self: &Arc<Self>,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Option<Value> {
+        use crate::device::Action;
+        let re = record["id"].clone();
+        let refuse = |code: &str, message: &str| {
+            Some(json!({"re":record["id"],"ok":false,"error":code,"message":message}))
+        };
+        let (action, target) = match Self::moderation(record) {
+            Ok(wanted) => wanted,
+            Err((code, message)) => return refuse(code, message),
+        };
+        let entry = entries.get(id).expect("current session");
+        let request = crate::device::Moderation {
+            actor: entry.user,
+            actor_name: entry.name.clone(),
+            panel: false,
+            target,
+            action,
+            online: entries
+                .values()
+                .any(|e| e.user == target && e.member.is_some()),
+        };
+        let Some(done) = self.security.database.moderate(request) else {
+            return refuse("busy", "The server is busy. Try again.");
+        };
+        let (owner, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            let reply = match done.await {
+                Ok(Ok(change)) => {
+                    // Text keys are remade without someone kicked or banned.
+                    let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+                    owner.moderated(change);
+                    if out {
+                        owner.rekey(Some(None)).await;
+                    }
+                    json!({"re":re,"ok":true})
+                }
+                Ok(Err((code, message))) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+                Err(_) => {
+                    json!({"re":re,"ok":false,"error":"unavailable","message":"The server could not save that."})
+                }
+            };
+            owner.tell(&id, reply);
+        });
+        None
+    }
+
+    /// Carry out a change the database has recorded.
+    fn moderated(&self, change: crate::device::Moderated) {
+        use crate::device::Action;
+        let mut entries = self.entries.lock().expect("sessions");
+        let target = change.target;
+        let sessions = |entries: &HashMap<String, Entry>| -> Vec<String> {
+            let mut found: Vec<_> = (entries.iter())
+                .filter(|(_, e)| e.user == target && e.member.is_some())
+                .collect();
+            // The session in voice first, then the earliest registered.
+            found.sort_by_key(|(_, e)| (e.channel.is_none(), e.order));
+            found.into_iter().map(|(id, _)| id.clone()).collect()
+        };
+        let everyone = |entries: &HashMap<String, Entry>| -> Vec<String> {
+            (entries.iter())
+                .filter(|(_, e)| e.member.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        // The member's rights as the same transaction left them.
+        if let Some(state) = &change.state {
+            let leaving = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+            for id in sessions(&entries) {
+                let entry = entries.get_mut(&id).expect("listed session");
+                let changed = Self::adopt(entry, state);
+                entry.voice = state.voice.clone();
+                // Their own record of being muted or timed out follows.
+                for record in changed.into_iter().filter(|_| !leaving) {
+                    self.tell(&id, record);
+                }
+            }
+        }
+        let banned = matches!(change.action, Action::Ban(_));
+        match change.action {
+            Action::Kick(reason) | Action::Ban(reason) => {
+                if banned {
+                    let mut bans = self.security.banned.write().expect("bans");
+                    let mut next = (**bans).clone();
+                    next.insert(target);
+                    *bans = Arc::new(next);
+                }
+                {
+                    let mut voice = self.voice.lock().expect("voice");
+                    voice.seats.remove(&target);
+                    if !banned {
+                        voice.kicked.insert(target);
+                    }
+                }
+                let event = if banned { "banned" } else { "kicked" };
+                for id in sessions(&entries) {
+                    // The reason is queued before the connection is released.
+                    self.tell(&id, json!({"event":event,"reason":reason}));
+                    self.drop_entry(&mut entries, &id, false);
+                }
+                if banned {
+                    // Out of the member list, and their devices are no
+                    // longer anyone's to trust.
+                    for record in [
+                        json!({"event":"member.forgotten","userId":target}),
+                        json!({"event":"devices","devices":change.devices}),
+                    ] {
+                        let _ = self.relay.apply(Command::Deliver {
+                            session: None,
+                            sessions: everyone(&entries),
+                            record,
+                            text: false,
+                        });
+                    }
+                }
+            }
+            Action::ServerMute(_) | Action::Timeout(_) => {
+                self.changed.notify_one();
+                self.refresh(&mut entries);
+            }
+            Action::Move(destination) => {
+                let ids = sessions(&entries);
+                let Some(main) = ids.first() else {
+                    return;
+                };
+                let by = &change.actor_name;
+                let reason = match &destination {
+                    Some(_) => format!("{by} moved you to {}.", change.channel),
+                    None => format!("{by} removed you from the channel."),
+                };
+                self.voice.lock().expect("voice").seats.remove(&target);
+                for id in &ids {
+                    let entry = entries.get_mut(id).expect("listed session");
+                    if id == main {
+                        entry.channel = destination.clone();
+                        self.tell(
+                            id,
+                            json!({"event":"moved","channelId":destination,"reason":reason}),
+                        );
+                    } else if entry.channel.take().is_some() {
+                        // Voice is on one device for each person.
+                        self.tell(
+                            id,
+                            json!({"event":"voice.elsewhere","channelId":destination}),
+                        );
+                    }
+                }
+                self.changed.notify_one();
+                self.refresh(&mut entries);
+            }
+        }
+    }
+
+    /// A registered device's voice request. Returns the reply to send.
+    fn voice_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let now = Instant::now();
+        match record["op"].as_str() {
+            Some("channel.join") => {
+                let entry = entries.get(id).expect("current session");
+                let Some((channel, rights)) = record["channelId"]
+                    .as_str()
+                    .and_then(|channel| entry.voice.get_key_value(channel))
+                else {
+                    return refuse("not_found", "That channel no longer exists.");
+                };
+                if !rights.connect {
+                    return refuse("forbidden", "You can't join that channel.");
+                }
+                let (channel, limit, user, manage) = (
+                    channel.clone(),
+                    rights.limit as usize,
+                    entry.user,
+                    entry.manage,
+                );
+                let mut voice = self.voice.lock().expect("voice");
+                if limit != 0 && !manage {
+                    let mut inside: HashSet<u64> = entries
+                        .values()
+                        .filter(|e| e.channel.as_deref() == Some(channel.as_str()))
+                        .map(|e| e.user)
+                        .collect();
+                    inside.extend(
+                        voice
+                            .seats
+                            .iter()
+                            .filter(|(_, (seat, until))| *seat == channel && *until >= now)
+                            .map(|(user, _)| *user),
+                    );
+                    if !inside.contains(&user) && inside.len() >= limit {
+                        return refuse("full", "This channel is full.");
+                    }
+                }
+                let wait = voice.cooldown(&entry.device, now);
+                if wait != 0 {
+                    return json!({"re":re,"ok":false,"error":"busy","retryAfter":wait,"message":
+                        format!("Voice encryption recently failed on this device. Try again in {wait} s.")});
+                }
+                voice.seats.remove(&user);
+                drop(voice);
+                // A person is in voice on one device at a time.
+                for (other, e) in entries.iter_mut() {
+                    if other != id && e.user == user && e.channel.take().is_some() {
+                        self.tell(
+                            other,
+                            json!({"event":"voice.elsewhere","channelId":channel}),
+                        );
+                    }
+                }
+                entries.get_mut(id).expect("current session").channel = Some(channel.clone());
+                self.changed.notify_one();
+                self.refresh(entries);
+                json!({"re":re,"ok":true,"channelId":channel})
+            }
+            Some("channel.leave") => {
+                let entry = entries.get_mut(id).expect("current session");
+                entry.channel = None;
+                self.voice.lock().expect("voice").seats.remove(&entry.user);
+                self.changed.notify_one();
+                self.refresh(entries);
+                json!({"re":re,"ok":true})
+            }
+            _ => {
+                let mut voice = self.voice.lock().expect("voice");
+                let mut out = Vec::new();
+                let result = voice.rooms.handle(id, record, now, &mut out);
+                let left = self.apply(entries, &mut voice, out, now);
+                drop(voice);
+                if left {
+                    self.refresh(entries);
+                }
+                match result {
+                    Ok(()) => json!({"re":re,"ok":true}),
+                    Err(crate::rooms::Refusal(code, message)) => refuse(code, message),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn monitor(&self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A change seen but not yet read (a write landed in between).
+        let mut owed = false;
+        while !self.invalid.load(Ordering::Acquire) {
+            tick.tick().await;
+            if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
+                continue;
+            }
+            let check = self.security.database.check_policy();
+            match tokio::time::timeout(Duration::from_secs(5), check).await {
+                Ok(true) if !owed => {}
+                Ok(_) if self.security.adopt => owed = !self.resync().await,
+                _ => {
+                    self.invalidate();
+                    break;
+                }
+            }
+            // Now and then: attachments nobody sent and threads gone quiet.
+            let sweep = {
+                let mut swept = self.swept.lock().expect("sweep");
+                let due = swept.elapsed() >= sweep_every();
+                if due {
+                    *swept = Instant::now();
+                }
+                due
+            };
+            if sweep {
+                let _ = self.internal(None, json!({"op":"sweep"})).await;
+            }
+            // A device asked for a text epoch that stayed silent is passed over.
+            let due = {
+                let mut voice = self.voice.lock().expect("voice");
+                let now = Instant::now();
+                let mut due = voice.redispatch;
+                for pending in voice.rekeys.values_mut() {
+                    let late = |at: Instant| now.saturating_duration_since(at) >= TEXT_ASK;
+                    if pending.since.is_some_and(late) {
+                        pending.asked = None;
+                        pending.since = None;
+                        due = true;
+                    }
+                }
+                due
+            };
+            if due {
+                self.rekey(None).await;
+            }
+        }
+        // A stale service must continue refusing logins until restart.
+        std::future::pending::<()>().await;
+    }
+
+    /// Coalesce registration bursts and serialise once for all verified
+    /// recipients. Staged sessions are outside all voice rooms.
+    /// Everyone online as `presence` describes them, and the sessions told.
+    pub(super) fn present(&self) -> (Vec<Value>, Vec<String>) {
+        let entries = self.entries.lock().expect("sessions");
+        let mut users = std::collections::BTreeMap::new();
+        let mut sessions = Vec::new();
+        for (id, e) in entries.iter() {
+            if e.member.is_none() {
+                continue;
+            }
+            sessions.push(id.clone());
+            let group = users.entry(e.user).or_insert_with(Vec::new);
+            group.push(e);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let members: Vec<_> = users
+                    .values()
+                    .map(|devices| {
+                        let e = devices
+                            .iter()
+                            .max_by_key(|d| d.status.active)
+                            .expect("nonempty");
+                        let member = e.member.as_ref().expect("registered");
+                        let away=devices.iter().all(|d|d.status.away);
+                        let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
+                        let channel = devices.iter().find_map(|d| d.channel.as_deref());
+                        json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":channel,
+                        "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
+                        "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
+                        "awayMessage":message,"roles":member.roles,"devices":devices.len(),
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
+                    })
+                    .collect();
+        (members, sessions)
+    }
+
+    pub(super) async fn presence(&self) {
+        loop {
+            self.changed.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (members, sessions) = self.present();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record: json!({"event":"presence","members":members}),
+                    text: false,
+                });
+            }
+        }
+    }
+
+    pub(super) fn online(&self) -> usize {
+        self.entries
+            .lock()
+            .expect("sessions")
+            .values()
+            .filter(|e| e.joined && e.deadline.is_none())
+            .map(|e| e.user)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub(super) async fn login(&self, peer: IpAddr, request: Request<Incoming>) -> (Code, Bytes) {
+        if !request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+        {
+            return failure(Code::UNSUPPORTED_MEDIA_TYPE, "invalid");
+        }
+        let mut incoming = request.into_body();
+        let mut body = Zeroizing::new(Vec::new());
+        while let Some(frame) = incoming.frame().await {
+            let Ok(frame) = frame else {
+                return failure(Code::BAD_REQUEST, "invalid");
+            };
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
+            if data.len() > 65536 - body.len() {
+                return failure(Code::PAYLOAD_TOO_LARGE, "invalid");
+            }
+            body.extend_from_slice(data);
+        }
+        match self.create(peer, &body).await {
+            Ok(payload) => (Code::OK, payload),
+            Err(Error::Invalid) => failure(Code::BAD_REQUEST, "invalid"),
+            Err(Error::Protocol) => failure(Code::CONFLICT, "protocol"),
+            Err(Error::Banned) => failure(Code::FORBIDDEN, "banned"),
+            Err(Error::PasswordRequired) => failure(Code::FORBIDDEN, "password_required"),
+            Err(Error::WrongPassword) => failure(Code::FORBIDDEN, "wrong_password"),
+            Err(Error::SlowDown) => failure(Code::TOO_MANY_REQUESTS, "slow_down"),
+            Err(Error::Full) => failure(Code::SERVICE_UNAVAILABLE, "full"),
+            Err(Error::Busy | Error::Unavailable | Error::Pass(Refusal::Busy)) => {
+                failure(Code::SERVICE_UNAVAILABLE, "unavailable")
+            }
+            Err(Error::Pass(_)) => failure(Code::UNAUTHORIZED, "bad_pass"),
+        }
+    }
+
+    async fn create(&self, peer: IpAddr, body: &[u8]) -> Result<Bytes, Error> {
+        if self.invalid.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Unavailable)?
+            .as_millis() as u64;
+        let banned = self.security.banned.read().expect("bans").clone();
+        let password = self.security.password.read().expect("password").clone();
+        let mut keys = self.security.keys.read().expect("keys").clone();
+        if let Some(source) = &self.security.source {
+            // Old keys still verify; only a pass signed with one not held waits for newer ones.
+            #[derive(serde::Deserialize)]
+            struct Peek<'a> {
+                pass: std::borrow::Cow<'a, str>,
+            }
+            let known =
+                serde_json::from_slice::<Peek>(body).is_ok_and(|peek| keys.knows(&peek.pass));
+            if source.due(known)
+                && let Some(newer) = source.load().await
+            {
+                keys = Arc::new(newer);
+                *self.security.keys.write().expect("keys") = keys.clone();
+            }
+        }
+        let checked = self
+            .admission
+            .check(
+                peer,
+                now,
+                Policy {
+                    keys: &keys,
+                    banned: &banned,
+                    password_record: password.as_ref().map(|s| s.as_str()),
+                    relay_available: self.enabled.load(Ordering::Acquire),
+                },
+                body,
+            )
+            .await?;
+        if !self
+            .security
+            .database
+            .policy()
+            .ok_or(Error::Busy)?
+            .await
+            .unwrap_or(false)
+        {
+            self.invalidate();
+            return Err(Error::Unavailable);
+        }
+        let device = B64.encode(checked.device());
+        let user = checked.identity().id;
+        let name = checked.identity().username.clone();
+        let avatar = checked.identity().avatar.clone();
+        let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
+        if self.invalid.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        let at = Instant::now();
+        entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
+        // Reserve capacity before issuing a ticket. Parallel requests cannot
+        // both take the final place, even before their QUIC connections arrive.
+        let held = entries.values().filter(|e| e.user == user).count();
+        if entries.len() >= 4096 || held >= 10 {
+            return Err(Error::Busy);
+        }
+        if held == 0
+            && entries
+                .values()
+                .map(|e| e.user)
+                .collect::<HashSet<_>>()
+                .len()
+                >= self.max_users.load(Ordering::Relaxed)
+        {
+            return Err(Error::Full);
+        }
+        let token = Zeroizing::new(random()?);
+        let challenge = random()?;
+        let port = self
+            .relay
+            .local_addr()
+            .map_err(|_| Error::Unavailable)?
+            .port();
+        let (lease, ticket) = checked
+            .issue(self.relay.clone())
+            .map_err(|_| Error::Unavailable)?;
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&json!({"ok":true,"protocol":2,
+            "sender":lease.sender(),"port":port,"ticket":ticket.as_str(),"token":token.as_str(),
+            "expiresAt":now+120000}))
+            .map_err(|_| Error::Unavailable)?,
+        );
+        entries.insert(
+            lease.session().to_owned(),
+            Entry {
+                ping: None,
+                token: digest(token.as_bytes()),
+                user,
+                name,
+                avatar,
+                challenge,
+                device,
+                joined: false,
+                saving: false,
+                deadline: Some(at + Duration::from_secs(30)),
+                member: None,
+                status: Default::default(),
+                signing_key: String::new(),
+                channel: None,
+                voice: HashMap::new(),
+                manage: false,
+                overseer: false,
+                seen: HashMap::new(),
+                opened: Instant::now(),
+                visible: HashSet::new(),
+                stats: None,
+                frame_ms: 10,
+                order: 0,
+                lease,
+            },
+        );
+        Ok(Bytes::from_owner(payload))
+    }
+
+    /// Once a second: drop sessions that never registered, move stalled
+    /// negotiations on and release places nobody came back for.
+    pub(super) fn expire(&self) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("sessions");
+        entries.retain(|_, e| e.deadline.is_none_or(|d| d > now));
+        let mut voice = self.voice.lock().expect("voice");
+        // Everyone is told how good each other's connection is, when it changes.
+        if voice
+            .quality
+            .0
+            .is_none_or(|at| now.saturating_duration_since(at) >= QUALITY)
+        {
+            let record = Self::quality(&entries);
+            let key = record.to_string();
+            voice.quality.0 = Some(now);
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if key != voice.quality.1 && !sessions.is_empty() {
+                voice.quality.1 = key;
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+        voice.seats.retain(|_, (_, until)| *until > now);
+        voice
+            .strikes
+            .retain(|_, (_, until)| *until + STRIKE_MAX > now);
+        let mut out = Vec::new();
+        let mut told = Vec::new();
+        voice.texts.maintain(now, &mut told);
+        self.text_tells(told);
+        let (stalled, unattributed) = voice.rooms.maintain(now, &mut out);
+        let mut left = self.apply(&mut entries, &mut voice, out, now);
+        for session in stalled {
+            let strike = !unattributed.contains(&session);
+            left |= self.eject(&mut entries, &mut voice, &session, strike, now);
+        }
+        drop(voice);
+        if left {
+            self.refresh(&mut entries);
+        }
+    }
+
+    /// What a list of records tells a session, by event name.
+    fn sent(events: &[Value]) -> HashMap<String, String> {
+        (events.iter())
+            .filter_map(|e| Some((e["event"].as_str()?.to_owned(), e.to_string())))
+            .collect()
+    }
+
+    fn complete(&self, id: &str, re: Value, saved: Option<crate::device::Registered>) {
+        let seen;
+        let mut entries = self.entries.lock().expect("sessions");
+        let Some(entry) = entries.get(id) else { return };
+        if let Some(crate::device::Registered {
+            mut events,
+            member,
+            signing_key,
+            voice,
+            manage,
+            overseer,
+            frame_ms,
+            devices,
+            known,
+            visible,
+        }) = saved
+            && entry.saving
+            && {
+                seen = Self::sent(&events);
+                // Everyone's device keys arrive before the reply, so a client
+                // can check a roster as soon as it may join a channel.
+                events.push(json!({"event":"devices","devices":devices}));
+                true
+            }
+            && entry.deadline.is_some_and(|end| end > Instant::now())
+            && events.into_iter().all(|record| {
+                self.relay
+                    .apply(Command::Deliver {
+                        session: Some(id.to_owned()),
+                        sessions: vec![],
+                        record,
+                        text: false,
+                    })
+                    .is_ok()
+            })
+            && self
+                .relay
+                .apply(Command::Deliver {
+                    session: Some(id.to_owned()),
+                    sessions: vec![],
+                    record: json!({"re":re,"ok":true}),
+                    text: false,
+                })
+                .is_ok()
+        {
+            let old = entries
+                .iter()
+                .find(|(_, e)| {
+                    e.deadline.is_none() && e.user == entry.user && e.device == entry.device
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(old) = old {
+                // The device reconnected: its place in voice stays for it,
+                // and the connection it replaces is told why it ends.
+                self.tell(&old, json!({"event":"replaced"}));
+                self.drop_entry(&mut entries, &old, true);
+            }
+            let order = {
+                let mut state = self.voice.lock().expect("voice");
+                state.registered += 1;
+                state.registered
+            };
+            // Other clients learn the new device's keys before it can appear in a roster.
+            let others: Vec<String> = entries
+                .iter()
+                .filter(|(other, e)| other.as_str() != id && e.member.is_some())
+                .map(|(other, _)| other.clone())
+                .collect();
+            if !others.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions: others,
+                    record: json!({"event":"devices","devices":devices}),
+                    text: false,
+                });
+            }
+            if let Some(record) = known {
+                // The member list gains them, or shows their new name.
+                let sessions: Vec<String> = (entries.iter())
+                    .filter(|(other, e)| other.as_str() == id || e.member.is_some())
+                    .map(|(other, _)| other.clone())
+                    .collect();
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+            let registered = entries.get_mut(id).expect("current session");
+            registered.signing_key = signing_key;
+            registered.voice = voice;
+            registered.manage = manage;
+            registered.frame_ms = frame_ms;
+            registered.overseer = overseer;
+            registered.visible = visible;
+            registered.seen = seen;
+            {
+                let mut voice = self.voice.lock().expect("voice");
+                voice.kicked.remove(&registered.user);
+                voice.redispatch = true;
+            }
+            registered.order = order;
+            registered.member = Some(member);
+            registered.status.active = Some(Instant::now());
+            self.changed.notify_one();
+            registered.saving = false;
+            registered.deadline = None;
+            registered.challenge.clear();
+            let quality = Self::quality(&entries);
+            self.tell(id, quality);
+            // One more reader for the text groups of the channels it can see.
+            self.refresh(&mut entries);
+            return;
+        }
+        self.drop_entry(&mut entries, id, false);
+    }
+
+    pub(super) fn event(self: &Arc<Self>, event: Value) {
+        let Some(id) = event["session"].as_str() else {
+            return;
+        };
+        let mut entries = self.entries.lock().expect("sessions");
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if entry.deadline.is_some_and(|d| d <= Instant::now()) {
+            entries.remove(id);
+            return;
+        }
+        // The relay's own measure of the connection, every couple of seconds.
+        if event["event"] == "stats" {
+            entry.ping = event["record"]["ping"].as_u64();
+            if entry.member.is_some() && entry.channel.is_some() {
+                let (sent, lost) = (&event["record"]["sent"], &event["record"]["lost"]);
+                self.tell(
+                    id,
+                    json!({"event":"transport.stats","sent":sent,"lost":lost}),
+                );
+            }
+            return;
+        }
+        if event["event"] == "record"
+            && event["text"] == true
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some(
+                    "text.prepare"
+                        | "text.package"
+                        | "text.welcome"
+                        | "text.confirm"
+                        | "text.reject"
+                )
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.text_op(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if !self.tell_text(id, reply) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some(
+                    "channel.join"
+                        | "channel.leave"
+                        | "voice.package"
+                        | "voice.welcome"
+                        | "voice.confirm"
+                        | "voice.reject"
+                )
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.voice_op(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if self.tell(id, reply) {
+                return;
+            }
+            self.drop_entry(&mut entries, id, true);
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some(
+                    "member.kick" | "member.ban" | "member.mute" | "member.timeout" | "member.move"
+                )
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.moderate(&entries, id, &event["record"]),
+                Err(busy) => Some(busy),
+            };
+            if reply.is_some_and(|reply| !self.tell(id, reply)) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some("stats.report" | "member.info")
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.inform(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if !self.tell(id, reply) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        // Requests named `text.` travel on the text stream, and are answered there.
+        let text = event["text"] == true;
+        if event["event"] == "record"
+            && entry.member.is_some()
+            && (event["record"]["op"].as_str())
+                .is_some_and(|op| crate::admin::handles(op) && op.starts_with("text.") == text)
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.administer(&entries, id, &event["record"]),
+                Err(busy) => Some(busy),
+            };
+            let told = |reply| match text {
+                true => self.tell_text(id, reply),
+                false => self.tell(id, reply),
+            };
+            if reply.is_some_and(|reply| !told(reply)) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && let Some(reply) = entry.status.handle(&event["record"])
+        {
+            let state = reply["ok"] == true && event["record"]["op"] == "voice.state";
+            if state {
+                self.changed.notify_one();
+            }
+            let sent = self.tell(id, reply);
+            if state {
+                // Mute and deafen close the microphone at the relay too.
+                self.refresh(&mut entries);
+            }
+            if !sent {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.joined
+            && !entry.saving
+            && let Some(deadline) = entry.deadline
+        {
+            let record = &event["record"];
+            let user = entry.user;
+            let device = entry.device.clone();
+            let challenge = entry.challenge.clone();
+            let valid_id = record["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && id.len() <= 128)
+                || record["id"].is_u64();
+            let request = crate::device::Registration {
+                user,
+                device: device.clone(),
+                challenge,
+                name: entry.name.clone(),
+                avatar: entry.avatar.clone(),
+                record: record.clone(),
+                deadline,
+            };
+            let reserved: HashSet<_> = entries
+                .values()
+                .filter(|e| e.user == user && (e.deadline.is_none() || e.saving))
+                .map(|e| e.device.as_str())
+                .collect();
+            if valid_id
+                && record["op"] == "device.register"
+                && (reserved.contains(device.as_str()) || reserved.len() < 5)
+                && let Some(done) = self.security.database.submit(request)
+            {
+                entries.get_mut(id).expect("current session").saving = true;
+                let owner = self.clone();
+                let id = id.to_owned();
+                let re = record["id"].clone();
+                tokio::spawn(async move {
+                    owner.complete(&id, re, done.await.ok().flatten());
+                });
+                return;
+            }
+            // A sixth device at once is told why before it is closed.
+            if valid_id
+                && record["op"] == "device.register"
+                && !reserved.contains(device.as_str())
+                && reserved.len() >= 5
+            {
+                let message =
+                    "You can be connected from up to 5 devices at once. Disconnect one first.";
+                for record in [
+                    json!({"event":"too_many_devices","max":5,"message":message}),
+                    json!({"re":record["id"],"ok":false,"error":"too_many_devices","message":message}),
+                ] {
+                    let _ = self.relay.apply(Command::Deliver {
+                        session: Some(id.to_owned()),
+                        sessions: vec![],
+                        record,
+                        text: false,
+                    });
+                }
+            }
+            entries.remove(id);
+            return;
+        }
+        match event["event"].as_str() {
+            Some("joined") if !entry.joined => {
+                // The 1.0 client enumerates these protocol 2 lists before proof.
+                // Only registration may populate them.
+                let hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
+                    "server":*self.server.read().expect("server"),"features":[],
+                    "channels":[],"members":[],"devices":[],
+                    "me":{"id":entry.user,"username":entry.name,"avatar":entry.avatar}});
+                if self
+                    .relay
+                    .apply(Command::Deliver {
+                        session: Some(id.into()),
+                        sessions: vec![],
+                        record: hello,
+                        text: false,
+                    })
+                    .is_ok()
+                {
+                    entry.joined = true;
+                    entry.deadline = Some(Instant::now() + Duration::from_secs(30));
+                    return;
+                }
+            }
+            Some("stats") if entry.joined => return,
+            // Never accept a room operation before registered device proof.
+            _ => {}
+        }
+        // The connection ended or broke the protocol. Its place in a
+        // channel is kept for a while in case it dropped.
+        self.drop_entry(&mut entries, id, true);
+    }
+}

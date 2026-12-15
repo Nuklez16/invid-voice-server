@@ -9,10 +9,17 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let tx = db.transaction()?;
+    validate_snapshot(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version != 11 {
         return Err("expected voice database schema 11".into());
     }
+    schema::check(tx)?;
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" || tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
@@ -23,12 +30,41 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("server identity is missing".into());
     }
-    tx.commit()?;
+    permissions::read_rules(tx, &[])?;
     Ok(())
 }
+mod acme;
+mod admin;
+pub mod admission;
+pub mod certificate;
+mod device;
+pub mod discovery;
+pub mod fetch;
+mod files;
+mod history;
+mod keys;
+pub mod lease;
+pub mod log;
+mod messages;
+mod panel;
+mod panel_data;
 pub mod pass;
+pub mod password;
 pub mod permissions;
+mod rooms;
+pub mod runtime;
+mod schema;
+pub mod service;
+mod sessions;
+mod status;
+pub mod store;
+mod structure;
+mod texts;
+mod transfer;
 pub mod update;
+pub mod updater;
+pub mod upgrade;
+pub mod windows;
 
 /// Check the administrator-owned installation and a stopped database copy
 /// before the first native upgrade. This is a compatibility gate only.
@@ -84,4 +120,45 @@ pub fn check_bridge(prefix: &Path, snapshot: &Path) -> Result<(), Box<dyn std::e
     }
     regular(snapshot)?;
     check_database(snapshot)
+}
+
+/// Read-only preflight for a first 1.1.0 installation. The installer must
+/// supply the actual platform paths, hold its installation lock, and reserve
+/// directories exclusively before writing. This never authorises an upgrade.
+pub fn check_new_install(prefix: &Path, data: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    fn vacant(path: &Path) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+    for path in [prefix, data] {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let metadata = parent.symlink_metadata()?;
+        if !metadata.is_dir() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        vacant(path)?;
+    }
+    if prefix == data {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    for suffix in [".old", ".new"] {
+        let mut candidate = prefix.as_os_str().to_owned();
+        candidate.push(suffix);
+        vacant(Path::new(&candidate))?;
+    }
+    Ok(())
 }

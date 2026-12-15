@@ -36,14 +36,15 @@ fi
 updating=no
 version=$(cat "$here/VERSION")
 if [ -e "$PREFIX" ]; then
-  [ -d "$PREFIX/app" ] && [ -f "$PREFIX/VERSION" ] && [ -f "$DATA/voice.db" ] || {
+  # 1.0.0 kept its program in app/; the native server is one program and its panel.
+  { [ -d "$PREFIX/app" ] || [ -d "$PREFIX/panel" ]; } && [ -f "$PREFIX/VERSION" ] && [ -f "$DATA/voice.db" ] || {
     echo "Incomplete installation. Restore its data and program files before updating." >&2
     exit 1
   }
   updating=yes
-  "$here/node/bin/node" "$here/app/src/upgrade.ts" version "$version" "$(cat "$PREFIX/VERSION")"
+  "$here/invid-voice" upgrade version "$version" "$(cat "$PREFIX/VERSION")"
 else
-  "$here/node/bin/node" "$here/app/src/upgrade.ts" version "$version"
+  "$here/invid-voice" upgrade version "$version"
 fi
 if ! id "$SERVICE" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin "$SERVICE"
@@ -91,8 +92,8 @@ trap recover EXIT
 trap 'exit 1' HUP INT TERM
 
 install -d -m 0755 "$PREFIX.new"
-cp -R "$here/app" "$here/node" "$here/invid-voice" "$here/uninstall.sh" "$here/VERSION" "$PREFIX.new/"
-chmod 0755 "$PREFIX.new/invid-voice" "$PREFIX.new/uninstall.sh" "$PREFIX.new/node/bin/node" "$PREFIX.new/app/bin/invid-relay"
+cp -R "$here/panel" "$here/invid-voice" "$here/uninstall.sh" "$here/VERSION" "$PREFIX.new/"
+chmod 0755 "$PREFIX.new/invid-voice" "$PREFIX.new/uninstall.sh"
 [ "$("$PREFIX.new/invid-voice" --version)" = "$version" ]
 
 if [ "$updating" = yes ]; then
@@ -101,7 +102,7 @@ if [ "$updating" = yes ]; then
 fi
 if [ -d "$DATA" ] && [ -n "$(ls -A "$DATA")" ]; then
   # Run SQLite validation as the service user, never as root.
-  runuser -u "$SERVICE" -- "$PREFIX.new/node/bin/node" "$PREFIX.new/app/src/upgrade.ts" data "$DATA"
+  runuser -u "$SERVICE" -- "$PREFIX.new/invid-voice" upgrade data "$DATA"
   snapshot=$(mktemp -d /var/lib/invid-voice-before-upgrade.XXXXXXXX)
   chmod 0700 "$snapshot"
   cp -a --reflink=auto "$DATA" "$snapshot/data"

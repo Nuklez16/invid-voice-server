@@ -1,7 +1,7 @@
 {
   "name": "invid-voice-server",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Self-hosted voice server for Invid Desktop: channels, voice, text and screen sharing over QUIC.",
   "type": "module",
   "license": "UNLICENSED",
@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@types/node": "^24",
+    "jose": "6.3.1",
     "preact": "^11.3.0",
     "typescript": "~6.0.3",
     "undici": "^8.14.1",
