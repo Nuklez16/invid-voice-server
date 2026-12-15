@@ -91,14 +91,14 @@ fn snapshot(
             .prepare("SELECT member_id FROM bans")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .map(|id| Ok(u64::try_from(id?)?))
-            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+            .collect::<Result<std::collections::HashSet<u64>, Box<dyn std::error::Error>>>()?;
         let version = tx.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
         tx.commit()?;
         Some(Security {
             database: crate::device::Worker::start(conn, version)?,
 
             password,
-            banned,
+            banned: std::sync::RwLock::new(std::sync::Arc::new(banned)),
             keys,
         })
     } else {

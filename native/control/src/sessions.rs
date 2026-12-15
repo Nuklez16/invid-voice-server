@@ -32,7 +32,8 @@ pub(super) struct Security {
     pub database: crate::device::Worker,
     pub keys: Keys,
     pub password: Option<Zeroizing<String>>,
-    pub banned: HashSet<u64>,
+    /// Replaced whole when someone is banned here; a login reads one copy.
+    pub banned: std::sync::RwLock<Arc<HashSet<u64>>>,
 }
 
 struct Entry {
@@ -308,6 +309,181 @@ impl Sessions {
         }
     }
 
+    /// A moderator's request. Returns a refusal to send now; otherwise the
+    /// database worker checks permission and rank and the reply follows.
+    fn moderate(
+        self: &Arc<Self>,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Option<Value> {
+        use crate::device::Action;
+        let re = record["id"].clone();
+        let refuse = |code: &str, message: &str| {
+            Some(json!({"re":record["id"],"ok":false,"error":code,"message":message}))
+        };
+        // Control characters are dropped, as the 1.0.0 server does.
+        let reason = || -> Option<String> {
+            let text: String = (record["reason"].as_str().unwrap_or(""))
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                .collect();
+            let text = text.trim();
+            (text.encode_utf16().count() <= 200).then(|| text.to_owned())
+        };
+        let action = match record["op"].as_str() {
+            Some("member.kick") => reason().map(Action::Kick),
+            Some("member.ban") => reason().map(Action::Ban),
+            Some("member.mute") => Some(Action::ServerMute(record["muted"] == true)),
+            Some("member.timeout") => match record["minutes"].as_u64() {
+                Some(minutes @ 0..=10_080) => Some(Action::Timeout(minutes as u32)),
+                _ => return refuse("invalid", "A time-out must be between 0 and 10080."),
+            },
+            _ => match &record["channelId"] {
+                Value::Null => Some(Action::Move(None)),
+                Value::String(channel) => Some(Action::Move(Some(channel.clone()))),
+                _ => return refuse("not_found", "That channel no longer exists."),
+            },
+        };
+        let Some(action) = action else {
+            return refuse("invalid", "A reason can be up to 200 characters.");
+        };
+        let Some(target) = record["userId"].as_u64() else {
+            return refuse("not_found", "That person has not connected to this server.");
+        };
+        let entry = entries.get(id).expect("current session");
+        let request = crate::device::Moderation {
+            actor: entry.user,
+            actor_name: entry.name.clone(),
+            target,
+            action,
+            online: entries
+                .values()
+                .any(|e| e.user == target && e.member.is_some()),
+        };
+        let Some(done) = self.security.database.moderate(request) else {
+            return refuse("busy", "The server is busy. Try again.");
+        };
+        let (owner, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            let reply = match done.await {
+                Ok(Ok(change)) => {
+                    owner.moderated(change);
+                    json!({"re":re,"ok":true})
+                }
+                Ok(Err((code, message))) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+                Err(_) => {
+                    json!({"re":re,"ok":false,"error":"unavailable","message":"The server could not save that."})
+                }
+            };
+            owner.tell(&id, reply);
+        });
+        None
+    }
+
+    /// Carry out a change the database has recorded.
+    fn moderated(&self, change: crate::device::Moderated) {
+        use crate::device::Action;
+        let mut entries = self.entries.lock().expect("sessions");
+        let target = change.target;
+        let sessions = |entries: &HashMap<String, Entry>| -> Vec<String> {
+            let mut found: Vec<_> = (entries.iter())
+                .filter(|(_, e)| e.user == target && e.member.is_some())
+                .collect();
+            // The session in voice first, then the earliest registered.
+            found.sort_by_key(|(_, e)| (e.channel.is_none(), e.order));
+            found.into_iter().map(|(id, _)| id.clone()).collect()
+        };
+        let everyone = |entries: &HashMap<String, Entry>| -> Vec<String> {
+            (entries.iter())
+                .filter(|(_, e)| e.member.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        // The member's rights as the same transaction left them.
+        if let Some(state) = &change.state {
+            for id in sessions(&entries) {
+                let entry = entries.get_mut(&id).expect("listed session");
+                entry.member = Some(crate::device::Member {
+                    roles: state.member.roles.clone(),
+                    server_muted: state.member.server_muted,
+                    timeout_until: state.member.timeout_until,
+                });
+                entry.manage = state.manage;
+                entry.voice = state.voice.clone();
+            }
+        }
+        let banned = matches!(change.action, Action::Ban(_));
+        match change.action {
+            Action::Kick(reason) | Action::Ban(reason) => {
+                if banned {
+                    let mut bans = self.security.banned.write().expect("bans");
+                    let mut next = (**bans).clone();
+                    next.insert(target);
+                    *bans = Arc::new(next);
+                }
+                self.voice.lock().expect("voice").seats.remove(&target);
+                let event = if banned { "banned" } else { "kicked" };
+                for id in sessions(&entries) {
+                    // The reason is queued before the connection is released.
+                    self.tell(&id, json!({"event":event,"reason":reason}));
+                    self.drop_entry(&mut entries, &id, false);
+                }
+                if banned {
+                    // Out of the member list, and their devices are no
+                    // longer anyone's to trust.
+                    for record in [
+                        json!({"event":"member.forgotten","userId":target}),
+                        json!({"event":"devices","devices":change.devices}),
+                    ] {
+                        let _ = self.relay.apply(Command::Deliver {
+                            session: None,
+                            sessions: everyone(&entries),
+                            record,
+                            text: false,
+                        });
+                    }
+                }
+            }
+            Action::ServerMute(_) | Action::Timeout(_) => {
+                self.changed.notify_one();
+                self.refresh(&mut entries);
+            }
+            Action::Move(destination) => {
+                let ids = sessions(&entries);
+                let Some(main) = ids.first() else {
+                    return;
+                };
+                let by = &change.actor_name;
+                let reason = match &destination {
+                    Some(_) => format!("{by} moved you to {}.", change.channel),
+                    None => format!("{by} removed you from the channel."),
+                };
+                self.voice.lock().expect("voice").seats.remove(&target);
+                for id in &ids {
+                    let entry = entries.get_mut(id).expect("listed session");
+                    if id == main {
+                        entry.channel = destination.clone();
+                        self.tell(
+                            id,
+                            json!({"event":"moved","channelId":destination,"reason":reason}),
+                        );
+                    } else if entry.channel.take().is_some() {
+                        // Voice is on one device for each person.
+                        self.tell(
+                            id,
+                            json!({"event":"voice.elsewhere","channelId":destination}),
+                        );
+                    }
+                }
+                self.changed.notify_one();
+                self.refresh(&mut entries);
+            }
+        }
+    }
+
     /// A registered device's voice request. Returns the reply to send.
     fn voice_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
         let re = &record["id"];
@@ -534,6 +710,7 @@ impl Sessions {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
             .as_millis() as u64;
+        let banned = self.security.banned.read().expect("bans").clone();
         let checked = self
             .admission
             .check(
@@ -541,7 +718,7 @@ impl Sessions {
                 now,
                 Policy {
                     keys: &self.security.keys,
-                    banned: &self.security.banned,
+                    banned: &banned,
                     password_record: self.security.password.as_ref().map(|s| s.as_str()),
                     relay_available: true,
                 },
@@ -772,6 +949,29 @@ impl Sessions {
                 return;
             }
             self.drop_entry(&mut entries, id, true);
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some(
+                    "member.kick" | "member.ban" | "member.mute" | "member.timeout" | "member.move"
+                )
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.moderate(&entries, id, &event["record"]),
+                Err(busy) => Some(busy),
+            };
+            if reply.is_some_and(|reply| !self.tell(id, reply)) {
+                self.drop_entry(&mut entries, id, true);
+            }
             return;
         }
         let Some(entry) = entries.get_mut(id) else {

@@ -78,6 +78,7 @@ pub(super) struct Member {
 }
 
 /// One visible voice channel's rights for one member, as of registration.
+#[derive(Clone)]
 pub(crate) struct Voice {
     pub connect: bool,
     pub speak: bool,
@@ -176,40 +177,25 @@ impl Registration {
             serde_json::to_string(&bundle)?,
             now
         ])?;
-        let roles=tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone' ORDER BY roles.position")?
-            .query_map([user],|row|row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-        let (server_muted, timeout_until) = tx.query_row(
-            "SELECT server_muted,timeout_until FROM members WHERE id=?1",
-            [user],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let events = crate::permissions::sidebar(&tx, user)?;
-        let (voice, manage) = crate::permissions::voice(&tx, user)?;
+        let Snapshot {
+            member,
+            voice,
+            manage,
+            events,
+        } = snapshot(&tx, user)?;
         let frame_ms = tx
             .prepare_cached("SELECT value FROM settings WHERE key='voiceFrameMs'")?
             .query_row([], |row| row.get::<_, String>(0))
             .optional()?
             .map_or(10, |value| if value == "5" { 5 } else { 10 });
-        let devices = tx
-            .prepare_cached(
-                "SELECT bundle FROM devices d WHERE NOT EXISTS
-                (SELECT 1 FROM bans b WHERE b.member_id=d.user_id)
-                ORDER BY d.user_id,d.created_at,d.device_id",
-            )?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|bundle| Ok(serde_json::from_str::<Value>(&bundle?)?))
-            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        let devices = bundles(&tx)?;
         if self.deadline <= Instant::now() {
             return Err("expired challenge".into());
         }
         tx.commit()?;
         Ok(Registered {
             events,
-            member: Member {
-                roles,
-                server_muted,
-                timeout_until,
-            },
+            member,
             signing_key: bundle.ed25519,
             voice,
             manage,
@@ -217,6 +203,236 @@ impl Registration {
             devices,
         })
     }
+}
+
+/// What one member may do and see now, read in the caller's transaction.
+pub(super) struct Snapshot {
+    pub member: Member,
+    pub voice: std::collections::HashMap<String, Voice>,
+    pub manage: bool,
+    /// Channels, categories and permissions as this member sees them.
+    pub events: Vec<Value>,
+}
+
+fn snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+) -> Result<Snapshot, Box<dyn std::error::Error>> {
+    let roles=tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone' ORDER BY roles.position")?
+        .query_map([user],|row|row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let (server_muted, timeout_until) = tx.query_row(
+        "SELECT server_muted,timeout_until FROM members WHERE id=?1",
+        [user],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let events = crate::permissions::sidebar(tx, user)?;
+    let (voice, manage) = crate::permissions::voice(tx, user)?;
+    Ok(Snapshot {
+        member: Member {
+            roles,
+            server_muted,
+            timeout_until,
+        },
+        voice,
+        manage,
+        events,
+    })
+}
+
+pub(super) enum Action {
+    Kick(String),
+    Ban(String),
+    ServerMute(bool),
+    /// Minutes out of text; 0 lifts it.
+    Timeout(u32),
+    /// Into a voice channel, or out of voice.
+    Move(Option<String>),
+}
+
+/// One moderator's request about one member.
+pub(super) struct Moderation {
+    pub actor: u64,
+    pub actor_name: String,
+    pub target: u64,
+    pub action: Action,
+    /// Whether the target has a registered session now.
+    pub online: bool,
+}
+
+pub(super) struct Moderated {
+    pub action: Action,
+    pub actor_name: String,
+    pub target: u64,
+    /// The target's rights after the change; none once banned.
+    pub state: Option<Snapshot>,
+    /// Every remaining device bundle, after a ban.
+    pub devices: Vec<Value>,
+    /// The name of the channel a member is moved to.
+    pub channel: String,
+}
+
+/// A refusal's code and the sentence shown to the moderator.
+pub(super) type Refused = (&'static str, String);
+
+impl Moderation {
+    /// Check the moderator's permission and rank and record the change with
+    /// its audit entry in one transaction. Nothing is written on a refusal.
+    fn apply(self, db: &mut Connection, version: i64) -> Result<Moderated, Refused> {
+        use crate::permissions::{Permission, read_access};
+        let failed = |_| ("unavailable", "The server could not save that.".to_owned());
+        let broken = |_: Box<dyn std::error::Error>| failed(rusqlite::Error::InvalidQuery);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        if !unchanged(&tx, version) {
+            return Err(failed(rusqlite::Error::InvalidQuery));
+        }
+        let (actor, target) = match (i64::try_from(self.actor), i64::try_from(self.target)) {
+            (Ok(actor), Ok(target)) => (actor, target),
+            _ => return Err(("not_found", UNKNOWN.into())),
+        };
+        let access = read_access(&tx, actor).map_err(broken)?;
+        let needed = match self.action {
+            Action::Kick(_) => Permission::Kick,
+            Action::Ban(_) => Permission::Ban,
+            Action::ServerMute(_) | Action::Timeout(_) => Permission::Mute,
+            Action::Move(_) => Permission::Move,
+        };
+        if !access.server().contains(needed) {
+            return Err(("forbidden", "You don't have permission to do that.".into()));
+        }
+        let name: String = tx
+            .query_row("SELECT username FROM members WHERE id=?1", [target], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(failed)?
+            .ok_or(("not_found", UNKNOWN.to_owned()))?;
+        if matches!(self.action, Action::Kick(_) | Action::Move(_)) && !self.online {
+            return Err(("not_found", format!("{name} is not connected.")));
+        }
+        if matches!(self.action, Action::Ban(_)) && actor == target {
+            return Err(("invalid", "You can't ban yourself.".into()));
+        }
+        if !access.admin()
+            && read_access(&tx, target).map_err(broken)?.highest() >= access.highest()
+        {
+            return Err((
+                "forbidden",
+                format!("{name}'s role is as high as yours or higher."),
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let by = &self.actor_name;
+        let with = |reason: &str| {
+            if reason.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}: {reason}")
+            }
+        };
+        let mut channel = String::new();
+        let audit = match &self.action {
+            Action::Kick(reason) => Some(("member.kick", with(reason))),
+            Action::Ban(reason) => {
+                tx.execute(
+                    "INSERT INTO bans (member_id,username,reason,banned_by,created_at) VALUES (?1,?2,?3,?4,?5)
+                    ON CONFLICT (member_id) DO UPDATE SET reason=excluded.reason, banned_by=excluded.banned_by",
+                    params![target, name, reason, by, now],
+                )
+                .map_err(failed)?;
+                tx.execute(
+                    "DELETE FROM member_roles WHERE member_id=?1 AND role_id='admin'",
+                    [target],
+                )
+                .map_err(failed)?;
+                Some(("member.ban", with(reason)))
+            }
+            Action::ServerMute(muted) => {
+                tx.execute(
+                    "UPDATE members SET server_muted=?1 WHERE id=?2",
+                    params![*muted, target],
+                )
+                .map_err(failed)?;
+                Some((
+                    if *muted {
+                        "member.mute"
+                    } else {
+                        "member.unmute"
+                    },
+                    name.clone(),
+                ))
+            }
+            Action::Timeout(minutes) => {
+                let until = (*minutes != 0).then(|| now + i64::from(*minutes) * 60_000);
+                tx.execute(
+                    "UPDATE members SET timeout_until=?1 WHERE id=?2",
+                    params![until, target],
+                )
+                .map_err(failed)?;
+                Some(if *minutes == 0 {
+                    ("member.untimeout", name.clone())
+                } else {
+                    ("member.timeout", format!("{name}: {minutes} minutes"))
+                })
+            }
+            Action::Move(None) => None,
+            Action::Move(Some(id)) => {
+                channel = tx
+                    .query_row("SELECT name FROM channels WHERE id=?1", [id], |r| r.get(0))
+                    .optional()
+                    .map_err(failed)?
+                    .ok_or(("not_found", "That channel no longer exists.".to_owned()))?;
+                let (rights, _) = crate::permissions::voice(&tx, target).map_err(broken)?;
+                if !rights.get(id).is_some_and(|voice| voice.connect) {
+                    return Err(("forbidden", format!("{name} can't join {channel}.")));
+                }
+                Some(("member.move", format!("{name} to {channel}")))
+            }
+        };
+        if let Some((action, detail)) = audit {
+            tx.execute(
+                "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,?3,?4)",
+                params![now, by, action, detail],
+            )
+            .map_err(failed)?;
+        }
+        let banned = matches!(self.action, Action::Ban(_));
+        let state = if banned {
+            None
+        } else {
+            Some(snapshot(&tx, target).map_err(broken)?)
+        };
+        let devices = if banned {
+            bundles(&tx).map_err(broken)?
+        } else {
+            Vec::new()
+        };
+        tx.commit().map_err(failed)?;
+        Ok(Moderated {
+            action: self.action,
+            actor_name: self.actor_name,
+            target: self.target,
+            state,
+            devices,
+            channel,
+        })
+    }
+}
+const UNKNOWN: &str = "That person has not connected to this server.";
+
+/// Every device bundle of a member who is not banned.
+fn bundles(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    tx.prepare_cached(
+        "SELECT bundle FROM devices d WHERE NOT EXISTS
+        (SELECT 1 FROM bans b WHERE b.member_id=d.user_id)
+        ORDER BY d.user_id,d.created_at,d.device_id",
+    )?
+    .query_map([], |row| row.get::<_, String>(0))?
+    .map(|bundle| Ok(serde_json::from_str::<Value>(&bundle?)?))
+    .collect()
 }
 
 fn unchanged(db: &Connection, version: i64) -> bool {
@@ -227,6 +443,7 @@ fn unchanged(db: &Connection, version: i64) -> bool {
 enum Work {
     Policy(oneshot::Sender<bool>),
     Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
+    Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
 }
 
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
@@ -248,6 +465,11 @@ impl Worker {
                                 let _ = done.send(request.save(&mut db, version).ok());
                             }
                         }
+                        // Applied even if the moderator has gone: the
+                        // session owner still has to act on the result.
+                        Work::Moderate(request, done) => {
+                            let _ = done.send(request.apply(&mut db, version));
+                        }
                     }
                 }
             })?;
@@ -262,6 +484,16 @@ impl Worker {
     pub fn policy(&self) -> Option<oneshot::Receiver<bool>> {
         let (done, rx) = oneshot::channel();
         self.0.try_send(Work::Policy(done)).ok()?;
+        Some(rx)
+    }
+    pub fn moderate(
+        &self,
+        request: Moderation,
+    ) -> Option<oneshot::Receiver<Result<Moderated, Refused>>> {
+        let (done, rx) = oneshot::channel();
+        self.0
+            .try_send(Work::Moderate(Box::new(request), done))
+            .ok()?;
         Some(rx)
     }
     pub fn submit(&self, request: Registration) -> Option<oneshot::Receiver<Option<Registered>>> {

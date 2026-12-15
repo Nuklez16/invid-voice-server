@@ -11,7 +11,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { Store } from "../../../src/store.ts";
+import { ADMIN_ROLE } from "../../../src/permissions.ts";
 import { makeSelfSigned } from "../../../src/tls.ts";
 import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
 
@@ -31,6 +33,9 @@ try {
   const studio = store.createChannel({ name: "Studio", kind: "voice" });
   const hidden = store.createChannel({ name: "Hidden", kind: "voice" });
   store.setOverride(hidden.id, "everyone", [], ["channel.view"]);
+  // Ana moderates; the others hold only what everyone holds.
+  store.touchMember(1, "ana", null);
+  store.grantRole(1, ADMIN_ROLE, "fixture");
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -137,10 +142,8 @@ try {
   // A device may not negotiate or publish before it is in a channel.
   ana.send({ datagram: datagram(ana.sender) });
   assert.equal((await ana.ask({ op: "voice.package", channelId: lobby.id, generation: "none", package: null })).error, "stale");
-  assert.equal((await ana.ask({ op: "channel.join", channelId: hidden.id })).error, "not_found");
   assert.equal((await ana.ask({ op: "channel.join", channelId: "nope" })).error, "not_found");
-  assert.equal((await ana.ask({ op: "channel.join", channelId: locked.id })).error, "forbidden");
-  assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { re: 6, ok: true, channelId: lobby.id });
+  assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { re: 4, ok: true, channelId: lobby.id });
   const alone = await negotiate(lobby.id, [ana]);
   assert.equal(alone.grants[0].microphone, true);
 
@@ -148,6 +151,9 @@ try {
   // Each learns the other's device keys before it can meet them in a roster.
   assert(ben.devices.some(d => d.deviceId === ana.device.deviceId));
   assert((await ana.next(r => r.event === "devices")).devices.some(d => d.deviceId === ben.device.deviceId));
+  // A hidden channel does not exist for someone who cannot see it.
+  assert.equal((await ben.ask({ op: "channel.join", channelId: hidden.id })).error, "not_found");
+  assert.equal((await ben.ask({ op: "channel.join", channelId: locked.id })).error, "forbidden");
   assert.equal((await ben.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
   await ana.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.channelId === lobby.id);
   // While the new group is agreed, the joiner hears and sends nothing.
@@ -205,11 +211,76 @@ try {
   const back = await connect(3, "cal", cal.device);
   assert.equal((await back.ask({ op: "channel.join", channelId: small.id })).ok, true);
 
-  // A member who never answers is put out of voice and has to wait before trying again.
+  // Moderation needs the permission and a higher role than the target.
+  const refused = await ben.ask({ op: "member.kick", userId: 3 });
+  assert.deepEqual([refused.ok, refused.error], [false, "forbidden"]);
+  assert.equal((await phone.ask({ op: "member.kick", userId: 99 })).error, "not_found");
+  assert.equal((await phone.ask({ op: "member.ban", userId: 1 })).error, "invalid");
+  assert.equal((await phone.ask({ op: "member.kick", userId: 2, reason: "x".repeat(201) })).error, "invalid");
+  assert.equal((await phone.ask({ op: "member.timeout", userId: 2, minutes: 10081 })).error, "invalid");
+  assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: "nope" })).error, "not_found");
+  assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: locked.id })).error, "forbidden");
+
+  // A server mute closes the microphone at the relay, whatever the client says.
+  assert.equal((await phone.ask({ op: "member.mute", userId: 2, muted: true })).ok, true);
+  await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.serverMuted === true);
   assert.equal((await ben.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
-  const moved = await ben.next(r => r.event === "moved", 25000);
-  assert.equal(moved.channelId, null);
-  const wait = await ben.ask({ op: "channel.join", channelId: lobby.id });
+  const quiet = await negotiate(lobby.id, [ben, phone]);
+  assert.deepEqual(quiet.grants.map(g => g.microphone), [false, true]);
+  ben.send({ datagram: datagram(ben.sender) });
+  assert(await phone.quiet(r => r.datagram));
+  assert.equal((await phone.ask({ op: "member.mute", userId: 2, muted: false })).ok, true);
+  assert.equal((await ben.next(r => r.event === "voice.grant" && r.room === quiet.generation)).microphone, true);
+  ben.send({ datagram: datagram(ben.sender) });
+  assert.equal((await phone.next(r => r.datagram)).datagram, datagram(ben.sender));
+
+  // A move puts someone in another channel, or out of voice, and both groups re-form.
+  assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: studio.id })).ok, true);
+  const moved = await ben.next(r => r.event === "moved");
+  assert.deepEqual([moved.channelId, moved.reason], [studio.id, "ana moved you to Studio."]);
+  await negotiate(studio.id, [ben]);
+  await negotiate(lobby.id, [phone]);
+  assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: null })).ok, true);
+  assert.deepEqual((await ben.next(r => r.event === "moved")).channelId, null);
+  assert.equal((await ben.next(r => r.event === "voice.grant" && r.epoch === 0)).epoch, 0);
+  await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.channelId === null);
+
+  // A time-out is recorded and shown; it does not touch voice.
+  assert.equal((await phone.ask({ op: "member.timeout", userId: 2, minutes: 5 })).ok, true);
+  await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.timeoutUntil > Date.now());
+
+  // A kick gives its reason, ends every session of that person and frees their place.
+  assert.equal((await phone.ask({ op: "member.kick", userId: 3, reason: " round is over " })).ok, true);
+  assert.equal((await back.next(r => r.event === "kicked")).reason, "round is over");
+  await once(back.process, "exit", { signal: AbortSignal.timeout(8000) });
+  await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 3));
+  assert.equal((await ben.ask({ op: "channel.join", channelId: small.id })).ok, true);
+  await negotiate(small.id, [ben]);
+
+  // A ban does the same, removes their devices from everyone's list and refuses them from then on.
+  assert.equal((await phone.ask({ op: "member.ban", userId: 2, reason: "spam" })).ok, true);
+  assert.equal((await ben.next(r => r.event === "banned")).reason, "spam");
+  await once(ben.process, "exit", { signal: AbortSignal.timeout(8000) });
+  assert.equal((await phone.next(r => r.event === "member.forgotten")).userId, 2);
+  const listed = (await phone.next(r => r.event === "devices" && !r.devices.some(d => d.userId === 2))).devices;
+  assert(listed.some(d => d.deviceId === phone.device.deviceId));
+  const again = await login({ pass: issuer.pass(server, { id: 2, name: "ben" }), protocol: 2, deviceId: ben.device.deviceId });
+  assert.deepEqual([again.status, again.error], [403, "banned"]);
+  {
+    const saved = new DatabaseSync(db, { readOnly: true });
+    const log = saved.prepare("SELECT actor, action, detail FROM audit_log ORDER BY id").all().map(row => Object.values(row).join("|"));
+    assert.deepEqual(log, ["ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
+      "ana|member.timeout|ben: 5 minutes", "ana|member.kick|cal: round is over", "ana|member.ban|ben: spam"]);
+    assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=2").get().n, 1);
+    saved.close();
+  }
+
+  // A member who never answers is put out of voice and has to wait before trying again.
+  const dee = await connect(4, "dee");
+  assert.equal((await dee.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
+  const stalled = await dee.next(r => r.event === "moved", 25000);
+  assert.equal(stalled.channelId, null);
+  const wait = await dee.ask({ op: "channel.join", channelId: lobby.id });
   assert.equal(wait.error, "busy");
   assert(wait.retryAfter > 0 && wait.retryAfter <= 30);
   // Two native desktop cores with protected identities and real MLS, when

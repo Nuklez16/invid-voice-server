@@ -96,5 +96,7 @@ async fn main() -> Result<()> {
     tokio::select! {r=reads=>r?,r=write=>r?}
     conn.close(0u32.into(), b"closed");
     ep.wait_idle().await;
-    Ok(())
+    // A pending read of stdin would keep the runtime from shutting down
+    // after the server ended the connection.
+    std::process::exit(0)
 }

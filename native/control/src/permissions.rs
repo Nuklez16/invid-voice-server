@@ -195,6 +195,10 @@ impl Access {
         }
         Ok(result)
     }
+    /// Holds every permission and outranks everyone.
+    pub fn admin(&self) -> bool {
+        self.admin
+    }
     pub fn highest(&self) -> u32 {
         self.highest
     }

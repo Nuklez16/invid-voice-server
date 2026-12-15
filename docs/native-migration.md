@@ -194,7 +194,15 @@ Registration now sends a `devices` event with every unbanned device bundle befor
 
 From the repository root run `node native/control/tests/voice.mjs native/target/debug/invid-control native/target/debug/examples/peer`. Three fixture accounts negotiate with placeholder MLS bytes and exchange datagrams through the relay. It checks that nothing is forwarded before confirmation, after mute, after leaving, or under another member's sender ID. The peer example gained datagram support for this. No real MLS client, audio or load is involved in those checks. Given the desktop repository's `voice_probe` example as a third argument, inside a disposable Secret Service, the same test then runs two native desktop cores with protected identities and real MLS: both reach a confirmed group, one mutes and leaves, and the other forms a new group. On Debian 13 x64 on 15 December 2026 this passed. The host has no sound card, so no audio was exchanged.
 
-Still outstanding for voice: `member.move`, kick, ban, server mute and timeout operations; applying role and override changes to live sessions (an external database change still revokes every session); and rights are a snapshot from registration.
+### Moderation
+
+`member.kick`, `member.ban`, `member.mute`, `member.timeout` and `member.move` are handled for registered sessions. The database worker checks the moderator's server permission and that their highest role is above the target's (Admins pass), makes the change and writes the audit entry in one immediate transaction, and reads the target's rights back in the same transaction. Nothing is written on a refusal. Refusals use the 1.0.0 codes: `forbidden`, `not_found`, `invalid`.
+
+A kick or ban queues `kicked` or `banned` with the reason, then releases every session of that person; the relay delivers what is queued and closes the connection within two seconds. Their kept place in a channel goes too. A ban also removes the Admin role, adds the person to the in-memory ban set that sign-in checks, and sends everyone `member.forgotten` and the device list without their devices. A server mute closes the microphone at the relay by a grant update, without a new group, and shows in presence. A time-out is recorded and shown in presence; it does not affect voice. A move places the person's session in the channel, or out of voice with a null channel, sends `moved` with the reason, and the rooms on both sides form new groups; a person's other session in voice gets `voice.elsewhere`.
+
+`native/control/tests/voice.mjs` covers each of these, the refusals, the audit entries and a refused sign-in after a ban.
+
+Still outstanding: `member.unban`, `member.admin`, `member.leave` and privilege keys; applying role, override and channel changes to live sessions (there is no in-process writer for those yet, and an external database change still revokes every session); rights other than the moderated member's are a snapshot from registration.
 
 ### Staged service measurement
 
