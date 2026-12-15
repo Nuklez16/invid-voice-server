@@ -149,7 +149,7 @@ jobs:
   native-inputs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      ((github.ref == 'refs/heads/develop' && inputs.signed_fixture == '') ||
+      (github.ref == 'refs/heads/develop' ||
        (github.ref == 'refs/heads/master' && inputs.signed_fixture != '')) &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       inputs.candidate_run != '' && inputs.recheck_bridge != true
@@ -165,12 +165,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          SIGNED: ${{ inputs.signed_fixture != '' }}
         run: |
           [[ $CANDIDATE_RUN =~ ^[0-9]+$ ]]
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" | jq -er --arg branch "$GITHUB_REF_NAME" '
+          branch=develop
+          if [[ $SIGNED == true ]]; then branch=master; fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" | jq -er --arg branch "$branch" '
             select(.path == ".github/workflows/release.yml" and .conclusion == "success" and
               .event == "workflow_dispatch" and .head_branch == $branch) | .head_sha')
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          if [[ $branch == master ]]; then
+            [[ $commit == "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" ]]
+          fi
           if [[ $GITHUB_REF_NAME == master ]]; then [[ $commit == "$GITHUB_SHA" ]]; fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 

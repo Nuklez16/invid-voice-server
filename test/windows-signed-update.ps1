@@ -2,9 +2,9 @@
 # launched here receive the extra trust anchor. Never install it on the system.
 param([string]$Zip, [string]$ProgramDir, [string]$Feed)
 $ErrorActionPreference = 'Stop'
-$expectedRef = if ($Feed) { 'refs/heads/master' } else { 'refs/heads/develop' }
+$expectedRef = if ($Feed) { @('refs/heads/master', 'refs/heads/develop') } else { @('refs/heads/develop') }
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-voice-server' -or
-    $env:GITHUB_REF -ne $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
+    $env:GITHUB_REF -notin $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
 $zipPath = (Resolve-Path $Zip).Path
 $previous = if ($Feed) { '1.0.0' } else { '0.5.4' }
 $target = if ($Feed) { '1.1.0' } else { '1.0.0' }
