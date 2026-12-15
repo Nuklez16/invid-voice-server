@@ -9,7 +9,8 @@
 ; uninstalling first.
 ;
 ; Defined by build.ts:
-;   VERSION      0.5.3
+;   VERSION      1.1.0 (or 1.1.0-dev for a development build)
+;   FILEVERSION  1.1.0.0 (Windows' four numbers)
 ;   PACKAGE_DIR  the unpacked Windows package (what the zip holds)
 ;   SETUP_DIR    this folder (bitmaps)
 ;   OUTFILE      where to write Setup.exe
@@ -24,7 +25,7 @@ InstallDir "$PROGRAMFILES64\Invid Voice Server"
 BrandingText "Invid Voice Server ${VERSION}"
 ShowInstDetails show
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${FILEVERSION}"
 VIAddVersionKey "ProductName" "Invid Voice Server"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
@@ -107,9 +108,15 @@ Function .onInit
 
   ; An install there is: its folder, else the one from before folders could be chosen.
   ReadRegStr $Installed HKLM "${REG_KEY}" "InstallDir"
+  ; The native program, or 1.0.0's Node runtime.
   ${If} $Installed != ""
+  ${AndIfNot} ${FileExists} "$Installed\invid-voice.exe"
   ${AndIfNot} ${FileExists} "$Installed\node.exe"
     StrCpy $Installed ""
+  ${EndIf}
+  ${If} $Installed == ""
+  ${AndIf} ${FileExists} "$PROGRAMFILES64\Invid Voice Server\invid-voice.exe"
+    StrCpy $Installed "$PROGRAMFILES64\Invid Voice Server"
   ${EndIf}
   ${If} $Installed == ""
   ${AndIf} ${FileExists} "$PROGRAMFILES64\Invid Voice Server\node.exe"
@@ -230,7 +237,7 @@ Section "Invid Voice Server"
 
   ; A new install: the code that finishes setting it up in the panel.
   ReadRegStr $3 HKLM "${REG_KEY}" "InstallDir"
-  nsExec::ExecToStack '"$3\node.exe" --no-warnings "$3\app\src\main.ts" setup-code'
+  nsExec::ExecToStack '"$3\invid-voice.exe" setup-code'
   Pop $1
   Pop $0
   Call TrimLine

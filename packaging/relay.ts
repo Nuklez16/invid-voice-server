@@ -16,7 +16,9 @@ export function cargoRelease(target: string, ...args: string[]): string {
   const sysroot = target === LINUX ? process.env.INVID_VOICE_SYSROOT : undefined;
   // Kept apart from programs compiled against this machine's own headers.
   const dir = join(root, "native", "target", ...(sysroot ? ["debian12"] : []));
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // The Windows program ships without its symbols (they are most of its size).
+  if (target.includes("windows")) env.CARGO_PROFILE_RELEASE_STRIP = "symbols";
   if (sysroot) {
     if (!existsSync(join(sysroot, "usr", "include", "stdio.h"))) throw new Error(`${sysroot} is not a sysroot; make one with packaging/sysroot.sh.`);
     env.CFLAGS_x86_64_unknown_linux_gnu = `--sysroot=${sysroot}`;
@@ -43,6 +45,24 @@ export function relayBinary(platform: "linux" | "win"): Buffer {
 /** The native server for Linux: native/control's invid-voice. */
 export function nativeServer(): string {
   return join(cargoRelease(LINUX, "-p", "invid-control", "--bin", "invid-voice"), "invid-voice");
+}
+
+/**
+ * The native server for Windows, invid-voice.exe: built with MSVC on Windows,
+ * else with MinGW-w64 (Debian: apt install gcc-mingw-w64-x86-64; rustup
+ * target add x86_64-pc-windows-gnu). It needs only DLLs every Windows has.
+ */
+export function windowsServer(): string {
+  const target = process.platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-pc-windows-gnu";
+  return join(cargoRelease(target, "-p", "invid-control", "--bin", "invid-voice"), "invid-voice.exe");
+}
+
+/** The version the native programs call themselves: native/control's own. */
+export function nativeVersion(): string {
+  const manifest = readFileSync(join(root, "native", "control", "Cargo.toml"), "utf8");
+  const found = /^version\s*=\s*"([^"]+)"/m.exec(manifest);
+  if (!found) throw new Error("native/control/Cargo.toml names no version.");
+  return found[1];
 }
 
 if (import.meta.main) {
