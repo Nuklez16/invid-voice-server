@@ -170,6 +170,7 @@ try {
     }
     if (process.argv[5]) await exerciseStatus(process.argv[5], pair.cert, login, sidebar);
     const external = new DatabaseSync(db);
+    external.exec("PRAGMA busy_timeout=5000");
     external.prepare("UPDATE settings SET value=? WHERE key='serverPassword'").run(hashPassword("changed"));
     external.close();
     assert.equal((await login()).error, "unavailable");
