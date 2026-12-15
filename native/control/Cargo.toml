@@ -24,6 +24,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 time = "0.3"
 webpki-roots = "1"
 if-addrs = "0.16"
+instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs"] }
 socket2 = "0.6"
 
 [dev-dependencies]

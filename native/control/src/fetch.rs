@@ -2,10 +2,14 @@
 //! passes, over HTTPS with the web's certificate authorities, or from a file
 //! for a development server that trusts a local key.
 use crate::{log, pass::Keys};
-use http_body_util::{BodyExt, Empty};
-use hyper::{Request, Uri, body::Bytes};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response, Uri, body::Bytes};
 use hyper_util::rt::TokioIo;
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs as aws, pki_types::ServerName};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::aws_lc_rs as aws,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -20,8 +24,15 @@ const KEYS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const KEYS_RETRY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn request(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
-    let uri: Uri = url.parse()?;
+/// Sends one request to the address in its URI and reads the whole reply,
+/// of at most `limit` bytes. `trusted` adds a certificate authority to the
+/// web's, for a test service.
+pub(crate) async fn exchange(
+    mut ask: Request<Full<Bytes>>,
+    trusted: Option<&str>,
+    limit: usize,
+) -> Result<Response<Bytes>, Failure> {
+    let uri: Uri = ask.uri().clone();
     let host = uri.host().ok_or("no host")?.to_owned();
     let secure = match uri.scheme_str() {
         Some("https") => true,
@@ -30,20 +41,26 @@ async fn request(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
     };
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
-    let ask = Request::get(uri.path_and_query().map_or("/", |path| path.as_str()))
-        .header(
-            "Host",
-            uri.authority().map_or(host.as_str(), |a| a.as_str()),
-        )
-        .header("Accept", "application/json")
-        .header(
-            "User-Agent",
-            concat!("invid-voice-server/", env!("CARGO_PKG_VERSION")),
-        )
-        .body(Empty::<Bytes>::new())?;
+    *ask.uri_mut() = uri
+        .path_and_query()
+        .map_or("/", |path| path.as_str())
+        .parse()?;
+    let authority = uri.authority().map_or(host.as_str(), |a| a.as_str());
+    let headers = ask.headers_mut();
+    headers.insert("Host", authority.parse()?);
+    headers.insert(
+        "User-Agent",
+        hyper::header::HeaderValue::from_static(concat!(
+            "invid-voice-server/",
+            env!("CARGO_PKG_VERSION")
+        )),
+    );
     let response = if secure {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for root in CertificateDer::pem_slice_iter(trusted.unwrap_or("").as_bytes()) {
+            roots.add(root?)?;
+        }
         let config = ClientConfig::builder_with_provider(Arc::new(aws::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
@@ -62,11 +79,7 @@ async fn request(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
         tokio::spawn(connection);
         sender.send_request(ask).await?
     };
-    // A redirect is an error: the address is the one that is trusted.
-    if response.status() != hyper::StatusCode::OK {
-        return Err(format!("HTTP {}", response.status().as_u16()).into());
-    }
-    let mut body = response.into_body();
+    let (parts, mut body) = response.into_parts();
     let mut data = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(chunk) = frame?.into_data() {
@@ -76,14 +89,22 @@ async fn request(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
             data.extend_from_slice(&chunk);
         }
     }
-    Ok(data)
+    Ok(Response::from_parts(parts, Bytes::from(data)))
 }
 
 /// The body of `url`, of at most `limit` bytes, or why it could not be had.
 pub async fn get(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
-    tokio::time::timeout(TIMEOUT, request(url, limit))
+    let ask = Request::get(url)
+        .header("Accept", "application/json")
+        .body(Full::default())?;
+    let reply = tokio::time::timeout(TIMEOUT, exchange(ask, None, limit))
         .await
-        .map_err(|_| "timed out")?
+        .map_err(|_| "timed out")??;
+    // A redirect is an error: the address is the one that is trusted.
+    if reply.status() != hyper::StatusCode::OK {
+        return Err(format!("HTTP {}", reply.status().as_u16()).into());
+    }
+    Ok(reply.into_body().to_vec())
 }
 
 /// Where Invid's public keys come from, and when they were last asked for.

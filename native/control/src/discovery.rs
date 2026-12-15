@@ -186,7 +186,7 @@ async fn route(
 
 /// Answers HTTPS requests until `shutdown` completes.
 pub(super) async fn serve(
-    acceptor: TlsAcceptor,
+    acceptor: Arc<std::sync::RwLock<TlsAcceptor>>,
     listener: TcpListener,
     metadata: Info,
     owner: Option<Arc<Sessions>>,
@@ -209,7 +209,7 @@ pub(super) async fn serve(
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let tls = acceptor.clone();
+        let tls = acceptor.read().expect("tls").clone();
         let info = metadata.clone();
         let sessions = owner.clone();
         tokio::spawn(async move {
@@ -277,7 +277,7 @@ pub fn run_with_keys(
         None
     };
     let (info, security) = snapshot(db, keys)?;
-    let acceptor = tls(cert, key)?;
+    let acceptor = Arc::new(std::sync::RwLock::new(tls(cert, key)?));
     let pem = if security.is_some() {
         Some((
             std::fs::read_to_string(cert)?,

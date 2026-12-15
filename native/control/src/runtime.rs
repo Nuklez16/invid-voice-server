@@ -8,7 +8,7 @@ use crate::{
     sessions::{Security, Sessions},
     store,
 };
-use invid_relay::{Relay, Setup};
+use invid_relay::{Command, Relay, Setup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     io,
@@ -117,6 +117,32 @@ fn tls_settings(db: &rusqlite::Connection) -> rusqlite::Result<certificate::Sett
     })
 }
 
+/// How soon a failed certificate request is tried again, in milliseconds.
+const RENEW_RETRY: i64 = 3_600_000;
+
+fn acceptor_for(certificate: &Certificate) -> Result<tokio_rustls::TlsAcceptor, String> {
+    acceptor(certificate).map_err(|e| e.to_string())
+}
+
+fn acceptor(certificate: &Certificate) -> Result<tokio_rustls::TlsAcceptor, Failure> {
+    let certs = CertificateDer::pem_slice_iter(certificate.cert.as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
+    discovery::acceptor(
+        certs,
+        PrivateKeyDer::from_pem_slice(certificate.key.as_bytes())?,
+    )
+}
+
+/// When to ask for a certificate again: before a Let's Encrypt one ends, or
+/// in an hour when one is wanted and the self-signed fallback is served.
+fn renewal_wait(current: &Certificate, wanted: &certificate::Settings) -> Option<i64> {
+    match (wanted.mode.as_str(), current.mode) {
+        ("acme", "acme") => certificate::renew_in(current),
+        ("acme", _) => Some(RENEW_RETRY),
+        _ => None,
+    }
+}
+
 /// systemd supplies a private runtime directory. Setup codes and credentials
 /// never go in the readiness record.
 fn ready(certificate: &Certificate) {
@@ -155,8 +181,8 @@ pub fn run(options: Options) -> Result<(), Failure> {
         version: VERSION,
         features: &[],
     };
-    let certificate =
-        certificate::load(&options.data, &tls_settings(&db)?).map_err(|e| e.to_string())?;
+    let tls = tls_settings(&db)?;
+    let data = options.data.clone();
     let first = store::first_run(&db)?;
     let banned = db
         .prepare("SELECT member_id FROM bans")?
@@ -178,13 +204,9 @@ pub fn run(options: Options) -> Result<(), Failure> {
         banned: std::sync::RwLock::new(Arc::new(banned)),
         files: Some(files),
     };
-    let certs = CertificateDer::pem_slice_iter(certificate.cert.as_bytes())
-        .collect::<Result<Vec<_>, _>>()?;
-    let acceptor = discovery::acceptor(
-        certs,
-        PrivateKeyDer::from_pem_slice(certificate.key.as_bytes())?,
-    )?;
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+        let certificate = certificate::load(&data, &tls).await.map_err(|e| e.to_string())?;
+        let acceptor = Arc::new(std::sync::RwLock::new(acceptor(&certificate)?));
         let listener = listen(port).map_err(|e| format!("Port {port} could not be opened: {e}"))?;
         let (relay, mut events) = Relay::bind(Setup {
             bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
@@ -226,8 +248,54 @@ pub fn run(options: Options) -> Result<(), Failure> {
             // Long enough for the last records to leave.
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
+        // A Let's Encrypt certificate is replaced before it ends, on both
+        // listeners, without anyone being disconnected.
+        let renewal = async {
+            let mut current = certificate.clone();
+            let mut wait = renewal_wait(&current, &tls);
+            loop {
+                let Some(ms) = wait else {
+                    return std::future::pending::<()>().await;
+                };
+                // Checked daily until it is due.
+                tokio::time::sleep(Duration::from_millis(ms.clamp(0, 24 * 3_600_000) as u64)).await;
+                wait = renewal_wait(&current, &tls);
+                if wait.is_some_and(|ms| ms > 0) {
+                    continue;
+                }
+                let next = match certificate::load(&data, &tls).await {
+                    Ok(next) => next,
+                    Err(problem) => Certificate { problem: problem.to_string(), ..current.clone() },
+                };
+                let applied = match next.problem.is_empty() {
+                    true => acceptor_for(&next).and_then(|made| {
+                        relay.apply(Command::Renew { cert: next.cert.clone(), key: next.key.clone() })
+                            .map_err(|e| e.to_string())?;
+                        *acceptor.write().expect("tls") = made;
+                        Ok(())
+                    }),
+                    false => Err(next.problem.clone()),
+                };
+                match applied {
+                    Ok(()) => {
+                        log::info("tls", format!("Now serving the certificate that ends {}", log::stamp(next.expires_at.max(0) as u64)));
+                        current = next;
+                        ready(&current);
+                        wait = renewal_wait(&current, &tls);
+                    }
+                    Err(problem) => {
+                        // Falling back to self-signed would cut off every app
+                        // while the current certificate still works.
+                        let until = log::stamp(current.expires_at.max(0) as u64);
+                        log::error("tls", format!("CERTIFICATE RENEWAL FAILED: {problem} Keeping the current certificate (valid until {until}); trying again in an hour."));
+                        wait = Some(RENEW_RETRY);
+                    }
+                }
+            }
+        };
         let result: io::Result<()> = tokio::select! {
-            result = discovery::serve(acceptor, listener, info, Some(sessions.clone()), stop) => result,
+            () = renewal => Ok(()),
+            result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result,
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),
             _ = sessions.monitor() => Err(io::Error::other("policy monitor stopped")),

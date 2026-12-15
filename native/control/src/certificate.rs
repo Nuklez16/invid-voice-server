@@ -215,15 +215,27 @@ fn held(dir: &Path, domain: &str) -> Option<Certificate> {
     (current.expires_at - now() > RENEW_BEFORE).then_some(current)
 }
 
-fn configured(dir: &Path, settings: &Settings) -> Result<Certificate, Failure> {
+async fn configured(dir: &Path, settings: &Settings) -> Result<Certificate, Failure> {
     match settings.mode.as_str() {
         "acme" => {
-            if settings.domain.is_empty() {
+            let domain = &settings.domain;
+            if domain.is_empty() {
                 return Err("A domain is needed for a Let's Encrypt certificate.".into());
             }
-            held(dir, &settings.domain).ok_or_else(|| {
-                "No current Let's Encrypt certificate is stored for this domain, and this version cannot request one yet.".into()
-            })
+            if let Some(current) = held(dir, domain) {
+                return Ok(current);
+            }
+            log::info(
+                "tls",
+                format!("Requesting a certificate for {domain} from Let's Encrypt"),
+            );
+            let (cert, key) = crate::acme::order(dir, domain, &settings.acme_email).await?;
+            // Checked before it replaces anything: a reply that is not a
+            // certificate and its key leaves the stored pair alone.
+            let made = describe(cert, key, "acme")?;
+            write_private(&dir.join(format!("{domain}.key")), &made.key)?;
+            fs::write(dir.join(format!("{domain}.crt")), &made.cert)?;
+            Ok(made)
         }
         "files" => {
             if settings.cert_file.is_empty() || settings.key_file.is_empty() {
@@ -239,10 +251,10 @@ fn configured(dir: &Path, settings: &Settings) -> Result<Certificate, Failure> {
 /// The certificate to serve. A mode that cannot be satisfied falls back to
 /// the self-signed certificate, so the server still starts and the panel can
 /// show what went wrong (`problem`).
-pub fn load(data: &Path, settings: &Settings) -> Result<Certificate, Failure> {
+pub async fn load(data: &Path, settings: &Settings) -> Result<Certificate, Failure> {
     let dir = data.join("tls");
     fs::create_dir_all(&dir)?;
-    let problem = match configured(&dir, settings) {
+    let problem = match configured(&dir, settings).await {
         Ok(certificate) => return Ok(certificate),
         Err(problem) => problem.to_string(),
     };
@@ -271,12 +283,18 @@ pub fn load(data: &Path, settings: &Settings) -> Result<Certificate, Failure> {
     Ok(fallback)
 }
 
+/// Milliseconds until a Let's Encrypt certificate should be renewed, or None
+/// for one that is not renewed here.
+pub fn renew_in(certificate: &Certificate) -> Option<i64> {
+    (certificate.mode == "acme").then(|| (certificate.expires_at - now() - RENEW_BEFORE).max(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_self_signed_certificate_is_made_once_and_kept() {
+    #[tokio::test]
+    async fn a_self_signed_certificate_is_made_once_and_kept() {
         let dir =
             std::env::temp_dir().join(format!("invid-tls-{}", crate::store::token(8).unwrap()));
         let settings = Settings {
@@ -284,7 +302,7 @@ mod tests {
             domain: "voice.example.org".into(),
             ..Settings::default()
         };
-        let first = load(&dir, &settings).unwrap();
+        let first = load(&dir, &settings).await.unwrap();
         assert_eq!((first.mode, first.problem.as_str()), ("self-signed", ""));
         assert_eq!(first.fingerprint.len(), 95);
         // Ten years, give or take the day it starts early.
@@ -297,7 +315,7 @@ mod tests {
         let has = |needle: &[u8]| der.windows(needle.len()).any(|window| window == needle);
         assert!(has(b"voice.example.org") && has(b"localhost") && has(&[203, 0, 113, 7]));
         // The same certificate the next time, whatever the names are now.
-        let again = load(&dir, &Settings::default()).unwrap();
+        let again = load(&dir, &Settings::default()).await.unwrap();
         assert_eq!(again.fingerprint, first.fingerprint);
         #[cfg(unix)]
         {
@@ -321,7 +339,7 @@ mod tests {
                 .into_owned(),
             ..Settings::default()
         };
-        let supplied = load(&dir, &files).unwrap();
+        let supplied = load(&dir, &files).await.unwrap();
         assert_eq!(
             (supplied.mode, supplied.fingerprint.as_str()),
             ("files", first.fingerprint.as_str())
@@ -333,6 +351,7 @@ mod tests {
                 ..files
             },
         )
+        .await
         .unwrap();
         assert_eq!(missing.mode, "self-signed");
         assert_eq!(

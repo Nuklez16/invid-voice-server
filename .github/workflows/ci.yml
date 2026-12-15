@@ -35,3 +35,4 @@ jobs:
           node native/control/tests/session.mjs - --native native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/voice.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/runtime.mjs native/target/debug/invid-voice native/target/debug/examples/peer
+          node native/control/tests/acme.mjs native/target/debug/invid-voice
