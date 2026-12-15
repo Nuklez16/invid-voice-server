@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { BRIDGE, PACKAGE_KEYS, compareVersions, publicKey, readFeed, signFeed, UPDATE_ORIGIN, type Manifest } from "../src/updater.ts";
+import { BRIDGE, PACKAGE_KEYS, compareVersions, publicationTargets, publicKey, readFeed, signFeed, UPDATE_ORIGIN, type Manifest } from "../src/updater.ts";
 import { root } from "./fetch.ts";
 
 const BUCKET = "invid-desktop-updates";
@@ -44,8 +44,10 @@ function loadEnv(path: string): Record<string, string> {
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
-if (compareVersions(version, BRIDGE) <= 0) throw new Error("This publisher promotes native releases to stable-v1.json.");
+const [target, legacyTarget] = publicationTargets(version);
+if (target !== STABLE || legacyTarget) throw new Error("This publisher promotes native releases to stable-v1.json.");
 const directory = resolve(args.artifacts ?? join(root, "dist"));
+const notes = args.notes ? resolve(args.notes) : null;
 const archive = (suffix: string) => join(directory, `invid-voice-server-${version}-${suffix}`);
 const files = [archive("linux-x64.tar.gz"), archive("win-x64.zip"), archive("win-x64-setup.exe")];
 const sumsFile = join(directory, "SHA256SUMS");
@@ -174,7 +176,7 @@ async function publish(): Promise<void> {
         missing = checkGitHubAssets(release);
         if (!release.isDraft && missing.length) throw new Error("The published GitHub release is missing reviewed assets.");
       }
-      if (args.notes) readFileSync(args.notes);
+      if (notes) readFileSync(notes);
     }
     console.log(`Verified ${version} artifacts from ${commit}, the signing key and public feeds (${BRIDGE}, ${current.version}).`);
     if (args.preflight) return;
@@ -198,11 +200,11 @@ async function publish(): Promise<void> {
     }
     if (args.github) {
       if (!release) gh("release", "create", tag, "--verify-tag", "--draft", "--title", `Invid Voice Server ${version}`,
-        ...(args.notes ? ["--notes-file", args.notes] : ["--generate-notes"]));
+        ...(notes ? ["--notes-file", notes] : ["--generate-notes"]));
       if (missing.length) gh("release", "upload", tag, ...missing);
       const updated = githubRelease();
       if (!updated || checkGitHubAssets(updated).length) throw new Error(`GitHub release ${tag} assets did not verify.`);
-      if (updated.isDraft) gh("release", "edit", tag, "--draft=false", "--latest", ...(args.notes ? ["--notes-file", args.notes] : []));
+      if (updated.isDraft) gh("release", "edit", tag, "--draft=false", "--prerelease=false", "--latest", ...(notes ? ["--notes-file", notes] : []));
       if (githubRelease()?.isDraft !== false) throw new Error(`GitHub release ${tag} is still a draft.`);
       console.log(`Verified published GitHub release ${tag}.`);
     }
