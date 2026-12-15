@@ -17,10 +17,15 @@ if [ "${INSIDE:-}" != yes ]; then
   etc=$(mktemp -d "${TMPDIR:-/var/tmp}/invid-rehearse.XXXXXX")
   trap 'rm -rf "$etc"' EXIT
   cp -a /etc/. "$etc"
+  # Hosted runner home directories can be private. Give the service account
+  # read-only fixture imports outside the checkout, without changing its permissions.
   bwrap --unshare-pid --unshare-net --unshare-ipc --die-with-parent \
     --ro-bind / / --bind "$etc" /etc \
     --tmpfs /opt --tmpfs /var/lib --tmpfs /run --tmpfs /usr/local/bin --tmpfs /tmp --tmpfs /root \
     --proc /proc --dev /dev --ro-bind "$(readlink -f "$(command -v node)")" /opt/node \
+    --dir /opt/fixture --ro-bind "$repo/src" /opt/fixture/src \
+    --ro-bind "$repo/package.json" /opt/fixture/package.json \
+    --ro-bind "$repo/node_modules" /opt/fixture/node_modules \
     --setenv INSIDE yes --setenv PATH "$here:/usr/sbin:/usr/bin:/sbin:/bin" \
     /bin/sh "$here/rehearse.sh" "$package"
   exit
@@ -96,10 +101,11 @@ echo "== upgrade from a 1.0.0 server's data"
 useradd --system --home-dir /var/lib/invid-voice --shell /usr/sbin/nologin invid-voice
 install -d -m 0750 -o invid-voice -g invid-voice /var/lib/invid-voice
 # What 1.0.0 leaves: its own store's database and certificate, and a program folder with app/.
+cd /opt/fixture
 runuser -u invid-voice -- env HOME=/tmp /opt/node --input-type=module -e '
   import { mkdirSync, writeFileSync } from "node:fs";
-  const { Store } = await import(process.argv[1] + "/src/store.ts");
-  const { makeSelfSigned } = await import(process.argv[1] + "/src/tls.ts");
+  const { Store } = await import("./src/store.ts");
+  const { makeSelfSigned } = await import("./src/tls.ts");
   const data = "/var/lib/invid-voice";
   const store = new Store(data + "/voice.db");
   store.createChannel({ name: "Kept from 1.0.0", type: "text" });
@@ -110,7 +116,7 @@ runuser -u invid-voice -- env HOME=/tmp /opt/node --input-type=module -e '
   const pair = await makeSelfSigned([]);
   writeFileSync(data + "/tls/self-signed.crt", pair.cert, { mode: 0o644 });
   writeFileSync(data + "/tls/self-signed.key", pair.key, { mode: 0o600 });
-' "$repo" > /tmp/old-id || fail "making the 1.0.0 data"
+' > /tmp/old-id || fail "making the 1.0.0 data"
 old=$(cat /tmp/old-id)
 cert=$(sha256sum < /var/lib/invid-voice/tls/self-signed.crt)
 mkdir -p /opt/invid-voice/app /opt/invid-voice/node

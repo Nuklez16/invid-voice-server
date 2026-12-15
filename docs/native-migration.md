@@ -342,3 +342,9 @@ Registered devices can send activity and voice.state control records. The latter
 On 15 December 2026 the desktop upgrade fixture caught a reconnect failure after switching the 1.0.0 Node server to the Linux Rust package. The 1.0.0 client enumerates protocol 2 lists while handling the challenge. The staged greeting now includes empty channels, members and devices. Only successful device proof releases the actual lists. The runtime test checks the empty lists even when another member is online.
 
 With the rebuilt Debian 12 package the original client reconnected and decrypted its old text and image. The fixture compared the server ID, certificate and both registered device bundles before and after. The sandbox installer also passed fresh installation, reinstallation, failed-start rollback, removal and migration of 1.0.0 data. Real systemd and Windows upgrades remain open.
+
+### Hosted checks on 15 December 2026
+
+[Run 49496282249](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496282249) built and tested the native Rust workspace on Windows Server 2025, including the database, discovery and protocol 2 session fixtures. The same run verified the **1.0.0 bridge** in Service mode on Server 2022 and 2025, Tray mode on Server 2025 and systemd on Ubuntu 24.04. The 1.1.0 native service and tray installers still need their own upgrade and recovery tests.
+
+The Linux private-root rehearsal now uses Node 24 with X25519MLKEM768 and the installed leaf certificate for HTTPS discovery. This avoids relying on hybrid TLS support in Ubuntu 22.04 curl. The service account imports the bridge fixture from read-only mounts in the private root so the runner's home can remain private. Fresh install, reinstall, rollback, uninstall and 1.0.0 migration passed locally with the Debian 12 package.
