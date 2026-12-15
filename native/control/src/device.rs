@@ -533,6 +533,8 @@ fn unchanged(db: &Connection, version: i64) -> bool {
 
 enum Work {
     Policy(oneshot::Sender<bool>),
+    /// Another program changed the database: what it holds now is the policy.
+    Adopt(oneshot::Sender<()>),
     Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
     /// Someone's last session ended: they were last seen now.
@@ -551,7 +553,7 @@ enum Work {
 /// block the QUIC accept loop or hold a forwarding lock.
 pub(super) struct Worker(mpsc::Sender<Work>);
 impl Worker {
-    pub fn start(mut db: Connection, version: i64) -> std::io::Result<Self> {
+    pub fn start(mut db: Connection, mut version: i64) -> std::io::Result<Self> {
         let (tx, mut rx) = mpsc::channel::<Work>(32);
         std::thread::Builder::new()
             .name("voice-db".into())
@@ -561,6 +563,13 @@ impl Worker {
                     match work {
                         Work::Policy(done) => {
                             let _ = done.send(unchanged(&db, version));
+                        }
+                        Work::Adopt(done) => {
+                            let read = db.query_row("PRAGMA data_version", [], |row| row.get(0));
+                            if let Ok(current) = read {
+                                version = current;
+                            }
+                            let _ = done.send(());
                         }
                         Work::Register(request, done) => {
                             if !done.is_closed() {
@@ -606,6 +615,12 @@ impl Worker {
     pub async fn check_policy(&self) -> bool {
         let (done, rx) = oneshot::channel();
         self.0.send(Work::Policy(done)).await.is_ok() && rx.await.unwrap_or(false)
+    }
+    pub async fn adopt(&self) {
+        let (done, rx) = oneshot::channel();
+        if self.0.send(Work::Adopt(done)).await.is_ok() {
+            let _ = rx.await;
+        }
     }
     pub fn policy(&self) -> Option<oneshot::Receiver<bool>> {
         let (done, rx) = oneshot::channel();

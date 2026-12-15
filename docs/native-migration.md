@@ -258,6 +258,15 @@ Still outstanding: adding and removing custom emoji and category icons (panel wo
 
 The relay's two-second measurements reach the control plane: each session's round trip is kept, `member.info` reports it, and a session in a voice channel is sent `transport.stats` with packets sent and lost. Every five seconds, when anything changed, everyone is sent `quality` with each person's round trip and, while they are in a channel and reporting, their packet loss; a device is sent it on registering. Evidence: `control/tests/voice.mjs`.
 
+
+### The installed service
+
+`invid-voice` is the service itself, with the 1.0.0 command line: `--data`, `--keys`, `--version`, `--help`, `setup-code`, `privilege-key [label]`, `reset-panel-password`, `settings` and `set <name> <value>`, and the environment variables `INVID_VOICE_DATA`, `INVID_VOICE_KEYS` and `INVID_VOICE_RUN`. In an empty folder it makes the database from the 1.0.0 schema steps (`control/src/schema-steps.json`, checked equal to `SCHEMA`), the server identity, the two first channels, a ten-year P-256 self-signed certificate with a private key only its account can read, the setup code and the first privilege key. Settings are checked as the panel checks them. It listens on the client port over TCP and UDP for IPv4 and IPv6, fetches Invid's voice pass keys from the configured address or file (hourly, and at most once a minute for a key it does not hold), logs in the 1.0.0 format with the last 500 lines kept, writes the systemd readiness record, and on SIGINT, SIGTERM or the tray closing its pipe tells every device `closing` and exits.
+
+A change another program makes to the database (the command line today) no longer ends every session: bans, the server password, the user limit, the server's name and colour, and each connected person's access are read again, and a rename is sent as `server`. Evidence: `control/tests/runtime.mjs`, which also checks that a database made here has the same schema and seed rows as one the 1.0.0 server makes, and that each opens the other's.
+
+Outstanding: requesting and renewing a Let's Encrypt certificate (a stored one is served until it is 30 days from ending; otherwise the self-signed fallback with `problem`); the web panel; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
+
 ### Staged service measurement
 
 On 15 December 2026, four launches on the Debian 13 development host took 3.877–7.851 ms from process creation to the listener address being printed. Private memory after six seconds ranged from 6,144 to 6,324 KiB. CPU time was below the 10 ms tick resolution during each five-second idle sample. The [raw results](../benchmarks/staged-4735165.json) include hardware, commit and binary hash. This measures a partial service with no clients, no admin panel and a disposable database. It does not measure full startup, media forwarding or capacity. There is no comparative performance claim.

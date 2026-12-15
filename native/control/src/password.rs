@@ -53,6 +53,26 @@ fn parse(stored: &str) -> Option<Record> {
     })
 }
 
+/// A new record for a password, at the cost the server (`panel` false) or
+/// the panel uses. Blocks for the length of the derivation.
+pub fn hash(password: &str, panel: bool) -> Result<String, Error> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let log_n = if panel { 17 } else { 14 };
+    let mut salt = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| Error::Worker)?;
+    let mut derived = Zeroizing::new([0u8; 32]);
+    let params = Params::new(log_n, 8, 1).map_err(|_| Error::Worker)?;
+    scrypt(password.as_bytes(), &salt, &params, &mut *derived).map_err(|_| Error::Worker)?;
+    Ok(format!(
+        "scrypt$N={},r=8,p=1${}${}",
+        1u32 << log_n,
+        URL_SAFE_NO_PAD.encode(salt),
+        URL_SAFE_NO_PAD.encode(*derived)
+    ))
+}
+
 /// Consume an already size-limited password from a request. Only Ok(true)
 /// authorises a match. A busy worker pool must never bypass authentication.
 pub async fn verify(password: Zeroizing<String>, stored: &str) -> Result<bool, Error> {
@@ -77,6 +97,20 @@ pub async fn verify(password: Zeroizing<String>, stored: &str) -> Result<bool, E
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_new_record_verifies_its_password_and_no_other() {
+        let record = hash("correct horse", false).unwrap();
+        assert!(record.starts_with("scrypt$N=16384,r=8,p=1$"));
+        assert_eq!(
+            verify(Zeroizing::new("correct horse".into()), &record).await,
+            Ok(true)
+        );
+        assert_eq!(
+            verify(Zeroizing::new("correct hors".into()), &record).await,
+            Ok(false)
+        );
+    }
+
     #[tokio::test]
     async fn refuses_overload_and_malformed_records() {
         let _all = WORKERS.try_acquire_many(2).unwrap();

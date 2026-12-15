@@ -29,14 +29,17 @@ use zeroize::Zeroizing;
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Info {
-    protocol: u8,
+    pub(super) protocol: u8,
     pub(super) server_id: String,
     pub(super) name: String,
-    password_required: bool,
-    online: usize,
+    /// Sent to signed-in apps, not part of the public description.
+    #[serde(skip)]
+    pub(super) name_colour: Option<String>,
+    pub(super) password_required: bool,
+    pub(super) online: usize,
     pub(super) max_users: u32,
     pub(super) version: &'static str,
-    features: &'static [&'static str],
+    pub(super) features: &'static [&'static str],
 }
 
 // Use the same snapshot for integrity checks and settings. Do not fetch
@@ -72,6 +75,7 @@ fn snapshot(
         protocol: 2,
         server_id: setting("serverId")?.ok_or("missing identity")?,
         name: setting("serverName")?.unwrap_or_else(|| "Invid Voice Server".into()),
+        name_colour: setting("nameColour")?.filter(|colour| !colour.is_empty()),
         password_required: tx
             .prepare("SELECT 1 FROM settings WHERE key='serverPassword' AND value<>''")?
             .exists([])?,
@@ -98,10 +102,12 @@ fn snapshot(
         Some(Security {
             database: crate::device::Worker::start(conn, version)?,
 
-            password,
+            password: std::sync::RwLock::new(password),
+            adopt: false,
             banned: std::sync::RwLock::new(std::sync::Arc::new(banned)),
             files: path.parent().map(|dir| dir.join("files")),
-            keys,
+            keys: std::sync::RwLock::new(Arc::new(keys)),
+            source: None,
         })
     } else {
         tx.commit()?;
@@ -111,17 +117,25 @@ fn snapshot(
 }
 
 fn tls(cert: &Path, key: &Path) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+    acceptor(certs, PrivateKeyDer::from_pem_file(key)?)
+}
+
+/// TLS 1.3 only, with the hybrid key exchange the applications use.
+pub(super) fn acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
     let mut provider = aws::default_provider();
     provider.cipher_suites = vec![
         aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
         aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ];
     provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
-    let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(certs, PrivateKeyDer::from_pem_file(key)?)?;
+        .with_single_cert(certs, key)?;
     config.ignore_client_order = true;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
@@ -145,7 +159,7 @@ async fn route(
     let (status, data) = match (request.method(), request.uri().path()) {
         (&Method::GET, "/api/info") => {
             if let Some(owner) = sessions {
-                info.online = owner.online();
+                owner.describe(&mut info);
             }
             (
                 StatusCode::OK,
@@ -170,20 +184,27 @@ async fn route(
     Ok(response)
 }
 
-async fn serve(
+/// Answers HTTPS requests until `shutdown` completes.
+pub(super) async fn serve(
     acceptor: TlsAcceptor,
     listener: TcpListener,
     metadata: Info,
     owner: Option<Arc<Sessions>>,
+    shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    println!("{}", listener.local_addr()?);
     let slots = Arc::new(Semaphore::new(64));
-    let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
         let (socket, peer) = tokio::select! {
-            result = &mut shutdown => return result,
-            accepted = listener.accept() => accepted?,
+            () = &mut shutdown => return Ok(()),
+            // A connection that fails before it is accepted is the peer's problem.
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
@@ -275,8 +296,13 @@ pub fn run_with_keys(
                 .and_then(|port| port.parse().ok())
                 .unwrap_or(0);
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+            // The harness reads the address from the first line.
+            println!("{}", listener.local_addr()?);
+            let stop = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
             let (Some(security), Some((cert, key))) = (security, pem) else {
-                return serve(acceptor, listener, info, None).await;
+                return serve(acceptor, listener, info, None, stop).await;
             };
             let (relay, mut events) = Relay::bind(Setup {
                 bind: listener.local_addr()?,
@@ -296,7 +322,7 @@ pub fn run_with_keys(
                 }
             };
             tokio::select! {
-                result=serve(acceptor,listener,info,Some(sessions.clone()))=>result,
+                result=serve(acceptor,listener,info,Some(sessions.clone()),stop)=>result,
                 _=relay.run()=>Err(io::Error::other("relay stopped")),
                 _=sessions.presence()=>Err(io::Error::other("presence stopped")),
                 _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),

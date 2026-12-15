@@ -35,19 +35,24 @@ fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::
 }
 mod admin;
 pub mod admission;
+pub mod certificate;
 mod device;
 pub mod discovery;
+pub mod fetch;
 mod files;
 mod keys;
 pub mod lease;
+pub mod log;
 mod messages;
 pub mod pass;
 pub mod password;
 pub mod permissions;
 mod rooms;
+pub mod runtime;
 mod schema;
 mod sessions;
 mod status;
+pub mod store;
 mod structure;
 mod texts;
 mod transfer;

@@ -455,6 +455,45 @@ pub(super) fn apply(
     request: &Request,
 ) -> Result<Applied, Refused> {
     let record = &request.record;
+    let mut out = Applied::default();
+    let op = record["op"].as_str().unwrap_or("");
+    // The database was changed from outside (the command line): everything
+    // held about who may do what is read again.
+    if op == "resync" {
+        let bans = tx
+            .prepare("SELECT member_id FROM bans")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            })
+            .map_err(failed)?;
+        let setting = |key: &str| -> Result<Option<String>, Refused> {
+            tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(failed)
+        };
+        out.reply.insert("bans".into(), bans.into());
+        out.reply
+            .insert("password".into(), setting("serverPassword")?.into());
+        out.reply
+            .insert("maxUsers".into(), setting("maxUsers")?.into());
+        out.reply
+            .insert("name".into(), setting("serverName")?.into());
+        let colour = setting("nameColour")?.filter(|colour| !colour.is_empty());
+        out.reply.insert("nameColour".into(), colour.into());
+        for &user in &request.online {
+            let id = i64::try_from(user).map_err(failed)?;
+            out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+        }
+        return Ok(out);
+    }
+    // The server's own housekeeping has nobody behind it.
+    if op == "sweep" {
+        crate::files::apply(tx, request, &mut out)?;
+        return Ok(out);
+    }
     let id = i64::try_from(request.actor).map_err(failed)?;
     let access = read_access(tx, id).map_err(failed)?;
     let actor = Actor {
@@ -467,8 +506,6 @@ pub(super) fn apply(
         },
         server: access.server(),
     };
-    let mut out = Applied::default();
-    let op = record["op"].as_str().unwrap_or("");
     if crate::files::handles(op) || crate::files::internal(op) {
         crate::files::apply(tx, request, &mut out)?;
         return Ok(out);

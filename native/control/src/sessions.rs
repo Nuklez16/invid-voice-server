@@ -30,8 +30,14 @@ use zeroize::Zeroizing;
 
 pub(super) struct Security {
     pub database: crate::device::Worker,
-    pub keys: Keys,
-    pub password: Option<Zeroizing<String>>,
+    /// Invid's public keys, replaced whole when they are fetched again.
+    pub keys: std::sync::RwLock<Arc<Keys>>,
+    /// Where newer keys come from, when this service fetches them itself.
+    pub source: Option<crate::fetch::Source>,
+    pub password: std::sync::RwLock<Option<Zeroizing<String>>>,
+    /// Whether a change made by another program is taken up (the service)
+    /// or ends every session (a staged copy under test).
+    pub adopt: bool,
     /// Replaced whole when someone is banned here; a login reads one copy.
     pub banned: std::sync::RwLock<Arc<HashSet<u64>>>,
     /// Where uploads and icons are kept, beside the database.
@@ -152,8 +158,9 @@ pub(super) struct Sessions {
     relay: Arc<Relay>,
     admission: Admission,
     security: Security,
-    server: Value,
-    max_users: usize,
+    /// What apps are told of the server; its name can change while it runs.
+    server: std::sync::RwLock<Value>,
+    max_users: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
     invalid: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
@@ -189,8 +196,10 @@ impl Sessions {
     ) -> Self {
         Self {
             admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
-            server: json!({"id":info.server_id,"name":info.name,"version":info.version}),
-            max_users: info.max_users as usize,
+            server: std::sync::RwLock::new(
+                json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour}),
+            ),
+            max_users: (info.max_users as usize).into(),
             entries: Mutex::default(),
             voice: Mutex::default(),
             incoming: Default::default(),
@@ -200,6 +209,78 @@ impl Sessions {
             security,
             relay,
         }
+    }
+
+    /// Another program changed the database (a setting, a privilege key, a
+    /// ban): what each session may do is read again, and what changed is sent.
+    /// False when it could not be read, and is owed again.
+    async fn resync(&self) -> bool {
+        self.security.database.adopt().await;
+        let Ok(now) = self.internal(None, json!({"op":"resync"})).await else {
+            return false;
+        };
+        let bans: HashSet<u64> = (now["bans"].as_array().into_iter().flatten())
+            .filter_map(Value::as_u64)
+            .collect();
+        {
+            let mut entries = self.entries.lock().expect("sessions");
+            let gone: Vec<String> = (entries.iter())
+                .filter(|(_, e)| bans.contains(&e.user))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in gone {
+                self.drop_entry(&mut entries, &id, false);
+            }
+        }
+        *self.security.banned.write().expect("bans") = Arc::new(bans);
+        let password = now["password"].as_str().filter(|hash| !hash.is_empty());
+        *self.security.password.write().expect("password") =
+            password.map(|hash| Zeroizing::new(hash.to_owned()));
+        if let Some(most) = now["maxUsers"]
+            .as_str()
+            .and_then(|text| text.parse::<usize>().ok())
+        {
+            self.max_users.store(most, Ordering::Relaxed);
+        }
+        let renamed = {
+            let mut server = self.server.write().expect("server");
+            let before = server.clone();
+            if let Some(name) = now["name"].as_str() {
+                server["name"] = name.into();
+            }
+            server["nameColour"] = now["nameColour"].clone();
+            (*server != before).then(|| server.clone())
+        };
+        if let Some(server) = renamed {
+            let entries = self.entries.lock().expect("sessions");
+            for (id, _) in entries.iter().filter(|(_, e)| e.member.is_some()) {
+                self.tell(id, json!({"event":"server","server":server}));
+            }
+        }
+        true
+    }
+
+    /// The parts of the public description that can change while running.
+    pub(super) fn describe(&self, info: &mut crate::discovery::Info) {
+        info.online = self.online();
+        info.max_users = self.max_users.load(Ordering::Relaxed) as u32;
+        info.password_required = self.security.password.read().expect("password").is_some();
+        if let Some(name) = self.server.read().expect("server")["name"].as_str() {
+            info.name = name.to_owned();
+        }
+    }
+
+    /// Tells every connected device the server is going, and ends its session.
+    pub(super) fn close_all(&self, reason: &str) {
+        let mut entries = self.entries.lock().expect("sessions");
+        let ids: Vec<String> = entries.keys().cloned().collect();
+        for id in ids {
+            if entries.get(&id).is_some_and(|e| e.member.is_some()) {
+                self.tell(&id, json!({"event":"closing","reason":reason}));
+            }
+            self.drop_entry(&mut entries, &id, false);
+        }
+        self.voice.lock().expect("voice").seats.clear();
     }
 
     // External edits invalidate the whole staged policy snapshot. Never
@@ -1378,18 +1459,21 @@ impl Sessions {
     pub(super) async fn monitor(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A change seen but not yet read (a write landed in between).
+        let mut owed = false;
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
-            if self.entries.lock().expect("sessions").is_empty() {
+            if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
                 continue;
             }
             let check = self.security.database.check_policy();
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), check).await,
-                Ok(true)
-            ) {
-                self.invalidate();
-                break;
+            match tokio::time::timeout(Duration::from_secs(5), check).await {
+                Ok(true) if !owed => {}
+                Ok(_) if self.security.adopt => owed = !self.resync().await,
+                _ => {
+                    self.invalidate();
+                    break;
+                }
             }
             // Now and then: attachments nobody sent and threads gone quiet.
             let sweep = {
@@ -1544,15 +1628,32 @@ impl Sessions {
             .map_err(|_| Error::Unavailable)?
             .as_millis() as u64;
         let banned = self.security.banned.read().expect("bans").clone();
+        let password = self.security.password.read().expect("password").clone();
+        let mut keys = self.security.keys.read().expect("keys").clone();
+        if let Some(source) = &self.security.source {
+            // Old keys still verify; only a pass signed with one not held waits for newer ones.
+            #[derive(serde::Deserialize)]
+            struct Peek<'a> {
+                pass: std::borrow::Cow<'a, str>,
+            }
+            let known =
+                serde_json::from_slice::<Peek>(body).is_ok_and(|peek| keys.knows(&peek.pass));
+            if source.due(known)
+                && let Some(newer) = source.load().await
+            {
+                keys = Arc::new(newer);
+                *self.security.keys.write().expect("keys") = keys.clone();
+            }
+        }
         let checked = self
             .admission
             .check(
                 peer,
                 now,
                 Policy {
-                    keys: &self.security.keys,
+                    keys: &keys,
                     banned: &banned,
-                    password_record: self.security.password.as_ref().map(|s| s.as_str()),
+                    password_record: password.as_ref().map(|s| s.as_str()),
                     relay_available: true,
                 },
                 body,
@@ -1591,7 +1692,7 @@ impl Sessions {
                 .map(|e| e.user)
                 .collect::<HashSet<_>>()
                 .len()
-                >= self.max_users
+                >= self.max_users.load(Ordering::Relaxed)
         {
             return Err(Error::Full);
         }
@@ -2036,7 +2137,7 @@ impl Sessions {
         match event["event"].as_str() {
             Some("joined") if !entry.joined => {
                 let hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
-                    "server":self.server,"features":[],
+                    "server":*self.server.read().expect("server"),"features":[],
                     "me":{"id":entry.user,"username":entry.name,"avatar":entry.avatar}});
                 if self
                     .relay
