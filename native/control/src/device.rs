@@ -4,7 +4,7 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
@@ -87,6 +87,8 @@ pub(crate) struct Voice {
     pub bitrate: u32,
     /// How many people the channel holds; 0 for no limit.
     pub limit: u32,
+    /// For the reason given when someone can no longer be in it.
+    pub name: String,
 }
 
 pub(super) struct Registered {
@@ -96,6 +98,7 @@ pub(super) struct Registered {
     pub signing_key: String,
     pub voice: std::collections::HashMap<String, Voice>,
     pub manage: bool,
+    pub overseer: bool,
     pub frame_ms: u32,
     /// Every device a client may be asked to trust in a roster.
     pub devices: Vec<Value>,
@@ -182,6 +185,7 @@ impl Registration {
             voice,
             manage,
             events,
+            overseer,
         } = snapshot(&tx, user)?;
         let frame_ms = tx
             .prepare_cached("SELECT value FROM settings WHERE key='voiceFrameMs'")?
@@ -199,6 +203,7 @@ impl Registration {
             signing_key: bundle.ed25519,
             voice,
             manage,
+            overseer,
             frame_ms,
             devices,
         })
@@ -210,24 +215,38 @@ pub(super) struct Snapshot {
     pub member: Member,
     pub voice: std::collections::HashMap<String, Voice>,
     pub manage: bool,
-    /// Channels, categories and permissions as this member sees them.
+    /// Channels, categories, permissions and `me` as this member sees them.
     pub events: Vec<Value>,
+    /// May ban, and so is told when the ban list changes.
+    pub overseer: bool,
 }
 
-fn snapshot(
+pub(super) fn snapshot(
     tx: &rusqlite::Transaction<'_>,
     user: i64,
 ) -> Result<Snapshot, Box<dyn std::error::Error>> {
     let roles=tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone' ORDER BY roles.position")?
         .query_map([user],|row|row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-    let (server_muted, timeout_until) = tx.query_row(
-        "SELECT server_muted,timeout_until FROM members WHERE id=?1",
-        [user],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let events = crate::permissions::sidebar(tx, user)?;
+    let (server_muted, timeout_until, name, avatar): (bool, Option<i64>, String, Option<String>) =
+        tx.query_row(
+            "SELECT server_muted,timeout_until,username,avatar FROM members WHERE id=?1",
+            [user],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let mut events = crate::permissions::sidebar(tx, user)?;
     let (voice, manage) = crate::permissions::voice(tx, user)?;
+    let access = crate::permissions::read_access(tx, user)?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    // What the application shows and offers this person.
+    events.push(
+        json!({"event":"me","me":{"id":user,"username":name,"avatar":avatar,
+        "admin":access.admin(),"serverMuted":server_muted,"permissions":access.keys(),
+        "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)}}),
+    );
     Ok(Snapshot {
+        overseer: access
+            .server()
+            .contains(crate::permissions::Permission::Ban),
         member: Member {
             roles,
             server_muted,
@@ -424,7 +443,9 @@ impl Moderation {
 const UNKNOWN: &str = "That person has not connected to this server.";
 
 /// Every device bundle of a member who is not banned.
-fn bundles(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+pub(super) fn bundles(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     tx.prepare_cached(
         "SELECT bundle FROM devices d WHERE NOT EXISTS
         (SELECT 1 FROM bans b WHERE b.member_id=d.user_id)
@@ -433,6 +454,25 @@ fn bundles(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::er
     .query_map([], |row| row.get::<_, String>(0))?
     .map(|bundle| Ok(serde_json::from_str::<Value>(&bundle?)?))
     .collect()
+}
+
+/// Run one administration request in its own transaction. Nothing is
+/// written on a refusal.
+fn administer(
+    db: &mut Connection,
+    version: i64,
+    request: &crate::admin::Request,
+) -> Result<crate::admin::Applied, Refused> {
+    let failed = || ("unavailable", "The server could not save that.".to_owned());
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| failed())?;
+    if !unchanged(&tx, version) {
+        return Err(failed());
+    }
+    let applied = crate::admin::apply(&tx, request)?;
+    tx.commit().map_err(|_| failed())?;
+    Ok(applied)
 }
 
 fn unchanged(db: &Connection, version: i64) -> bool {
@@ -444,6 +484,10 @@ enum Work {
     Policy(oneshot::Sender<bool>),
     Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
+    Administer(
+        Box<crate::admin::Request>,
+        oneshot::Sender<Result<crate::admin::Applied, Refused>>,
+    ),
 }
 
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
@@ -470,6 +514,9 @@ impl Worker {
                         Work::Moderate(request, done) => {
                             let _ = done.send(request.apply(&mut db, version));
                         }
+                        Work::Administer(request, done) => {
+                            let _ = done.send(administer(&mut db, version, &request));
+                        }
                     }
                 }
             })?;
@@ -493,6 +540,16 @@ impl Worker {
         let (done, rx) = oneshot::channel();
         self.0
             .try_send(Work::Moderate(Box::new(request), done))
+            .ok()?;
+        Some(rx)
+    }
+    pub fn administer(
+        &self,
+        request: crate::admin::Request,
+    ) -> Option<oneshot::Receiver<Result<crate::admin::Applied, Refused>>> {
+        let (done, rx) = oneshot::channel();
+        self.0
+            .try_send(Work::Administer(Box::new(request), done))
             .ok()?;
         Some(rx)
     }

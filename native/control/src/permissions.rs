@@ -195,6 +195,39 @@ impl Access {
         }
         Ok(result)
     }
+    /// Server-wide permissions by name, as the application reads them:
+    /// `*` alone for an Admin.
+    pub fn keys(&self) -> Vec<serde_json::Value> {
+        use Permission::*;
+        if self.admin {
+            return vec!["*".into()];
+        }
+        [
+            View,
+            Connect,
+            Speak,
+            Share,
+            Send,
+            Attach,
+            React,
+            MentionEveryone,
+            ManageText,
+            BypassSlowmode,
+            CreateThread,
+            ManageChannels,
+            Poke,
+            Kick,
+            Move,
+            Mute,
+            Ban,
+            ManageRoles,
+            ManageServer,
+        ]
+        .into_iter()
+        .filter(|key| self.server.contains(*key))
+        .filter_map(|key| serde_json::to_value(key).ok())
+        .collect()
+    }
     /// Holds every permission and outranks everyone.
     pub fn admin(&self) -> bool {
         self.admin
@@ -309,7 +342,7 @@ pub(crate) fn voice(
     let manage = access.server().contains(ManageChannels);
     let mut rights = HashMap::new();
     let mut stmt = tx.prepare_cached(
-        "SELECT id,bitrate,screenshare,user_limit FROM channels WHERE kind='voice'",
+        "SELECT id,bitrate,screenshare,user_limit,name FROM channels WHERE kind='voice'",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -326,6 +359,7 @@ pub(crate) fn voice(
                 share: grants.contains(Share) && r.get::<_, bool>(2)?,
                 bitrate: u32::try_from(r.get::<_, i64>(1)?)?.clamp(6000, 510_000),
                 limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
+                name: r.get(4)?,
             },
         );
     }

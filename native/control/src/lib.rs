@@ -33,6 +33,7 @@ fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::
     permissions::read_rules(tx, &[])?;
     Ok(())
 }
+mod admin;
 pub mod admission;
 mod device;
 pub mod discovery;

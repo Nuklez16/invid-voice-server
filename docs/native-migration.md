@@ -202,7 +202,13 @@ A kick or ban queues `kicked` or `banned` with the reason, then releases every s
 
 `native/control/tests/voice.mjs` covers each of these, the refusals, the audit entries and a refused sign-in after a ban.
 
-Still outstanding: `member.unban`, `member.admin`, `member.leave` and privilege keys; applying role, override and channel changes to live sessions (there is no in-process writer for those yet, and an external database change still revokes every session); rights other than the moderated member's are a snapshot from registration.
+### Live permission changes
+
+`member.roles`, `member.admin`, `channel.permissions`, `member.unban` and `bans.list` are handled (`control/src/admin.rs`). Each runs in one immediate transaction: the caller's permission and rank are checked as the 1.0.0 server checks them, the change and its audit entry are written, and the rights of every member with a registered session are read back before the commit. Nothing is written on a refusal.
+
+Sessions are then brought into line at once. Each gets only the records that differ from what it was last sent: `channels`, `categories`, `permissions` and `me` (which registration now also sends, with server permissions, roles, Admin and time-out). A device in a voice channel its member can no longer see or connect to is put out of voice with `moved` and its kept place released; a lost right to speak or share closes that at the relay by a grant update in the same group. `member.known` goes to everyone when someone's roles change, `overrides` to those who can see the channel, `bans` to those who may ban, and an unban restores the person to the sign-in check and the device list.
+
+Still outstanding: role, channel and category create, update, delete and reorder; `member.leave`; privilege keys; `member.list` and `member.info`. An external database change still revokes every session, by design, until this service is the only writer.
 
 ### Staged service measurement
 

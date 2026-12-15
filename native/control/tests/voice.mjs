@@ -36,6 +36,7 @@ try {
   // Ana moderates; the others hold only what everyone holds.
   store.touchMember(1, "ana", null);
   store.grantRole(1, ADMIN_ROLE, "fixture");
+  const mods = store.createRole({ name: "Mods", colour: null, permissions: ["member.kick"], mentionable: false, hoist: false });
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -101,6 +102,8 @@ try {
     const hello = await client.next(r => r.event === "hello");
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
+    // What registration tells a device about itself, taken so later checks see only changes.
+    for (const event of ["channels", "categories", "permissions", "me"]) client[event] = await client.next(r => r.event === event);
     client.devices = (await client.next(r => r.event === "devices")).devices;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
@@ -215,6 +218,66 @@ try {
   const back = await connect(3, "cal", cal.device);
   assert.equal((await back.ask({ op: "channel.join", channelId: small.id })).ok, true);
 
+  // Changing who may do what needs the permission for it.
+  for (const request of [{ op: "member.roles", userId: 3, roleIds: [] }, { op: "member.admin", userId: 2, admin: true },
+    { op: "channel.permissions", channelId: lobby.id, target: "everyone", deny: ["voice.speak"] }, { op: "bans.list" }, { op: "member.unban", userId: 8 }]) {
+    assert.equal((await ben.ask(request)).error, "forbidden", request.op);
+  }
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: ["everyone"] })).error, "invalid");
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: ["nope"] })).error, "not_found");
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: "mods" })).error, "invalid");
+  assert.equal((await phone.ask({ op: "member.roles", userId: 99, roleIds: [] })).error, "not_found");
+  assert.deepEqual((await phone.ask({ op: "bans.list" })).bans, []);
+
+  // A role given to someone reaches their open session at once, and everyone's member list.
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: [mods.id] })).ok, true);
+  const promoted = (await ben.next(r => r.event === "me")).me;
+  assert.deepEqual([promoted.roles, promoted.permissions.includes("member.kick"), promoted.admin], [[mods.id], true, false]);
+  assert.deepEqual((await back.next(r => r.event === "member.known")).member.roleIds, [mods.id]);
+  await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.roles.includes(mods.id));
+  // The new permission works, within rank: not on an Admin, and not for giving roles.
+  assert.match((await ben.ask({ op: "member.kick", userId: 1 })).message, /as high as yours/);
+  assert.equal((await ben.ask({ op: "member.roles", userId: 3, roleIds: [mods.id] })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: [] })).ok, true);
+  assert.equal((await ben.next(r => r.event === "me")).me.permissions.includes("member.kick"), false);
+  assert.equal((await ben.ask({ op: "member.kick", userId: 3 })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "member.admin", userId: 3, admin: true })).ok, true);
+  assert.deepEqual((await back.next(r => r.event === "me")).me.permissions, ["*"]);
+  assert.equal((await phone.ask({ op: "member.admin", userId: 3, admin: false })).ok, true);
+  assert.equal((await back.next(r => r.event === "me")).me.admin, false);
+
+  // A channel override applies to people already in the channel.
+  const override = (deny, channelId = lobby.id) => phone.ask({ op: "channel.permissions", channelId, target: "everyone", deny });
+  assert.equal((await phone.ask({ op: "channel.permissions", channelId: lobby.id, target: "everyone", allow: ["member.kick"] })).error, "invalid");
+  assert.equal((await phone.ask({ op: "channel.permissions", channelId: lobby.id, target: "everyone", allow: ["voice.speak"], deny: ["voice.speak"] })).error, "invalid");
+  assert.equal((await phone.ask({ op: "channel.permissions", channelId: lobby.id, target: "nope", deny: [] })).error, "not_found");
+  assert.equal((await ben.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
+  const shared = await negotiate(lobby.id, [ben, phone]);
+  // Losing the right to speak closes the microphone at the relay, in the same group.
+  assert.equal((await override(["voice.speak"])).ok, true);
+  assert.equal((await ben.next(r => r.event === "permissions")).permissions[lobby.id].includes("voice.speak"), false);
+  assert.deepEqual((await phone.next(r => r.event === "overrides")).overrides, [{ channelId: lobby.id, target: "everyone", allow: [], deny: ["voice.speak"] }]);
+  const closed = await ben.next(r => r.event === "voice.grant" && r.room === shared.generation);
+  assert.deepEqual([closed.epoch, closed.microphone], [1, false]);
+  ben.send({ datagram: datagram(ben.sender) });
+  assert(await phone.quiet(r => r.datagram));
+  // Losing the right to connect puts them out of voice; an Admin is unaffected.
+  assert.equal((await override(["voice.connect"])).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "overrides")).overrides[0].deny, ["voice.connect"]);
+  assert.deepEqual((await ben.next(r => r.event === "moved")).reason, "You can no longer be in Lobby.");
+  assert.equal((await ben.next(r => r.event === "voice.grant" && r.epoch === 0)).expired, shared.generation);
+  assert.equal((await ben.ask({ op: "channel.join", channelId: lobby.id })).error, "forbidden");
+  await negotiate(lobby.id, [phone]);
+  assert.equal((await override([])).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "overrides")).overrides, []);
+  assert((await ben.next(r => r.event === "permissions" && r.permissions[lobby.id].includes("voice.connect"))).permissions[lobby.id].includes("voice.speak"));
+  // A channel hidden from someone leaves their list, and returns when shown again.
+  assert.equal((await override(["channel.view"], studio.id)).ok, true);
+  assert.equal((await ben.next(r => r.event === "channels")).channels.some(c => c.id === studio.id), false);
+  assert.equal((await ben.ask({ op: "channel.join", channelId: studio.id })).error, "not_found");
+  assert.equal((await override([], studio.id)).ok, true);
+  assert((await ben.next(r => r.event === "channels")).channels.some(c => c.id === studio.id));
+
   // Moderation needs the permission and a higher role than the target.
   const refused = await ben.ask({ op: "member.kick", userId: 3 });
   assert.deepEqual([refused.ok, refused.error], [false, "forbidden"]);
@@ -272,7 +335,11 @@ try {
   assert.deepEqual([again.status, again.error], [403, "banned"]);
   {
     const saved = new DatabaseSync(db, { readOnly: true });
-    const log = saved.prepare("SELECT actor, action, detail FROM audit_log ORDER BY id").all().map(row => Object.values(row).join("|"));
+    const all = saved.prepare("SELECT actor, action, detail FROM audit_log ORDER BY id").all().map(row => Object.values(row).join("|"));
+    assert.deepEqual(all.filter(entry => /\|(member\.roles|channel\.permissions)\|/.test(entry)).slice(0, 3),
+      ["ana|member.roles|ben: Mods", "ana|member.roles|ben: none", "ana|member.roles|cal: Admin"]);
+    assert.equal(all.filter(entry => entry.includes("|channel.permissions|Lobby: ")).length, 3);
+    const log = all.filter(entry => /\|member\.(mute|unmute|move|timeout|kick|ban)\|/.test(entry));
     assert.deepEqual(log, ["ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
       "ana|member.timeout|ben: 5 minutes", "ana|member.kick|cal: round is over", "ana|member.ban|ben: spam"]);
     assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=2").get().n, 1);
@@ -284,6 +351,16 @@ try {
   assert.equal((await ana.next(r => r.event === "replaced")).event, "replaced");
   await once(ana.process, "exit", { signal: AbortSignal.timeout(8000) });
   assert.equal((await second.ask({ op: "activity" })).ok, true);
+
+  // Lifting a ban lets the person sign in again and tells those who may ban.
+  assert.deepEqual((await phone.ask({ op: "bans.list" })).bans.map(ban => [ban.memberId, ban.reason, ban.bannedBy]), [[2, "spam", "ana"]]);
+  assert.equal((await phone.ask({ op: "member.unban", userId: 2 })).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "bans")).bans, []);
+  assert((await phone.next(r => r.event === "devices" && r.devices.some(d => d.userId === 2))).devices.length > 1);
+  assert.equal((await phone.next(r => r.event === "member.known" && r.member.userId === 2)).member.name, "ben");
+  assert.equal((await phone.ask({ op: "member.unban", userId: 2 })).error, "not_found");
+  const returned = await connect(2, "ben", ben.device);
+  assert.equal((await returned.ask({ op: "activity" })).ok, true);
 
   // A member who never answers is put out of voice and has to wait before trying again.
   const dee = await connect(4, "dee");

@@ -53,6 +53,11 @@ struct Entry {
     channel: Option<String>,
     voice: HashMap<String, crate::device::Voice>,
     manage: bool,
+    /// May ban, and so is told when the ban list changes.
+    overseer: bool,
+    /// The sidebar and identity records last sent, by event name, so only
+    /// what changed is sent again.
+    seen: HashMap<String, String>,
     frame_ms: u32,
     /// Registration order. The earliest member of a channel leads its group.
     order: u64,
@@ -307,6 +312,150 @@ impl Sessions {
             drop(entry); // Revokes the relay peer before the roster changes.
             self.refresh(entries);
         }
+    }
+
+    /// A request that changes who may do what. The database worker checks
+    /// it and answers; a refusal to queue it is returned to send now.
+    fn administer(
+        self: &Arc<Self>,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Option<Value> {
+        let re = record["id"].clone();
+        let entry = entries.get(id).expect("current session");
+        let mut online: Vec<u64> = (entries.values())
+            .filter(|e| e.member.is_some())
+            .map(|e| e.user)
+            .collect();
+        online.sort_unstable();
+        online.dedup();
+        let request = crate::admin::Request {
+            actor: entry.user,
+            actor_name: entry.name.clone(),
+            record: record.clone(),
+            online,
+        };
+        let Some(done) = self.security.database.administer(request) else {
+            return Some(
+                json!({"re":re,"ok":false,"error":"busy","message":"The server is busy. Try again."}),
+            );
+        };
+        let (owner, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            let reply = match done.await {
+                Ok(Ok(mut change)) => {
+                    let mut reply = std::mem::take(&mut change.reply);
+                    owner.applied(change);
+                    reply.insert("re".into(), re);
+                    reply.insert("ok".into(), true.into());
+                    Value::Object(reply)
+                }
+                Ok(Err((code, message))) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+                Err(_) => {
+                    json!({"re":re,"ok":false,"error":"unavailable","message":"The server could not save that."})
+                }
+            };
+            owner.tell(&id, reply);
+        });
+        None
+    }
+
+    /// Bring every session into line with a recorded change: what each may
+    /// see and do, who is told what, and who may no longer be in voice.
+    fn applied(&self, change: crate::admin::Applied) {
+        let mut entries = self.entries.lock().expect("sessions");
+        if let Some(user) = change.unbanned {
+            let mut bans = self.security.banned.write().expect("bans");
+            let mut next = (**bans).clone();
+            next.remove(&user);
+            *bans = Arc::new(next);
+        }
+        let mut out = Vec::new();
+        let mut left = Vec::new();
+        for (id, entry) in entries.iter_mut().filter(|(_, e)| e.member.is_some()) {
+            // A session that registered while this was decided keeps what it
+            // was just given, read after the change.
+            let Some(state) = change.states.get(&entry.user) else {
+                continue;
+            };
+            entry.member = Some(crate::device::Member {
+                roles: state.member.roles.clone(),
+                server_muted: state.member.server_muted,
+                timeout_until: state.member.timeout_until,
+            });
+            entry.manage = state.manage;
+            entry.overseer = state.overseer;
+            for record in &state.events {
+                let text = record.to_string();
+                let name = record["event"].as_str().unwrap_or("").to_owned();
+                if entry.seen.get(&name) != Some(&text) {
+                    entry.seen.insert(name, text);
+                    out.push((id.clone(), record.clone()));
+                }
+            }
+            // Voice needs both sight of the channel and the right to connect.
+            let gone = (entry.channel.as_ref())
+                .filter(|channel| !state.voice.get(*channel).is_some_and(|v| v.connect))
+                .and_then(|channel| entry.voice.get(channel))
+                .map(|old| old.name.clone());
+            entry.voice = state.voice.clone();
+            if let Some(name) = gone {
+                entry.channel = None;
+                left.push(entry.user);
+                let reason = format!("You can no longer be in {name}.");
+                out.push((
+                    id.clone(),
+                    json!({"event":"moved","channelId":null,"reason":reason}),
+                ));
+            }
+        }
+        if !left.is_empty() {
+            let mut voice = self.voice.lock().expect("voice");
+            for user in left {
+                voice.seats.remove(&user);
+            }
+        }
+        let registered = |keep: &dyn Fn(&Entry) -> bool| -> Vec<String> {
+            (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && keep(e))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut groups = Vec::new();
+        for record in change.everyone {
+            groups.push((registered(&|_| true), record));
+        }
+        for record in change.overseers {
+            groups.push((registered(&|e| e.overseer), record));
+        }
+        for (channel, record) in change.viewers {
+            // The permissions record lists exactly the channels a session sees.
+            let key = format!("{}:", Value::String(channel));
+            let sees = |e: &Entry| {
+                e.seen
+                    .get("permissions")
+                    .is_some_and(|sent| sent.contains(&key))
+            };
+            groups.push((registered(&sees), record));
+        }
+        for (session, record) in out {
+            self.tell(&session, record);
+        }
+        for (sessions, record) in groups {
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+        self.changed.notify_one();
+        self.refresh(&mut entries);
     }
 
     /// A moderator's request. Returns a refusal to send now; otherwise the
@@ -795,6 +944,8 @@ impl Sessions {
                 channel: None,
                 voice: HashMap::new(),
                 manage: false,
+                overseer: false,
+                seen: HashMap::new(),
                 frame_ms: 10,
                 order: 0,
                 lease,
@@ -827,7 +978,15 @@ impl Sessions {
         }
     }
 
+    /// What a list of records tells a session, by event name.
+    fn sent(events: &[Value]) -> HashMap<String, String> {
+        (events.iter())
+            .filter_map(|e| Some((e["event"].as_str()?.to_owned(), e.to_string())))
+            .collect()
+    }
+
     fn complete(&self, id: &str, re: Value, saved: Option<crate::device::Registered>) {
+        let seen;
         let mut entries = self.entries.lock().expect("sessions");
         let Some(entry) = entries.get(id) else { return };
         if let Some(crate::device::Registered {
@@ -836,11 +995,13 @@ impl Sessions {
             signing_key,
             voice,
             manage,
+            overseer,
             frame_ms,
             devices,
         }) = saved
             && entry.saving
             && {
+                seen = Self::sent(&events);
                 // Everyone's device keys arrive before the reply, so a client
                 // can check a roster as soon as it may join a channel.
                 events.push(json!({"event":"devices","devices":devices}));
@@ -903,6 +1064,8 @@ impl Sessions {
             registered.voice = voice;
             registered.manage = manage;
             registered.frame_ms = frame_ms;
+            registered.overseer = overseer;
+            registered.seen = seen;
             registered.order = order;
             registered.member = Some(member);
             registered.status.active = Some(Instant::now());
@@ -969,6 +1132,26 @@ impl Sessions {
         {
             let reply = match admitted {
                 Ok(()) => self.moderate(&entries, id, &event["record"]),
+                Err(busy) => Some(busy),
+            };
+            if reply.is_some_and(|reply| !self.tell(id, reply)) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && event["record"]["op"]
+                .as_str()
+                .is_some_and(crate::admin::handles)
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.administer(&entries, id, &event["record"]),
                 Err(busy) => Some(busy),
             };
             if reply.is_some_and(|reply| !self.tell(id, reply)) {
