@@ -1,5 +1,7 @@
 # Voice Server migration ledger
 
+The full 1.1.0 checklist for both repositories, with status, is in the desktop repository: `docs/release-1.1.0-checklist.md` on `develop`.
+
 See the [1.0.0 bridge and 1.1.0 native upgrade path](bridge.md).
 
 [Tracker #23](https://github.com/Nuklez16/invid-voice-server/issues/23). Fetched 14 December 2026. Master and v0.5.4 at f9962aef69bcf24c93346f34144e59f3eaacbe71 and develop at 0bea852bc724994e450da5532c7b42afee0f158e share tree 95dc8ab6bb8bb6055c0a17bc408ccd87064124a8. No outstanding changes at inspection.
