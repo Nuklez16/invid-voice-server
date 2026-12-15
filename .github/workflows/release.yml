@@ -223,7 +223,9 @@ jobs:
       - name: Upgrade the disposable Debian guest
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y debian-archive-keyring debootstrap systemd-container
+          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${ubuntu_apt[@]}" update
+          sudo apt-get "${ubuntu_apt[@]}" install -y debian-archive-keyring debootstrap systemd-container
           guest=$(mktemp -d)
           sudo debootstrap --variant=minbase --include=systemd,systemd-sysv,curl,python3,procps \
             '${{ matrix.mode }}' "$guest" https://deb.debian.org/debian
