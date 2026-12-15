@@ -26,7 +26,10 @@ const HELP: &str = "Invid Voice Server
   privilege-key [label]  make a privilege key that grants admin once
   reset-panel-password   forget the panel password and print a new setup code
   settings               print the settings
-  set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)";
+  set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)
+  update check           say whether a newer version is published
+  update run [--install] root: install a newer version if one is due
+                         (--install: even with automatic updates off)";
 
 /// A value as the settings list prints it.
 fn shown(value: &serde_json::Value) -> String {
@@ -102,12 +105,42 @@ fn command(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Signed updates: `update check`, and `update run` for the privileged side.
+fn update(data: &std::path::Path, rest: &[String], install: bool) -> ExitCode {
+    use invid_control::updater;
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("The update could not start.");
+        return ExitCode::FAILURE;
+    };
+    match rest.first().map(String::as_str) {
+        Some("check") => match runtime.block_on(updater::check()) {
+            Ok(found) => {
+                println!("{found}");
+                ExitCode::SUCCESS
+            }
+            Err(problem) => {
+                eprintln!("{problem}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("run") => ExitCode::from(runtime.block_on(updater::run(data, install))),
+        _ => {
+            eprintln!("Usage: invid-voice update check | run [--install]");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut data: Option<PathBuf> = None;
     let mut keys = std::env::var("INVID_VOICE_KEYS")
         .ok()
         .filter(|keys| !keys.is_empty());
     let mut positional: Vec<String> = Vec::new();
+    let mut install = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -125,6 +158,7 @@ fn main() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
+            "--install" => install = true,
             "--data" | "--keys" => {
                 let Some(value) = inline.or_else(|| args.next()) else {
                     eprintln!("{name} needs a value.");
@@ -144,6 +178,9 @@ fn main() -> ExitCode {
     }
     let data = data.unwrap_or_else(runtime::default_data_dir);
     let data = std::path::absolute(&data).unwrap_or(data);
+    if positional.first().map(String::as_str) == Some("update") {
+        return update(&data, &positional[1..], install);
+    }
     if let Some((name, rest)) = positional.split_first() {
         return command(&data, name, rest).unwrap_or_else(|problem| {
             eprintln!("{problem}");

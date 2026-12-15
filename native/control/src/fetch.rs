@@ -24,14 +24,12 @@ const KEYS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const KEYS_RETRY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Sends one request to the address in its URI and reads the whole reply,
-/// of at most `limit` bytes. `trusted` adds a certificate authority to the
-/// web's, for a test service.
-pub(crate) async fn exchange(
+/// Sends one request to the address in its URI and returns the reply with
+/// its body still to read. `trusted` adds a certificate authority to the web's.
+async fn open(
     mut ask: Request<Full<Bytes>>,
     trusted: Option<&str>,
-    limit: usize,
-) -> Result<Response<Bytes>, Failure> {
+) -> Result<Response<hyper::body::Incoming>, Failure> {
     let uri: Uri = ask.uri().clone();
     let host = uri.host().ok_or("no host")?.to_owned();
     let secure = match uri.scheme_str() {
@@ -79,7 +77,17 @@ pub(crate) async fn exchange(
         tokio::spawn(connection);
         sender.send_request(ask).await?
     };
-    let (parts, mut body) = response.into_parts();
+    Ok(response)
+}
+
+/// Sends one request to the address in its URI and reads the whole reply,
+/// of at most `limit` bytes.
+pub(crate) async fn exchange(
+    ask: Request<Full<Bytes>>,
+    trusted: Option<&str>,
+    limit: usize,
+) -> Result<Response<Bytes>, Failure> {
+    let (parts, mut body) = open(ask, trusted).await?.into_parts();
     let mut data = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(chunk) = frame?.into_data() {
@@ -90,6 +98,32 @@ pub(crate) async fn exchange(
         }
     }
     Ok(Response::from_parts(parts, Bytes::from(data)))
+}
+
+/// Fetches `url` into `file` as it arrives, giving up past `size` bytes.
+/// Returns how many bytes came. A redirect is an error.
+pub(crate) async fn download(
+    url: &str,
+    file: &mut std::fs::File,
+    size: u64,
+) -> Result<u64, Failure> {
+    use std::io::Write;
+    let reply = open(Request::get(url).body(Full::default())?, None).await?;
+    if reply.status() != hyper::StatusCode::OK {
+        return Err(format!("HTTP {}", reply.status().as_u16()).into());
+    }
+    let mut body = reply.into_body();
+    let mut received = 0u64;
+    while let Some(frame) = body.frame().await {
+        if let Ok(chunk) = frame?.into_data() {
+            received += chunk.len() as u64;
+            if received > size {
+                return Err("it is larger than the feed says".into());
+            }
+            file.write_all(&chunk)?;
+        }
+    }
+    Ok(received)
 }
 
 /// The body of `url`, of at most `limit` bytes, or why it could not be had.

@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::io::Read;
 
-const KEY: &str = "raFcUA/J4inKIHAjp2o0PABh3HHFiuvsNf+2g42iclc=";
+pub(crate) const KEY: &str = "raFcUA/J4inKIHAjp2o0PABh3HHFiuvsNf+2g42iclc=";
 const MAX_FEED: usize = 64 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 
@@ -24,7 +24,7 @@ pub enum Error {
     Read,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     WindowsX64,
     LinuxX64,
@@ -48,14 +48,14 @@ struct Packages {
     #[serde(rename = "linux-x64")]
     linux: Option<Package>,
 }
-#[derive(Deserialize)]
-struct Package {
-    url: String,
-    size: u64,
-    sha256: String,
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Package {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
-fn version(value: &str) -> Result<[u32; 3], Error> {
+pub(crate) fn version(value: &str) -> Result<[u32; 3], Error> {
     let mut pieces = value.split('.');
     let mut result = [0; 3];
     for field in &mut result {
@@ -74,12 +74,25 @@ fn version(value: &str) -> Result<[u32; 3], Error> {
     Ok(result)
 }
 
-fn parse(
-    bytes: &[u8],
-    key: &[u8],
-    platform: Platform,
-    current: &str,
-) -> Result<(String, Package), Error> {
+/// What a signed feed offers, once its signature and every field are checked.
+pub(crate) struct Offer {
+    pub version: String,
+    pub linux: Option<Package>,
+    pub windows: Option<Package>,
+}
+
+impl Offer {
+    pub fn package(&self, platform: Platform) -> Option<&Package> {
+        match platform {
+            Platform::LinuxX64 => self.linux.as_ref(),
+            Platform::WindowsX64 => self.windows.as_ref(),
+        }
+    }
+}
+
+/// The feed's offer, only if `key` signed it and every package is where a
+/// publish puts it under `origin`.
+pub(crate) fn read(bytes: &[u8], key: &[u8], origin: &str) -> Result<Offer, Error> {
     if bytes.len() > MAX_FEED {
         return Err(Error::Manifest);
     }
@@ -91,12 +104,7 @@ fn parse(
         .verify(envelope.signed.as_bytes(), &signature)
         .map_err(|_| Error::Signature)?;
     let manifest: Manifest = serde_json::from_str(&envelope.signed).map_err(|_| Error::Manifest)?;
-    let from = version(current)?;
-    let to = version(&manifest.version)?;
-    if to <= from || (to > [1, 0, 0] && ((from != [1, 0, 0] && from < [1, 1, 0]) || to < [1, 1, 0]))
-    {
-        return Err(Error::Version);
-    }
+    version(&manifest.version)?;
     if manifest.published.is_empty() {
         return Err(Error::Manifest);
     }
@@ -104,11 +112,7 @@ fn parse(
     for (item, suffix) in [(&linux, "linux-x64.tar.gz"), (&windows, "win-x64.zip")] {
         if let Some(p) = item {
             let v = &manifest.version;
-            if p.url
-                != format!(
-                    "https://updates.invid.au/voice-server/{v}/invid-voice-server-{v}-{suffix}"
-                )
-            {
+            if p.url != format!("{origin}{v}/invid-voice-server-{v}-{suffix}") {
                 return Err(Error::Location);
             }
             if !(1..=MAX_PACKAGE).contains(&p.size) {
@@ -124,16 +128,39 @@ fn parse(
             }
         }
     }
-    let package = match platform {
-        Platform::LinuxX64 => linux,
-        Platform::WindowsX64 => windows,
+    Ok(Offer {
+        version: manifest.version,
+        linux,
+        windows,
+    })
+}
+
+/// Whether `current` may move to `target`: the native server is reached
+/// only from the 1.0.0 bridge or a later native release.
+pub(crate) fn path_allowed(from: [u32; 3], to: [u32; 3]) -> bool {
+    !(to > [1, 0, 0] && ((from != [1, 0, 0] && from < [1, 1, 0]) || to < [1, 1, 0]))
+}
+
+pub(crate) const ORIGIN: &str = "https://updates.invid.au/voice-server/";
+
+fn parse(
+    bytes: &[u8],
+    key: &[u8],
+    platform: Platform,
+    current: &str,
+) -> Result<(String, Package), Error> {
+    let offer = read(bytes, key, ORIGIN)?;
+    let from = version(current)?;
+    let to = version(&offer.version)?;
+    if to <= from || !path_allowed(from, to) {
+        return Err(Error::Version);
     }
-    .ok_or(Error::Platform)?;
-    Ok((manifest.version, package))
+    let package = offer.package(platform).cloned().ok_or(Error::Platform)?;
+    Ok((offer.version, package))
 }
 
 impl Package {
-    fn verify(&self, mut input: impl Read) -> Result<(), Error> {
+    pub(crate) fn verify(&self, mut input: impl Read) -> Result<(), Error> {
         let mut remaining = self.size;
         let mut buffer = [0u8; 32768];
         let mut hash = Context::new(&SHA256);

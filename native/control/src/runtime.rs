@@ -186,6 +186,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
     let panel_host = setting("panelHost")?;
     let panel_port: u16 = setting("panelPort")?.parse()?;
     let voice_enabled = setting("voiceEnabled")? == "1";
+    let auto_update = setting("autoUpdate")? == "1";
     let panel_db = store::open(&options.data.join("voice.db"))?;
     let data = options.data.clone();
     let first = store::first_run(&db)?;
@@ -240,7 +241,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         // The panel is what a port or certificate mistake is fixed from, so it
         // is opened even when those are wrong; a panel that cannot open is not
         // a reason to keep applications out.
-        let panel = crate::panel::Panel::new(panel_db, sessions.clone(), shown.clone(), &panel_host, data.join("files"));
+        let panel = crate::panel::Panel::new(panel_db, sessions.clone(), shown.clone(), &panel_host, data.clone());
         let panel_listener = match crate::panel::listen(&panel_host, panel_port) {
             Ok(listener) => {
                 let scheme = if crate::panel::is_loopback(&panel_host) { "http" } else { "https" };
@@ -253,6 +254,8 @@ pub fn run(options: Options) -> Result<bool, Failure> {
                 None
             }
         };
+        // The privileged side reads the setting from the data folder.
+        crate::updater::sync_auto(&data, auto_update);
         ready(&certificate);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let pump = async {

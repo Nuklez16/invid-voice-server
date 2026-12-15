@@ -121,6 +121,8 @@ pub(crate) struct Panel {
     sessions: Arc<Sessions>,
     certificate: Arc<RwLock<Certificate>>,
     assets: PathBuf,
+    /// The data folder: the update request and status live there.
+    data: PathBuf,
     /// Where emoji and category icons are kept, with the other files.
     files: PathBuf,
     secure: bool,
@@ -140,14 +142,15 @@ impl Panel {
         sessions: Arc<Sessions>,
         certificate: Arc<RwLock<Certificate>>,
         host: &str,
-        files: PathBuf,
+        data: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
             db: Arc::new(Mutex::new(db)),
             sessions,
             certificate,
             assets: assets(),
-            files,
+            files: data.join("files"),
+            data,
             secure: !is_loopback(host),
             started: crate::certificate::now(),
             tokens: Mutex::default(),
@@ -495,6 +498,52 @@ impl Panel {
                 self.restart.notify_one();
                 Ok(ok(json!({})))
             }
+            // Updates: the status the privileged side wrote, and the operator's requests.
+            (&Method::GET, "/update") => {
+                let auto = self
+                    .with(|db| Ok(store::setting(db, "autoUpdate").map_err(broken)? == "1"))
+                    .await?;
+                Ok(send(
+                    StatusCode::OK,
+                    &crate::updater::info(&self.data, auto),
+                ))
+            }
+            (&Method::POST, "/update") => {
+                let install = match body.get("action").and_then(Value::as_str) {
+                    Some("install") => true,
+                    Some("check") => false,
+                    _ => return Err(invalid("action is check or install.")),
+                };
+                crate::updater::request(&self.data, install)
+                    .map_err(|reason| Refusal(StatusCode::CONFLICT, "invalid", reason))?;
+                let auto = self
+                    .with(move |db| {
+                        store::audit(
+                            db,
+                            ACTOR,
+                            if install {
+                                "update.install"
+                            } else {
+                                "update.check"
+                            },
+                            "",
+                        )
+                        .map_err(broken)?;
+                        Ok(store::setting(db, "autoUpdate").map_err(broken)? == "1")
+                    })
+                    .await?;
+                log::info(
+                    "panel",
+                    if install {
+                        "Install update now"
+                    } else {
+                        "Check for updates now"
+                    },
+                );
+                Ok(ok(
+                    json!({"update": crate::updater::info(&self.data, auto)}),
+                ))
+            }
             (&Method::GET, "/settings") => {
                 let settings = self.with(|db| store::view(db).map_err(broken)).await?;
                 let defaults: Map<String, Value> = store::DEFAULTS
@@ -511,7 +560,7 @@ impl Panel {
                 ))
             }
             (&Method::PUT, "/settings") => {
-                let (restart, settings) = self
+                let (restart, settings, auto) = self
                     .with(move |db| {
                         let (restart, _) = store::save_settings(db, &body).map_err(invalid)?;
                         let changed: Vec<&str> = (body.keys().map(String::as_str))
@@ -519,9 +568,11 @@ impl Panel {
                             .collect();
                         store::audit(db, ACTOR, "settings.update", &changed.join(", "))
                             .map_err(broken)?;
-                        Ok((restart, store::view(db).map_err(broken)?))
+                        let auto = store::setting(db, "autoUpdate").map_err(broken)? == "1";
+                        Ok((restart, store::view(db).map_err(broken)?, auto))
                     })
                     .await?;
+                crate::updater::sync_auto(&self.data, auto);
                 self.sessions.reread().await;
                 let settings: Map<String, Value> = settings
                     .into_iter()
