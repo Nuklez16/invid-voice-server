@@ -40,6 +40,7 @@ jobs:
           node native/control/tests/panel.mjs native/target/debug/invid-voice
           node native/control/tests/panel-manage.mjs native/target/debug/invid-voice native/target/debug/examples/peer
           node native/control/tests/history.mjs native/target/debug/invid-voice native/target/debug/examples/peer
+          node native/control/tests/hostile.mjs native/target/debug/invid-voice native/target/debug/examples/peer
           sudo env "PATH=$PATH" node native/control/tests/update.mjs native/target/debug/invid-voice
 
   linux-package:

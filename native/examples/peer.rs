@@ -68,7 +68,24 @@ async fn main() -> Result<()> {
                 conn.send_datagram(bytes.into())?;
                 continue;
             }
-            let out = if frame["op"].as_str().unwrap().starts_with("text.") {
+            // Bytes as they are, unframed, for malformed-input tests:
+            // {"raw": hex, "stream": "text"?}; {"finish": true} ends the stream.
+            if let Some(hex) = frame["raw"].as_str() {
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+                    .collect::<std::result::Result<Vec<u8>, _>>()?;
+                let out = if frame["stream"] == "text" {
+                    &mut text
+                } else {
+                    &mut control
+                };
+                out.write_all(&bytes).await?;
+                if frame["finish"] == true {
+                    out.finish()?;
+                }
+                continue;
+            }
+            let out = if frame["op"].as_str().unwrap_or("").starts_with("text.") {
                 &mut text
             } else {
                 &mut control
