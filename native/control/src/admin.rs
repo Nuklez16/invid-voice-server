@@ -511,6 +511,9 @@ pub(super) fn apply(
             .insert("name".into(), setting("serverName")?.into());
         let colour = setting("nameColour")?.filter(|colour| !colour.is_empty());
         out.reply.insert("nameColour".into(), colour.into());
+        // The history device follows its setting; first, so the state each
+        // person is sent below already shows it.
+        crate::keys::sync_history(tx, request, &mut out)?;
         for &user in &request.online {
             let id = i64::try_from(user).map_err(failed)?;
             out.states.insert(user, snapshot(tx, id).map_err(failed)?);

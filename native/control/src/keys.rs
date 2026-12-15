@@ -203,6 +203,168 @@ pub(super) fn history(
     Ok(Some((id, bundle)))
 }
 
+/// The history device's keys, while the operator has it on.
+fn history_keys(tx: &Transaction<'_>) -> Result<Option<crate::history::Keys>, Refused> {
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key='secret.historyDevice'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    match crate::history::Keys::parse(&stored) {
+        Ok(keys) => Ok(Some(keys)),
+        Err(problem) => {
+            crate::log::warn(
+                "e2ee",
+                format!("The history device's keys cannot be read: {problem}"),
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Shares the epochs in `lacking` that the history device holds with
+/// `device`, signed by the history device. Returns the epochs shared.
+fn share_from_history(
+    tx: &Transaction<'_>,
+    channel: &str,
+    device: &str,
+    lacking: &[u64],
+    out: &mut Applied,
+) -> Result<HashSet<u64>, Refused> {
+    let mut shared = HashSet::new();
+    if lacking.is_empty() {
+        return Ok(shared);
+    }
+    let Some(keys) = history_keys(tx)? else {
+        return Ok(shared);
+    };
+    let recipient: Option<String> = tx
+        .query_row(
+            "SELECT bundle FROM devices WHERE device_id=?1",
+            [device],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    let Some(recipient) = recipient else {
+        return Ok(shared);
+    };
+    let recipient: Value = serde_json::from_str(&recipient).map_err(failed)?;
+    let held: Vec<(i64, String, String)> = tx
+        .prepare_cached("SELECT epoch,sender,wrap FROM epoch_wraps WHERE channel_id=?1 AND device_id=?2 ORDER BY epoch")
+        .and_then(|mut s| {
+            s.query_map([channel, keys.device.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    for (epoch, sender, wrap) in held {
+        let epoch = epoch as u64;
+        if !lacking.contains(&epoch) {
+            continue;
+        }
+        let wrap: Value = serde_json::from_str(&wrap).map_err(failed)?;
+        let secret = match keys.unwrap(&wrap, channel, epoch, &sender) {
+            Ok(secret) => secret,
+            Err(_) => {
+                crate::log::warn(
+                    "e2ee",
+                    format!(
+                        "The history device could not open its key for epoch {epoch} in {channel}"
+                    ),
+                );
+                continue;
+            }
+        };
+        let now = crate::admin::now();
+        let (header, wrap) = keys
+            .share(channel, epoch, &secret, &recipient, now)
+            .map_err(failed)?;
+        let added = tx
+            .execute(
+                "INSERT OR IGNORE INTO epoch_wraps (channel_id,epoch,device_id,wrap,sender,sig,created_at,pairs)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![channel, epoch as i64, device, wrap.to_string(), keys.device,
+                    header["sig"].as_str(), now, header["pairs"].to_string()],
+            )
+            .map_err(failed)?;
+        if added > 0 {
+            let mut delivered = header;
+            delivered["wraps"] = json!([wrap]);
+            out.deliveries.push((
+                device.to_owned(),
+                json!({"event":"e2ee.commit","commit":delivered}),
+            ));
+        }
+        shared.insert(epoch);
+    }
+    Ok(shared)
+}
+
+/// Makes or removes the history device to match the `historyEscrow`
+/// setting. The apps hear of it in the state the resync sends each of them. Turning it off deletes its keys and every wrap addressed to it;
+/// shares it already made stay with their recipients.
+pub(super) fn sync_history(
+    tx: &Transaction<'_>,
+    request: &Request,
+    out: &mut Applied,
+) -> Result<(), Refused> {
+    let wanted = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key='historyEscrow'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(failed)?
+        .is_some_and(|value| value == "1");
+    let held = history(tx).map_err(failed)?;
+    match (wanted, held) {
+        (true, None) => {
+            let (keys, stored) =
+                crate::history::Keys::create(crate::admin::now()).map_err(failed)?;
+            tx.execute(
+                "INSERT INTO settings (key,value) VALUES ('secret.historyDevice',?1)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [stored],
+            )
+            .map_err(failed)?;
+            crate::log::info(
+                "e2ee",
+                "History device made: newcomers can read text history straight away",
+            );
+            // Apps online are asked for every epoch it lacks.
+            let mut viewers = Viewers::load(tx)?;
+            for channel in epoch_channels(tx)? {
+                let lacking = missing(tx, &channel, &keys.device)?;
+                out.needs.extend(ask(
+                    tx,
+                    &mut viewers,
+                    request,
+                    &channel,
+                    &keys.device,
+                    &lacking,
+                    "",
+                )?);
+            }
+        }
+        (false, Some((device, _))) => {
+            tx.execute("DELETE FROM epoch_wraps WHERE device_id=?1", [&device])
+                .map_err(failed)?;
+            tx.execute("DELETE FROM settings WHERE key='secret.historyDevice'", [])
+                .map_err(failed)?;
+            crate::log::info("e2ee", "History device deleted");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Who can see channels, worked out once for many people.
 pub(super) struct Viewers {
     policy: Policy,
@@ -450,7 +612,10 @@ pub(super) fn apply(
             let channel = visible(tx, user, &record["channelId"])?;
             let device = request.device.as_str();
             let mut viewers = Viewers::load(tx)?;
-            let lacking = missing(tx, &channel, device)?;
+            let mut lacking = missing(tx, &channel, device)?;
+            // The history device, when there is one, shares what it holds at once.
+            let shared = share_from_history(tx, &channel, device, &lacking, out)?;
+            lacking.retain(|epoch| !shared.contains(epoch));
             out.needs.extend(ask(
                 tx,
                 &mut viewers,

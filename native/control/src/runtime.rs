@@ -256,6 +256,8 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         };
         // The privileged side reads the setting from the data folder.
         crate::updater::sync_auto(&data, auto_update);
+        // The history device is made or removed to match its setting.
+        sessions.reread().await;
         ready(&certificate);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let pump = async {

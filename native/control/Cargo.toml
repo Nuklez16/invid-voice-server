@@ -25,6 +25,7 @@ time = "0.3"
 webpki-roots = "1"
 if-addrs = "0.16"
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs"] }
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768", "std"] }
 socket2 = "0.6"
 
 [dev-dependencies]

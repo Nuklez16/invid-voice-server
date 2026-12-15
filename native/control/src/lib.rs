@@ -41,6 +41,7 @@ mod device;
 pub mod discovery;
 pub mod fetch;
 mod files;
+mod history;
 mod keys;
 pub mod lease;
 pub mod log;
