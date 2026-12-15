@@ -28,7 +28,8 @@ $root = Join-Path $env:ProgramFiles ('InvidBridgeTest-' + [guid]::NewGuid().ToSt
 $null = New-Item -ItemType Directory -Path $root
 $probe = Join-Path $root 'data.mjs'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bridge-data.mjs') -Destination $probe
-$node = (Get-Command node -CommandType Application).Source
+$bridgePackage = Join-Path $root 'invid-voice-server-1.0.0-win-x64'
+$node = Join-Path $bridgePackage 'node.exe'
 $cert = Join-Path $data 'tls\self-signed.crt'
 $oldRules = @('Invid Voice Server (program, node.exe)', 'Invid Voice Server (program, invid-relay.exe)')
 $nativeRule = 'Invid Voice Server (program, invid-voice.exe)'
@@ -79,7 +80,7 @@ function Assert-Data {
 }
 
 Expand-Archive -LiteralPath $BridgeZip -DestinationPath $root
-$bridge = Join-Path $root 'invid-voice-server-1.0.0-win-x64\install.ps1'
+$bridge = Join-Path $bridgePackage 'install.ps1'
 $bridgeExit = Invoke-Installer $bridge "-Mode $Mode -User $account" 'bridge'
 if ($null -eq $bridgeExit -or $bridgeExit -ne 0) {
   Get-Content -LiteralPath (Join-Path $root 'bridge.log'), (Join-Path $root 'bridge.err') |
