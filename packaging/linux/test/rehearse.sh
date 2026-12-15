@@ -28,7 +28,24 @@ fi
 
 fail() { echo "FAILED: $*" >&2; [ ! -f /run/fake-systemd/journal ] || tail -5 /run/fake-systemd/journal >&2; exit 1; }
 unpack() { rm -rf "/tmp/$1"; mkdir "/tmp/$1"; tar -xzf "$package" -C "/tmp/$1" --no-same-owner; echo "/tmp/$1"/*; }
-server_id() { curl -fsSk --max-time 5 https://127.0.0.1:9987/api/info | sed -n 's/.*"serverId":"\([^"]*\)".*/\1/p'; }
+# Ubuntu 22.04 curl cannot negotiate the required hybrid group. Use the
+# existing Node 24 fixture client and pin the isolated installation's leaf.
+server_info() {
+  /opt/node -e '
+    const ca = require("node:fs").readFileSync("/var/lib/invid-voice/tls/self-signed.crt");
+    const expected = new (require("node:crypto").X509Certificate)(ca);
+    require("node:https").get("https://127.0.0.1:9987/api/info", {
+      ca, minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768",
+      signal: AbortSignal.timeout(5000),
+      checkServerIdentity: (_, cert) => cert.raw.equals(expected.raw)
+        ? undefined : new Error("Unexpected server certificate"),
+    }, response => {
+      if (response.statusCode !== 200) throw Error("Discovery failed: " + response.statusCode);
+      response.pipe(process.stdout);
+    });
+  '
+}
+server_id() { server_info | sed -n 's/.*"serverId":"\([^"]*\)".*/\1/p'; }
 panel() { curl -fsS --max-time 5 http://127.0.0.1:9988/api/state; }
 
 folder=$(unpack fresh)
@@ -107,7 +124,7 @@ grep -q "Setup code:" /tmp/out && fail "an upgrade showed a setup code"
 [ "$(server_id)" = "$old" ] || fail "the server ID changed: $(server_id) is not $old"
 [ "$(sha256sum < /var/lib/invid-voice/tls/self-signed.crt)" = "$cert" ] || fail "the certificate changed"
 [ ! -e /opt/invid-voice/app ] && [ ! -e /opt/invid-voice/node ] || fail "the 1.0.0 program remains"
-curl -fsSk --max-time 5 https://127.0.0.1:9987/api/info | grep -q '"name":"Bridge server"' || fail "the server's name was lost"
+server_info | grep -q '"name":"Bridge server"' || fail "the server's name was lost"
 kept=$(/opt/node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync("/var/lib/invid-voice/voice.db", { readOnly: true }); console.log(db.prepare("SELECT count(*) AS n FROM channels WHERE name=?").get("Kept from 1.0.0").n)' 2>/dev/null)
 [ "$kept" = 1 ] || fail "a channel was lost"
 systemctl stop invid-voice
