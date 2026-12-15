@@ -23,7 +23,9 @@ function Invoke-InstalledUpdate {
   $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
     -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Install" `
     -RedirectStandardError $stderr -PassThru -NoNewWindow
+  $null = $process.Handle
   if (!$process.WaitForExit(300000)) { throw 'Installed updater timed out.' }
+  $process.WaitForExit()
   $diagnostics = [IO.File]::ReadAllText($stderr)
   if ($diagnostics.Trim()) {
     $legacy = Join-Path $ProgramDir 'node.exe'
