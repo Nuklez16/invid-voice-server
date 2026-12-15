@@ -208,6 +208,20 @@ impl Registration {
             .map_or(10, |value| if value == "5" { 5 } else { 10 });
         let devices = bundles(&tx)?;
         let mut events = events;
+        // A staged hello has no grants yet. Give the device the same
+        // per-channel records as a subsequent permissions change, before
+        // it can create an epoch. Never reveal a hidden channel.
+        let overridden = tx
+            .prepare_cached(
+                "SELECT DISTINCT channel_id FROM channel_overrides ORDER BY channel_id",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in overridden {
+            if visible.contains(&id) {
+                events.push(crate::admin::overrides_of(&tx, &id).map_err(|(_, message)| message)?);
+            }
+        }
         // Unread counts, once: later changes arrive as `read` records.
         let reads = crate::messages::reads(&tx, user)?;
         events.push(json!({"event":"reads","reads":reads}));

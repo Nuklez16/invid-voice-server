@@ -130,6 +130,8 @@ Run cargo test --locked --workspace from native with Node 24 available. The comp
 
 The Rust evaluator rejects unknown permission names, wildcard grants outside Admin, duplicate overrides, invalid thread parents and server keys in channel overrides. Corrupt snapshots require operator investigation. Legacy aliases apply only to role grants. This is a member-scoped snapshot with a cache limited to known channels. Rebuild before allowing further access after policy changes. Session, ban, mute, timeout, device, encryption and subscription checks still belong to the live path. The evaluator is not wired into forwarding. Concurrent revocation tests remain open.
 
+During staged registration the server sends the existing `overrides` events for visible channels with stored overrides, before acknowledging the device. The voice fixture checks that ordinary members receive only visible rules and an administrator also sees the hidden channel’s rules. The desktop protected text fixture verifies the recipient list on a child thread.
+
 ## Signed voice-pass verification
 
 The control library accepts a trusted JWKS document and checks compact EdDSA tokens using AWS-LC. The server must retain a single Passes owner through key refreshes. The replay cache rejects new logins at capacity without evicting valid entries. The test uses test/helpers.ts to issue ephemeral tokens and exercises signed substitution, issuer, audience, expiry, skew, identity, duplicate consumption, capacity and clock rollback.

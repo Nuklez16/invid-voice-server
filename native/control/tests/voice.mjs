@@ -117,6 +117,8 @@ try {
     for (const event of ["channels", "categories", "permissions", "me", "roles", "history", "reads"]) client[event] = await client.next(r => r.event === event);
     client.devices = (await client.next(r => r.event === "devices")).devices;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
+    client.overrides = seen.filter(r => r.event === "overrides").flatMap(r => r.overrides);
+    for (let i = seen.length - 1; i >= 0; i--) if (seen[i].event === "overrides") seen.splice(i, 1);
     return client;
   }
   /** A media datagram as the relay checks it: kind, one part, sender and epoch 1. */
@@ -166,6 +168,8 @@ try {
   assert.equal(alone.grants[0].microphone, true);
 
   const ben = await connect(2, "ben");
+  assert.deepEqual(ben.overrides, [{ channelId: locked.id, target: "everyone", allow: [], deny: ["voice.connect"] }]);
+  assert(ana.overrides.some(o => o.channelId === hidden.id));
   // Each learns the other's device keys before it can meet them in a roster.
   assert(ben.devices.some(d => d.deviceId === ana.device.deviceId));
   assert((await ana.next(r => r.event === "devices")).devices.some(d => d.deviceId === ben.device.deviceId));
