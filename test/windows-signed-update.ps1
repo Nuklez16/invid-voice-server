@@ -2,9 +2,9 @@
 # launched here receive the extra trust anchor. Never install it on the system.
 param([string]$Zip, [string]$ProgramDir, [string]$Feed)
 $ErrorActionPreference = 'Stop'
-$expectedRef = if ($Feed) { 'refs/heads/master' } else { 'refs/heads/develop' }
+$expectedRef = if ($Feed) { @('refs/heads/master', 'refs/heads/develop') } else { @('refs/heads/develop') }
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-voice-server' -or
-    $env:GITHUB_REF -ne $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
+    $env:GITHUB_REF -notin $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
 $zipPath = (Resolve-Path $Zip).Path
 $previous = if ($Feed) { '1.0.0' } else { '0.5.4' }
 $target = if ($Feed) { '1.1.0' } else { '1.0.0' }
@@ -14,8 +14,29 @@ $original = [IO.File]::ReadAllBytes($hostsFile)
 $priorCA = $env:NODE_EXTRA_CA_CERTS
 $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'signed-bridge')
 function Invoke-InstalledUpdate {
-  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File (Join-Path $ProgramDir 'update.ps1') -Install *> $null
-  return $LASTEXITCODE
+  # Run the installed script out of process, as the real scheduled task does.
+  # The 1.0.0 wrapper tries its removed node.exe one last time after the
+  # native installer reports completion. PowerShell 5.1 turns redirected
+  # stderr from that wrapper into a terminating error in this test shell.
+  $script = Join-Path $ProgramDir 'update.ps1'
+  $stderr = Join-Path $work.FullName 'updater.stderr'
+  $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Install" `
+    -RedirectStandardError $stderr -PassThru -NoNewWindow
+  $null = $process.Handle
+  if (!$process.WaitForExit(300000)) { throw 'Installed updater timed out.' }
+  $process.WaitForExit()
+  $diagnostics = [IO.File]::ReadAllText($stderr)
+  if ($diagnostics.Trim()) {
+    $legacy = Join-Path $ProgramDir 'node.exe'
+    if (!$Feed -or !(Test-Path valid) -or (Test-Path $legacy) -or
+        !$diagnostics.Contains("The term '$legacy' is not recognized") -or
+        !$diagnostics.Contains('CommandNotFoundException')) {
+      throw "Unexpected installed updater diagnostics: $diagnostics"
+    }
+    Write-Output 'Observed the legacy post-install Node lookup.' | Out-Host
+  }
+  return $process.ExitCode
 }
 function Read-UpdateStatus {
   Get-Content (Join-Path $ProgramDir 'state\update.json') -Raw | ConvertFrom-Json
@@ -47,6 +68,10 @@ try {
   New-Item -Path (Join-Path $work.FullName 'retry') -ItemType File | Out-Null
   $retryExit = Invoke-InstalledUpdate
   $status = Read-UpdateStatus
+  if ($Feed -and ($status.current -ne $target -or (Test-Path "$ProgramDir.update") -or
+      !(Test-Path (Join-Path $ProgramDir 'invid-voice.exe')))) {
+    throw 'Native status, executable or staging cleanup did not verify.'
+  }
   if ($retryExit -ne 0 -or !(Test-Path valid) -or $status.state -ne 'done' -or $status.target -ne $target) {
     Write-UpdateDiagnostics
     throw "Signed retry failed (exit $retryExit, $($status.state): $($status.message))."

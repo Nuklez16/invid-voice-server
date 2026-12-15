@@ -8,9 +8,9 @@ param(
   [Parameter(Mandatory)][ValidateSet('Service', 'Tray')][string]$Mode
 )
 $ErrorActionPreference = 'Stop'
-$expectedRef = if ($Feed) { 'refs/heads/master' } else { 'refs/heads/develop' }
+$expectedRef = if ($Feed) { @('refs/heads/master', 'refs/heads/develop') } else { @('refs/heads/develop') }
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-voice-server' -or
-    $env:GITHUB_REF -ne $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+    $env:GITHUB_REF -notin $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     -not [Environment]::Is64BitProcess) { throw 'Expected a disposable Windows guest.' }
 $program = Join-Path $env:ProgramFiles 'Invid Voice Server'
 $data = Join-Path $env:ProgramData 'InvidVoice'
