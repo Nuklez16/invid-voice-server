@@ -150,11 +150,18 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         });
     }
-    match runtime::run(Options { data, keys }) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(problem) => {
-            log::error("server", format!("Could not start: {problem}"));
-            ExitCode::FAILURE
+    loop {
+        match runtime::run(Options {
+            data: data.clone(),
+            keys: keys.clone(),
+        }) {
+            // The operator restarted it from the panel, to apply a port or certificate.
+            Ok(true) => continue,
+            Ok(false) => return ExitCode::SUCCESS,
+            Err(problem) => {
+                log::error("server", format!("Could not start: {problem}"));
+                return ExitCode::FAILURE;
+            }
         }
     }
 }

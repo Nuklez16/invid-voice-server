@@ -194,6 +194,15 @@ pub fn clear_secret(db: &Connection, key: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Records who changed what, for the panel's audit page.
+pub fn audit(db: &Connection, actor: &str, action: &str, detail: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,?3,?4)",
+        params![now(), actor, action, detail],
+    )?;
+    Ok(())
+}
+
 /// Random bytes as base64url, for codes and tokens.
 pub fn token(bytes: usize) -> Result<String, Failure> {
     use aws_lc_rs::rand::{SecureRandom, SystemRandom};

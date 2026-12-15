@@ -162,8 +162,9 @@ fn ready(certificate: &Certificate) {
     }
 }
 
-/// Runs the server until it is asked to stop.
-pub fn run(options: Options) -> Result<(), Failure> {
+/// Runs the server until it is asked to stop. True when the operator asked
+/// for a restart, and it should be run again.
+pub fn run(options: Options) -> Result<bool, Failure> {
     std::fs::create_dir_all(&options.data)?;
     let db = store::open(&options.data.join("voice.db"))?;
     let setting = |key: &str| store::setting(&db, key);
@@ -182,6 +183,10 @@ pub fn run(options: Options) -> Result<(), Failure> {
         features: &[],
     };
     let tls = tls_settings(&db)?;
+    let panel_host = setting("panelHost")?;
+    let panel_port: u16 = setting("panelPort")?.parse()?;
+    let voice_enabled = setting("voiceEnabled")? == "1";
+    let panel_db = store::open(&options.data.join("voice.db"))?;
     let data = options.data.clone();
     let first = store::first_run(&db)?;
     let banned = db
@@ -207,6 +212,7 @@ pub fn run(options: Options) -> Result<(), Failure> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
         let certificate = certificate::load(&data, &tls).await.map_err(|e| e.to_string())?;
         let acceptor = Arc::new(std::sync::RwLock::new(acceptor(&certificate)?));
+        let shown = Arc::new(std::sync::RwLock::new(certificate.clone()));
         let listener = listen(port).map_err(|e| format!("Port {port} could not be opened: {e}"))?;
         let (relay, mut events) = Relay::bind(Setup {
             bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
@@ -228,6 +234,25 @@ pub fn run(options: Options) -> Result<(), Failure> {
                 log::info("server", format!("  Privilege key:  {key}  (redeem in the app to become admin)"));
             }
         }
+        if !voice_enabled {
+            sessions.enable(false);
+        }
+        // The panel is what a port or certificate mistake is fixed from, so it
+        // is opened even when those are wrong; a panel that cannot open is not
+        // a reason to keep applications out.
+        let panel = crate::panel::Panel::new(panel_db, sessions.clone(), shown.clone(), &panel_host);
+        let panel_listener = match crate::panel::listen(&panel_host, panel_port) {
+            Ok(listener) => {
+                let scheme = if crate::panel::is_loopback(&panel_host) { "http" } else { "https" };
+                let host = if panel_host.contains(':') { format!("[{panel_host}]") } else { panel_host.clone() };
+                log::info("server", format!("Web panel: {scheme}://{host}:{panel_port}"));
+                Some(listener)
+            }
+            Err(problem) => {
+                log::error("server", format!("The web panel could not open {panel_host} port {panel_port}: {problem}"));
+                None
+            }
+        };
         ready(&certificate);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let pump = async {
@@ -280,6 +305,7 @@ pub fn run(options: Options) -> Result<(), Failure> {
                     Ok(()) => {
                         log::info("tls", format!("Now serving the certificate that ends {}", log::stamp(next.expires_at.max(0) as u64)));
                         current = next;
+                        *shown.write().expect("certificate") = current.clone();
                         ready(&current);
                         wait = renewal_wait(&current, &tls);
                     }
@@ -288,14 +314,34 @@ pub fn run(options: Options) -> Result<(), Failure> {
                         // while the current certificate still works.
                         let until = log::stamp(current.expires_at.max(0) as u64);
                         log::error("tls", format!("CERTIFICATE RENEWAL FAILED: {problem} Keeping the current certificate (valid until {until}); trying again in an hour."));
+                        if !current.problem.starts_with("Renewing the certificate failed") {
+                            current.problem = format!("Renewing the certificate failed: {problem} The current one is used until {until}.");
+                            shown.write().expect("certificate").problem = current.problem.clone();
+                        }
                         wait = Some(RENEW_RETRY);
                     }
                 }
             }
         };
-        let result: io::Result<()> = tokio::select! {
-            () = renewal => Ok(()),
-            result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result,
+        let serve_panel = async {
+            match panel_listener {
+                Some(listener) => panel.clone().serve(listener, acceptor.clone(), std::future::pending()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let restart = async {
+            panel.restart.notified().await;
+            // Long enough for the panel's reply to leave.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            log::info("server", "Restarting");
+            sessions.close_all("The server is restarting.");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let result: io::Result<bool> = tokio::select! {
+            () = renewal => Ok(false),
+            () = serve_panel => Ok(false),
+            () = restart => Ok(true),
+            result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result.map(|()| false),
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),
             _ = sessions.monitor() => Err(io::Error::other("policy monitor stopped")),

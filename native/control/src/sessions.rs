@@ -163,6 +163,8 @@ pub(super) struct Sessions {
     max_users: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
     invalid: AtomicBool,
+    /// Off while the operator has stopped voice from the panel.
+    enabled: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
     voice: Mutex<Voice>,
     /// Bytes of uploads still arriving, which count against the storage limit.
@@ -206,6 +208,7 @@ impl Sessions {
             swept: Mutex::new(Instant::now()),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
+            enabled: AtomicBool::new(true),
             security,
             relay,
         }
@@ -268,6 +271,23 @@ impl Sessions {
         if let Some(name) = self.server.read().expect("server")["name"].as_str() {
             info.name = name.to_owned();
         }
+    }
+
+    /// Whether applications may sign in. Turning it off ends every session.
+    pub(super) fn enable(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+        if !on {
+            self.close_all("Voice was stopped from the panel.");
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Reads again what another connection wrote, now instead of at the next check.
+    pub(super) async fn reread(&self) {
+        self.resync().await;
     }
 
     /// Tells every connected device the server is going, and ends its session.
@@ -1512,27 +1532,24 @@ impl Sessions {
 
     /// Coalesce registration bursts and serialise once for all verified
     /// recipients. Staged sessions are outside all voice rooms.
-    pub(super) async fn presence(&self) {
-        loop {
-            self.changed.notified().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let (members, sessions) = {
-                let entries = self.entries.lock().expect("sessions");
-                let mut users = std::collections::BTreeMap::new();
-                let mut sessions = Vec::new();
-                for (id, e) in entries.iter() {
-                    if e.member.is_none() {
-                        continue;
-                    }
-                    sessions.push(id.clone());
-                    let group = users.entry(e.user).or_insert_with(Vec::new);
-                    group.push(e);
-                }
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                let members: Vec<_> = users
+    /// Everyone online as `presence` describes them, and the sessions told.
+    pub(super) fn present(&self) -> (Vec<Value>, Vec<String>) {
+        let entries = self.entries.lock().expect("sessions");
+        let mut users = std::collections::BTreeMap::new();
+        let mut sessions = Vec::new();
+        for (id, e) in entries.iter() {
+            if e.member.is_none() {
+                continue;
+            }
+            sessions.push(id.clone());
+            let group = users.entry(e.user).or_insert_with(Vec::new);
+            group.push(e);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let members: Vec<_> = users
                     .values()
                     .map(|devices| {
                         let e = devices
@@ -1550,8 +1567,14 @@ impl Sessions {
                         "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
                     })
                     .collect();
-                (members, sessions)
-            };
+        (members, sessions)
+    }
+
+    pub(super) async fn presence(&self) {
+        loop {
+            self.changed.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (members, sessions) = self.present();
             if !sessions.is_empty() {
                 let _ = self.relay.apply(Command::Deliver {
                     session: None,
@@ -1654,7 +1677,7 @@ impl Sessions {
                     keys: &keys,
                     banned: &banned,
                     password_record: password.as_ref().map(|s| s.as_str()),
-                    relay_available: true,
+                    relay_available: self.enabled.load(Ordering::Acquire),
                 },
                 body,
             )

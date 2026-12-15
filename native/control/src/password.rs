@@ -53,6 +53,11 @@ fn parse(stored: &str) -> Option<Record> {
     })
 }
 
+/// Whether two secrets are the same, in time that does not depend on where they differ.
+pub(crate) fn same(left: &[u8], right: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(left, right).is_ok()
+}
+
 /// A new record for a password, at the cost the server (`panel` false) or
 /// the panel uses. Blocks for the length of the derivation.
 pub fn hash(password: &str, panel: bool) -> Result<String, Error> {
