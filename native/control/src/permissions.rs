@@ -48,6 +48,10 @@ pub enum Permission {
 #[derive(Default, Clone, Copy)]
 pub struct Grants(u32);
 impl Grants {
+    /// Every permission, as an Admin or the panel holds them.
+    pub fn all() -> Self {
+        Grants(u32::MAX)
+    }
     pub fn contains(self, key: Permission) -> bool {
         self.0 & (1 << key as u32) != 0
     }

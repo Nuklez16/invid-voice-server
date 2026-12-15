@@ -14,6 +14,8 @@ use std::collections::HashMap;
 pub(super) struct Request {
     pub actor: u64,
     pub actor_name: String,
+    /// From the web panel's signed-in operator: every permission, above every role.
+    pub panel: bool,
     pub record: Value,
     /// Members with a registered session, whose rights are read back.
     pub online: Vec<u64>,
@@ -495,17 +497,80 @@ pub(super) fn apply(
         return Ok(out);
     }
     let id = i64::try_from(request.actor).map_err(failed)?;
-    let access = read_access(tx, id).map_err(failed)?;
-    let actor = Actor {
-        name: &request.actor_name,
-        admin: access.admin(),
-        highest: if access.admin() {
-            u32::MAX
-        } else {
-            access.highest()
-        },
-        server: access.server(),
+    let actor = if request.panel {
+        Actor {
+            name: &request.actor_name,
+            admin: true,
+            highest: u32::MAX,
+            server: crate::permissions::Grants::all(),
+        }
+    } else {
+        let access = read_access(tx, id).map_err(failed)?;
+        Actor {
+            name: &request.actor_name,
+            admin: access.admin(),
+            highest: if access.admin() {
+                u32::MAX
+            } else {
+                access.highest()
+            },
+            server: access.server(),
+        }
     };
+    if request.panel {
+        // What the panel may ask for: the server's structure and its people.
+        match op {
+            "members.inactive" | "members.prune" => {
+                let days = crate::structure::whole(&record["days"], 7, 3650, "Days")?;
+                let before = now() - days * 24 * 3_600_000;
+                let idle = tx
+                    .prepare(
+                        "SELECT id FROM members WHERE left_server_at IS NULL AND COALESCE(left_at,last_seen)<?1
+                        AND id NOT IN (SELECT member_id FROM bans) ORDER BY id",
+                    )
+                    .and_then(|mut s| s.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
+                    .map_err(failed)?;
+                let idle: Vec<i64> = (idle.into_iter())
+                    .filter(|id| !u64::try_from(*id).is_ok_and(|id| request.online.contains(&id)))
+                    .collect();
+                out.reply.insert("count".into(), idle.len().into());
+                if op == "members.inactive" || idle.is_empty() {
+                    return Ok(out);
+                }
+                // As member.leave does for each of them, with one rekey for all.
+                for id in &idle {
+                    for sql in [
+                        "DELETE FROM member_roles WHERE member_id=?1",
+                        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+                        "DELETE FROM devices WHERE user_id=?1",
+                    ] {
+                        tx.execute(sql, [id]).map_err(failed)?;
+                    }
+                    tx.execute(
+                        "UPDATE members SET left_server_at=?1 WHERE id=?2",
+                        params![now(), id],
+                    )
+                    .map_err(failed)?;
+                    out.everyone
+                        .push(json!({"event":"member.forgotten","userId":id}));
+                }
+                audit(
+                    tx,
+                    &actor,
+                    "members.prune",
+                    &format!("{} inactive for {days}+ days", idle.len()),
+                )?;
+                let devices = crate::device::bundles(tx).map_err(failed)?;
+                out.everyone
+                    .push(json!({"event":"devices","devices":devices}));
+                out.rekey = Some(None);
+                return Ok(out);
+            }
+            "member.roles" | "member.admin" | "member.unban" | "channel.permissions" => {}
+            op if crate::structure::handles(op) => {}
+            _ => return Err(("invalid", "Unknown request.".into())),
+        }
+    }
     if crate::files::handles(op) || crate::files::internal(op) {
         crate::files::apply(tx, request, &mut out)?;
         return Ok(out);

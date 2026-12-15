@@ -46,6 +46,7 @@ pub mod lease;
 pub mod log;
 mod messages;
 mod panel;
+mod panel_data;
 pub mod pass;
 pub mod password;
 pub mod permissions;

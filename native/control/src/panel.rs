@@ -41,6 +41,20 @@ fn refuse(status: StatusCode, code: &'static str, message: &str) -> Refusal {
     Refusal(status, code, message.to_owned())
 }
 
+/// A refusal from the service, with the status the 1.0.0 panel gave its code.
+fn refusal(code: &str, message: String) -> Refusal {
+    let (status, code) = match code {
+        "forbidden" => (StatusCode::FORBIDDEN, "forbidden"),
+        "not_found" => (StatusCode::NOT_FOUND, "not_found"),
+        "slow_down" => (StatusCode::TOO_MANY_REQUESTS, "slow_down"),
+        "stale" => (StatusCode::CONFLICT, "stale"),
+        "busy" => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        "unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        _ => (StatusCode::BAD_REQUEST, "invalid"),
+    };
+    Refusal(status, code, message)
+}
+
 fn invalid(message: impl ToString) -> Refusal {
     Refusal(StatusCode::BAD_REQUEST, "invalid", message.to_string())
 }
@@ -574,6 +588,169 @@ impl Panel {
                     ));
                 }
                 Ok(ok(json!({})))
+            }
+            _ => self.manage(&method, path, body).await,
+        }
+    }
+
+    /// Asks the service for a change, as the panel: every permission, above every role.
+    async fn change(
+        &self,
+        op: &str,
+        mut record: Map<String, Value>,
+    ) -> Result<Map<String, Value>, Refusal> {
+        record.insert("op".into(), op.into());
+        self.sessions
+            .panel(Value::Object(record))
+            .await
+            .map_err(|(code, message, _)| refusal(code, message))
+    }
+
+    /// The server's structure and its people: channels, categories, roles, members and bans.
+    async fn manage(
+        &self,
+        method: &Method,
+        path: &str,
+        mut body: Map<String, Value>,
+    ) -> Result<Reply, Refusal> {
+        let parts: Vec<&str> = path.split('/').skip(1).collect();
+        if !parts.iter().all(|part| word(part)) {
+            return Err(refuse(StatusCode::NOT_FOUND, "not_found", "Not found."));
+        }
+        let done = |reply: Map<String, Value>| Ok(ok(Value::Object(reply)));
+        let number = |text: &str| {
+            text.parse::<u64>()
+                .ok()
+                .filter(|_| text.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match (method, parts.as_slice()) {
+            (&Method::GET, ["channels"]) => {
+                let channels = self
+                    .with(|db| crate::panel_data::channels(db).map_err(broken))
+                    .await?;
+                Ok(send(
+                    StatusCode::OK,
+                    &json!({"channels": channels, "bitrates": {"min": 16_000, "default": 64_000, "max": 128_000},
+                        "limits": {"description": 2000, "userLimit": 99}}),
+                ))
+            }
+            (&Method::POST, ["channels"]) => done(self.change("channel.create", body).await?),
+            (&Method::POST, ["channels", "order"]) => {
+                done(self.change("channel.reorder", body).await?)
+            }
+            (&Method::GET | &Method::PUT, ["channels", id, "overrides"]) => {
+                if method == Method::PUT {
+                    body.insert("channelId".into(), (*id).into());
+                    self.change("channel.permissions", body).await?;
+                }
+                let id = (*id).to_owned();
+                let overrides = self
+                    .with(move |db| crate::panel_data::overrides(db, &id).map_err(broken))
+                    .await?;
+                match method == Method::PUT {
+                    true => Ok(ok(json!({"overrides": overrides}))),
+                    false => Ok(send(StatusCode::OK, &json!({"overrides": overrides}))),
+                }
+            }
+            (&Method::PATCH, ["channels", id]) => {
+                body.insert("channelId".into(), (*id).into());
+                done(self.change("channel.update", body).await?)
+            }
+            (&Method::DELETE, ["channels", id]) => {
+                body.insert("channelId".into(), (*id).into());
+                done(self.change("channel.delete", body).await?)
+            }
+            (&Method::GET, ["categories"]) => {
+                let categories = self
+                    .with(|db| crate::panel_data::categories(db).map_err(broken))
+                    .await?;
+                Ok(send(
+                    StatusCode::OK,
+                    &json!({"categories": categories, "icons": crate::structure::ICONS}),
+                ))
+            }
+            (&Method::POST, ["categories"]) => done(self.change("category.create", body).await?),
+            (&Method::PATCH, ["categories", id]) => {
+                body.insert("categoryId".into(), (*id).into());
+                done(self.change("category.update", body).await?)
+            }
+            (&Method::DELETE, ["categories", id]) => {
+                body.insert("categoryId".into(), (*id).into());
+                done(self.change("category.delete", body).await?)
+            }
+            (&Method::GET, ["members"]) => {
+                let (online, _) = self.sessions.present();
+                let members = self
+                    .with(move |db| crate::panel_data::members(db, &online).map_err(broken))
+                    .await?;
+                Ok(send(StatusCode::OK, &json!({"members": members})))
+            }
+            // Removing inactive members: how many a threshold would remove, then removing them.
+            (&Method::GET, ["members", "inactive", days]) if number(days).is_some() => {
+                body.insert("days".into(), number(days).into());
+                let found = self.change("members.inactive", body).await?;
+                Ok(send(StatusCode::OK, &json!({"count": found["count"]})))
+            }
+            (&Method::POST, ["members", "prune"]) => {
+                let removed = self.change("members.prune", body).await?;
+                Ok(ok(json!({"removed": removed["count"]})))
+            }
+            (&Method::POST, ["members", id, action]) if number(id).is_some() => {
+                body.insert("userId".into(), number(id).into());
+                let truthy = |value: Option<&Value>| match value {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+                    Some(Value::String(text)) => !text.is_empty(),
+                    Some(_) => true,
+                };
+                match *action {
+                    "admin" => {
+                        let admin = truthy(body.get("admin"));
+                        body.insert("admin".into(), admin.into());
+                        self.change("member.admin", body).await?;
+                    }
+                    "roles" => {
+                        self.change("member.roles", body).await?;
+                    }
+                    "kick" | "ban" | "mute" | "move" | "timeout" => {
+                        let muted = truthy(body.get("muted"));
+                        body.insert("muted".into(), muted.into());
+                        body.insert("op".into(), format!("member.{action}").into());
+                        (self.sessions.panel_moderate(&Value::Object(body)).await)
+                            .map_err(|(code, message)| refusal(&code, message))?;
+                    }
+                    _ => return Err(refuse(StatusCode::NOT_FOUND, "not_found", "Not found.")),
+                }
+                Ok(ok(json!({})))
+            }
+            (&Method::GET, ["roles"]) => {
+                let roles = self
+                    .with(|db| crate::panel_data::roles(db).map_err(broken))
+                    .await?;
+                Ok(send(
+                    StatusCode::OK,
+                    &json!({"roles": roles, "keys": {"server": crate::panel_data::SERVER_KEYS, "channel": crate::panel_data::CHANNEL_KEYS}}),
+                ))
+            }
+            (&Method::POST, ["roles"]) => done(self.change("role.create", body).await?),
+            (&Method::POST, ["roles", "order"]) => done(self.change("role.reorder", body).await?),
+            (&Method::PATCH, ["roles", id]) => {
+                body.insert("roleId".into(), (*id).into());
+                done(self.change("role.update", body).await?)
+            }
+            (&Method::DELETE, ["roles", id]) => {
+                body.insert("roleId".into(), (*id).into());
+                done(self.change("role.delete", body).await?)
+            }
+            (&Method::GET, ["bans"]) => {
+                let bans = self
+                    .with(|db| crate::panel_data::bans(db).map_err(broken))
+                    .await?;
+                Ok(send(StatusCode::OK, &json!({"bans": bans})))
+            }
+            (&Method::DELETE, ["bans", id]) if number(id).is_some() => {
+                body.insert("userId".into(), number(id).into());
+                done(self.change("member.unban", body).await?)
             }
             _ => Err(refuse(StatusCode::NOT_FOUND, "not_found", "Not found.")),
         }

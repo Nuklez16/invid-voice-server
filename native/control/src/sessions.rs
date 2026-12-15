@@ -750,6 +750,7 @@ impl Sessions {
         crate::admin::Request {
             actor: entry.map_or(0, |e| e.user),
             actor_name: entry.map_or_else(String::new, |e| e.name.clone()),
+            panel: false,
             record,
             online,
             device: entry.map_or_else(String::new, |e| e.device.clone()),
@@ -777,10 +778,35 @@ impl Sessions {
 
     /// A step the server takes for itself, for `session` or for nobody: the
     /// reply's fields, or a refusal with its extra fields.
+    /// A change the signed-in operator asked the web panel for.
+    pub(super) async fn panel(
+        &self,
+        record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        match self.run(None, record.clone(), true).await {
+            // Something else wrote to the database since it was last read
+            // (the panel's own connection, or the command line): read it and ask again.
+            Err(("unavailable", ..)) => {
+                self.resync().await;
+                self.run(None, record, true).await
+            }
+            done => done,
+        }
+    }
+
     pub(super) async fn internal(
         &self,
         session: Option<&str>,
         record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        self.run(session, record, false).await
+    }
+
+    async fn run(
+        &self,
+        session: Option<&str>,
+        record: Value,
+        panel: bool,
     ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
         let busy = || {
             (
@@ -798,7 +824,12 @@ impl Sessions {
                     Default::default(),
                 ));
             }
-            self.request(&entries, session, record)
+            let mut request = self.request(&entries, session, record);
+            if panel {
+                request.panel = true;
+                request.actor_name = crate::panel::ACTOR.to_owned();
+            }
+            request
         };
         let done = self
             .security
@@ -1204,17 +1235,11 @@ impl Sessions {
 
     /// A moderator's request. Returns a refusal to send now; otherwise the
     /// database worker checks permission and rank and the reply follows.
-    fn moderate(
-        self: &Arc<Self>,
-        entries: &HashMap<String, Entry>,
-        id: &str,
+    /// What a kick, ban, mute, time-out or move asks for, and of whom.
+    fn moderation(
         record: &Value,
-    ) -> Option<Value> {
+    ) -> Result<(crate::device::Action, u64), (&'static str, &'static str)> {
         use crate::device::Action;
-        let re = record["id"].clone();
-        let refuse = |code: &str, message: &str| {
-            Some(json!({"re":record["id"],"ok":false,"error":code,"message":message}))
-        };
         // Control characters are dropped, as the 1.0.0 server does.
         let reason = || -> Option<String> {
             let text: String = (record["reason"].as_str().unwrap_or(""))
@@ -1230,24 +1255,96 @@ impl Sessions {
             Some("member.mute") => Some(Action::ServerMute(record["muted"] == true)),
             Some("member.timeout") => match record["minutes"].as_u64() {
                 Some(minutes @ 0..=10_080) => Some(Action::Timeout(minutes as u32)),
-                _ => return refuse("invalid", "A time-out must be between 0 and 10080."),
+                _ => return Err(("invalid", "A time-out must be between 0 and 10080.")),
             },
             _ => match &record["channelId"] {
                 Value::Null => Some(Action::Move(None)),
                 Value::String(channel) => Some(Action::Move(Some(channel.clone()))),
-                _ => return refuse("not_found", "That channel no longer exists."),
+                _ => return Err(("not_found", "That channel no longer exists.")),
             },
         };
-        let Some(action) = action else {
-            return refuse("invalid", "A reason can be up to 200 characters.");
+        let action = action.ok_or(("invalid", "A reason can be up to 200 characters."))?;
+        let target = (record["userId"].as_u64())
+            .ok_or(("not_found", "That person has not connected to this server."))?;
+        Ok((action, target))
+    }
+
+    /// A kick, ban, mute, time-out or move from the web panel.
+    pub(super) async fn panel_moderate(
+        self: &Arc<Self>,
+        record: &Value,
+    ) -> Result<(), (String, String)> {
+        use crate::device::Action;
+        let mut retried = false;
+        let change = loop {
+            let (action, target) = Self::moderation(record)
+                .map_err(|(code, message)| (code.to_owned(), message.to_owned()))?;
+            let online = {
+                let entries = self.entries.lock().expect("sessions");
+                entries
+                    .values()
+                    .any(|e| e.user == target && e.member.is_some())
+            };
+            let request = crate::device::Moderation {
+                actor: 0,
+                actor_name: crate::panel::ACTOR.to_owned(),
+                panel: true,
+                target,
+                action,
+                online,
+            };
+            let busy = || {
+                (
+                    "busy".to_owned(),
+                    "The server is busy. Try again.".to_owned(),
+                )
+            };
+            let done = self.security.database.moderate(request).ok_or_else(busy)?;
+            match done.await {
+                Ok(Ok(change)) => break change,
+                // Something else wrote to the database since it was last read: read it and ask again.
+                Ok(Err((code, _))) if code == "unavailable" && !retried => {
+                    retried = true;
+                    self.resync().await;
+                }
+                Ok(Err((code, message))) => return Err((code.to_owned(), message)),
+                Err(_) => {
+                    return Err((
+                        "unavailable".to_owned(),
+                        "The server could not save that.".to_owned(),
+                    ));
+                }
+            }
         };
-        let Some(target) = record["userId"].as_u64() else {
-            return refuse("not_found", "That person has not connected to this server.");
+        // Text keys are remade without someone kicked or banned.
+        let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+        self.moderated(change);
+        if out {
+            self.rekey(Some(None)).await;
+        }
+        Ok(())
+    }
+
+    fn moderate(
+        self: &Arc<Self>,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Option<Value> {
+        use crate::device::Action;
+        let re = record["id"].clone();
+        let refuse = |code: &str, message: &str| {
+            Some(json!({"re":record["id"],"ok":false,"error":code,"message":message}))
+        };
+        let (action, target) = match Self::moderation(record) {
+            Ok(wanted) => wanted,
+            Err((code, message)) => return refuse(code, message),
         };
         let entry = entries.get(id).expect("current session");
         let request = crate::device::Moderation {
             actor: entry.user,
             actor_name: entry.name.clone(),
+            panel: false,
             target,
             action,
             online: entries

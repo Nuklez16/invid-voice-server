@@ -314,6 +314,8 @@ pub(super) enum Action {
 pub(super) struct Moderation {
     pub actor: u64,
     pub actor_name: String,
+    /// From the web panel: no permission or rank stands in its way.
+    pub panel: bool,
     pub target: u64,
     pub action: Action,
     /// Whether the target has a registered session now.
@@ -360,14 +362,20 @@ impl Moderation {
             (Ok(actor), Ok(target)) => (actor, target),
             _ => return Err(("not_found", UNKNOWN.into())),
         };
-        let access = read_access(&tx, actor).map_err(broken)?;
+        let access = match self.panel {
+            true => None,
+            false => Some(read_access(&tx, actor).map_err(broken)?),
+        };
         let needed = match self.action {
             Action::Kick(_) => Permission::Kick,
             Action::Ban(_) => Permission::Ban,
             Action::ServerMute(_) | Action::Timeout(_) => Permission::Mute,
             Action::Move(_) => Permission::Move,
         };
-        if !access.server().contains(needed) {
+        if access
+            .as_ref()
+            .is_some_and(|access| !access.server().contains(needed))
+        {
             return Err(("forbidden", "You don't have permission to do that.".into()));
         }
         let name: String = tx
@@ -380,10 +388,11 @@ impl Moderation {
         if matches!(self.action, Action::Kick(_) | Action::Move(_)) && !self.online {
             return Err(("not_found", format!("{name} is not connected.")));
         }
-        if matches!(self.action, Action::Ban(_)) && actor == target {
+        if matches!(self.action, Action::Ban(_)) && actor == target && !self.panel {
             return Err(("invalid", "You can't ban yourself.".into()));
         }
-        if !access.admin()
+        if let Some(access) = &access
+            && !access.admin()
             && read_access(&tx, target).map_err(broken)?.highest() >= access.highest()
         {
             return Err((

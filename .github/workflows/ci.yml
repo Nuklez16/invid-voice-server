@@ -38,3 +38,4 @@ jobs:
           node native/control/tests/acme.mjs native/target/debug/invid-voice
           npm run build:panel
           node native/control/tests/panel.mjs native/target/debug/invid-voice
+          node native/control/tests/panel-manage.mjs native/target/debug/invid-voice native/target/debug/examples/peer

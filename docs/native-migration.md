@@ -269,7 +269,9 @@ Let's Encrypt: with `tlsMode` `acme` the service orders a certificate for the do
 
 The web panel is served by the service on `panelHost`:`panelPort` (plain HTTP on the loopback, the client certificate otherwise) from the built files in `panel/dist`. So far: `/api/state`, `/setup`, `/login`, `/logout`, `/overview`, `/voice`, `/restart` (the service starts again in place), `/settings`, `/logs`, `/audit` and `/keys`, with the 1.0.0 messages, cookie, attempt limit and cross-site check. The panel writes through its own database connection and the service reads the change at once. Evidence: `control/tests/panel.mjs`. Differences: the audit entry for a settings change lists the names in alphabetical order; with voice stopped an application's sign-in is refused as `unavailable`.
 
-Outstanding: the panel's channel, category, role, member, ban, emoji, update and service routes; history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
+The panel's channel, category, role, member, ban and inactive-member routes go to the same code a signed-in Admin's requests do, as the panel: every permission, above every role, and not rationed. Connected applications are told of each change as they are of an Admin's. The lists are compared with what the 1.0.0 `Store` reads from the same database. A change made while another program has just written to the database is read again and retried once. Evidence: `control/tests/panel-manage.mjs`.
+
+Outstanding: the panel's category image, emoji, update and service routes; history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
 
 ### Staged service measurement
 

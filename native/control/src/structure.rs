@@ -14,7 +14,7 @@ const ROLES_MAX: i64 = 250;
 const CHANNELS_MAX: i64 = 200;
 const CATEGORIES_MAX: i64 = 50;
 const MEMBER_REFRESH_OVER: usize = 20;
-const ICONS: [&str; 16] = [
+pub(super) const ICONS: [&str; 16] = [
     "folder",
     "sports_esports",
     "emoji_events",
