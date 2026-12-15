@@ -88,6 +88,16 @@ const SEAT: Duration = Duration::from_secs(120);
 const CHANGES: f64 = 10.0;
 const QUALITY: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(10 * 60);
+
+/// How often housekeeping runs. A build for testing may shorten it.
+fn sweep_every() -> Duration {
+    let asked = cfg!(debug_assertions)
+        .then(|| std::env::var("INVID_VOICE_SWEEP_MS").ok())
+        .flatten();
+    asked
+        .and_then(|ms| ms.parse().ok())
+        .map_or(SWEEP, Duration::from_millis)
+}
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// How long a device has to answer a request for a text epoch, and how
@@ -1595,7 +1605,7 @@ impl Sessions {
             // Now and then: attachments nobody sent and threads gone quiet.
             let sweep = {
                 let mut swept = self.swept.lock().expect("sweep");
-                let due = swept.elapsed() >= SWEEP;
+                let due = swept.elapsed() >= sweep_every();
                 if due {
                     *swept = Instant::now();
                 }

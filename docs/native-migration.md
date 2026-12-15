@@ -244,7 +244,9 @@ Channel and category changes are rationed for each person (ten at once, one more
 
 Evidence: unit tests for the group manager (agreement, departure, two stalls), emoji and mention parsing; `control/tests/voice.mjs` drives five devices through a channel's text group and then each request and refusal above, a thread with its own group, a newcomer expiring the group, the anti-spam time-out and the change ration. The desktop probes still pass against this server. The test peer uses placeholder bytes for MLS and ciphertext; no native client sends text yet.
 
-Still outstanding: the history device, and the `limits` the 1.0.0 `hello` carries (`emojis` are now sent at registration).
+The `limits` the 1.0.0 `hello` carried (message length, bitrates, file and attachment sizes, mentions, pins, devices) are sent as a `limits` record at registration, beside `emojis`. The periodic sweep also removes devices unseen for 90 days with their wraps, tells everyone and asks for new text epochs; a connected device counts as seen. Evidence: `control/tests/panel-manage.mjs`.
+
+Still outstanding: the history device.
 
 ### Files and attachments
 

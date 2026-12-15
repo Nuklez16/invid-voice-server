@@ -11,6 +11,7 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Store } from "../../../src/store.ts";
@@ -42,7 +43,8 @@ try {
   cli("set", "panelPort", String(panelPort));
   const code = cli("setup-code");
   const log = [];
-  child = spawn(program, ["--data", data, "--keys", issuer.keysFile], { stdio: ["ignore", "pipe", "inherit"] });
+  // Housekeeping every second here, not every ten minutes (a build for testing reads this).
+  child = spawn(program, ["--data", data, "--keys", issuer.keysFile], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, INVID_VOICE_SWEEP_MS: "1000" } });
   createInterface({ input: child.stdout }).on("line", line => log.push(line));
   for (const end = Date.now() + 15000; !log.some(line => line.includes("Web panel: ")); await sleep(50)) assert(Date.now() < end, log.join("\n"));
   const cert = readFileSync(join(data, "tls/self-signed.crt"), "utf8");
@@ -98,6 +100,10 @@ try {
           seen.push(JSON.parse(result.value));
         }
       },
+      /** Drops what was already read and matches, so a later wait sees only what comes after. */
+      forget(matches) {
+        for (let at = seen.length; at--;) if (matches(seen[at])) seen.splice(at, 1);
+      },
       async ask(record) {
         const id = ++n;
         client.send({ id, ...record });
@@ -109,13 +115,18 @@ try {
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     client.channels = (await client.next(r => r.event === "channels")).channels;
+    client.limits = (await client.next(r => r.event === "limits")).limits;
     client.emojis = (await client.next(r => r.event === "emojis")).emojis;
+    client.deviceId = device.deviceId;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
   }
   const ana = await connect(1, "ana");
   const ben = await connect(2, "ben");
   const lobby = ana.channels[0].id;
+  // What the server accepts, as the 1.0.0 hello carried it.
+  assert.deepEqual(ana.limits, { message: 2000, bitrate: { min: 16000, default: 64000, max: 128000 }, file: { maxBytes: 100 * 1048576, enabled: true },
+    attachments: { image: 10 * 1048576, video: 50 * 1048576, audio: 20 * 1048576 }, mentions: { users: 20, roles: 5, total: 10 }, pins: 50, devices: 5 });
   assert.equal((await ben.ask({ op: "channel.join", channelId: lobby })).ok, true);
 
   // Channels and categories, as the panel's pages make them.
@@ -256,6 +267,20 @@ try {
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
   await good("DELETE", `/categories/${made.id}`);
   refused(await api("GET", "/channels/a.b/overrides"), 404, "not_found", "Not found.");
+
+  // A device nobody has used for 90 days is removed; one connected now is not, however old its record.
+  ana.forget(r => r.event === "devices");
+  const direct = new DatabaseSync(join(data, "voice.db"));
+  direct.exec("PRAGMA busy_timeout=5000");
+  direct.prepare("INSERT INTO devices (device_id,user_id,bundle,created_at,last_seen) VALUES ('unused',1,?,1,1)").run(JSON.stringify({ deviceId: "unused" }));
+  direct.prepare("UPDATE devices SET last_seen=?").run(Date.now() - 91 * 24 * 3600_000);
+  direct.close();
+  const left = (await ana.next(r => r.event === "devices", 15000)).devices.map(d => d.deviceId);
+  assert(left.includes(ana.deviceId) && !left.includes("unused"), `after the sweep: ${left}`);
+  const after = new DatabaseSync(join(data, "voice.db"), { readOnly: true });
+  assert(after.prepare("SELECT last_seen FROM devices WHERE device_id=?").get(ana.deviceId).last_seen > Date.now() - 60_000);
+  assert.equal(after.prepare("SELECT count(*) AS n FROM devices WHERE device_id='unused'").get().n, 0);
+  after.close();
 
   const audit = (await good("GET", "/audit")).entries.map(e => `${e.actor}|${e.action}`);
   for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {

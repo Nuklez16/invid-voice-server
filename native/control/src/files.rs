@@ -426,9 +426,80 @@ fn download(
     Ok(())
 }
 
-/// Housekeeping: attachments nobody sent, and threads gone quiet.
-fn sweep(tx: &Transaction<'_>, out: &mut Applied) -> Result<(), Refused> {
+/// What a client may send, as the 1.0.0 `hello` carried it: sizes in bytes,
+/// zero where a kind of upload is turned off.
+pub(crate) fn limits(tx: &Transaction<'_>) -> Result<Value, Refused> {
+    let size = |key: &str, default: f64| {
+        megabytes(tx, key, default).map(|bytes| {
+            if bytes.is_finite() {
+                bytes.max(0.0)
+            } else {
+                0.0
+            }
+        })
+    };
+    let file = size("maxFileMb", 100.0)?;
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key='spamMentions'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    let mentions = stored.map_or(Some(10.0), |text| match text.trim() {
+        "" => Some(0.0),
+        text => text.parse::<f64>().ok(),
+    });
+    let mentions = mentions
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(0.0);
+    Ok(json!({
+        "message": 2000,
+        "bitrate": {"min": 16_000, "default": 64_000, "max": 128_000},
+        "file": {"maxBytes": file, "enabled": file > 0.0},
+        "attachments": {"image": size("maxImageMb", 10.0)?, "video": size("maxVideoMb", 50.0)?, "audio": size("maxAudioMb", 20.0)?},
+        "mentions": {"users": 20, "roles": 5, "total": mentions},
+        "pins": 50,
+        "devices": 5,
+    }))
+}
+
+/// A device unseen for this long is removed; one connected now counts as seen.
+const DEVICE_EXPIRY: i64 = 90 * 24 * 60 * 60_000;
+
+/// Housekeeping: attachments nobody sent, threads gone quiet, and devices
+/// nobody has used for 90 days.
+fn sweep(
+    tx: &Transaction<'_>,
+    connected: &[(String, u64)],
+    out: &mut Applied,
+) -> Result<(), Refused> {
     let at = now();
+    for (device, _) in connected {
+        tx.prepare_cached("UPDATE devices SET last_seen=?1 WHERE device_id=?2")
+            .and_then(|mut s| s.execute(params![at, device]))
+            .map_err(failed)?;
+    }
+    let stale: Vec<String> = tx
+        .prepare_cached("DELETE FROM devices WHERE last_seen<?1 RETURNING device_id")
+        .and_then(|mut s| s.query_map([at - DEVICE_EXPIRY], |r| r.get(0))?.collect())
+        .map_err(failed)?;
+    if !stale.is_empty() {
+        for device in &stale {
+            tx.execute("DELETE FROM epoch_wraps WHERE device_id=?1", [device])
+                .map_err(failed)?;
+        }
+        let devices = crate::device::bundles(tx).map_err(failed)?;
+        out.everyone
+            .push(json!({"event":"devices","devices":devices}));
+        // Every channel with text keys gets an epoch they cannot read.
+        out.rekey = Some(None);
+        crate::log::info(
+            "e2ee",
+            format!("Removed {} device(s) unseen for 90 days", stale.len()),
+        );
+    }
     let unsent: Vec<String> = tx
         .prepare_cached(
             "DELETE FROM attachments WHERE message_id IS NULL AND created_at<?1 RETURNING id",
@@ -454,7 +525,7 @@ pub(super) fn apply(
     let record = &request.record;
     let op = record["op"].as_str().unwrap_or("");
     if op == "sweep" {
-        return sweep(tx, out);
+        return sweep(tx, &request.devices, out);
     }
     let id = i64::try_from(request.actor).map_err(failed)?;
     let mut me = Me {
