@@ -37,7 +37,9 @@ function Invoke-Installer([string]$script, [string]$options, [string]$label) {
   $attempt = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
     -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" $options" -PassThru `
     -RedirectStandardError (Join-Path $root "$label.err") -RedirectStandardOutput (Join-Path $root "$label.log")
+  $null = $attempt.Handle
   if (!$attempt.WaitForExit(300000)) { throw "$label installer did not exit." }
+  $attempt.WaitForExit()
   return $attempt.ExitCode
 }
 function Get-FixtureDigest {
@@ -78,7 +80,12 @@ function Assert-Data {
 
 Expand-Archive -LiteralPath $BridgeZip -DestinationPath $root
 $bridge = Join-Path $root 'invid-voice-server-1.0.0-win-x64\install.ps1'
-if ((Invoke-Installer $bridge "-Mode $Mode -User $account" 'bridge') -ne 0) { throw 'Bridge installer failed.' }
+$bridgeExit = Invoke-Installer $bridge "-Mode $Mode -User $account" 'bridge'
+if ($null -eq $bridgeExit -or $bridgeExit -ne 0) {
+  Get-Content -LiteralPath (Join-Path $root 'bridge.log'), (Join-Path $root 'bridge.err') |
+    Where-Object { $_ -notmatch 'Setup code' } | Write-Output
+  throw "Bridge installer failed (exit $bridgeExit)."
+}
 Assert-Running '1.0.0'
 $digest = Get-FixtureDigest seed
 $fingerprint = (Get-FileHash -LiteralPath $cert).Hash
@@ -165,6 +172,7 @@ if ($Mode -eq 'Service') {
 $setupPath = (Resolve-Path -LiteralPath $Setup).Path
 function Invoke-Setup {
   $attempt = Start-Process -FilePath $setupPath -ArgumentList '/S' -PassThru
+  $null = $attempt.Handle
   if (!$attempt.WaitForExit(300000)) { throw 'Silent setup did not exit.' }
   return $attempt.ExitCode
 }
