@@ -39,6 +39,8 @@ pub(super) struct Security {
 }
 
 struct Entry {
+    /// The connection's measured round trip, in milliseconds.
+    ping: Option<u64>,
     /// A digest of the session token, which opens file transfers over HTTPS.
     token: [u8; 32],
     user: u64,
@@ -78,6 +80,7 @@ const SEAT: Duration = Duration::from_secs(120);
 /// Pokes one person may send in a window, to anyone.
 /// Channel and category changes one person may make at once; one more each second.
 const CHANGES: f64 = 10.0;
+const QUALITY: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(10 * 60);
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
@@ -110,6 +113,8 @@ struct Voice {
     strikes: HashMap<String, (u32, Instant)>,
     /// When each leader reported a bad key package, by device.
     rejects: HashMap<String, Vec<Instant>>,
+    /// When connection quality was last compared, and what was last sent.
+    quality: (Option<Instant>, String),
     /// What each person has left to spend on channel and category changes.
     budgets: HashMap<u64, (f64, Instant)>,
     /// The groups that protect each channel's text.
@@ -889,8 +894,41 @@ impl Sessions {
             (main.member.as_ref()).is_some_and(|m| m.roles.iter().any(|role| role == "admin"));
         json!({"re":re,"ok":true,"info":{"id":main.user,"username":main.name,"admin":admin,
             "channelId":main.channel,"connectedMs":since(list.iter().map(|e| e.opened).min()),
-            "idleMs":since(list.iter().map(|e| active(e)).max()),"ping":null,"stats":stats,
+            "idleMs":since(list.iter().map(|e| active(e)).max()),"ping":main.ping,"stats":stats,
             "devices":list.len()}})
+    }
+
+    /// How good each person's connection is: the round trip of the device
+    /// in voice, or else the one used most recently, and its packet loss
+    /// while in a channel.
+    fn quality(entries: &HashMap<String, Entry>) -> Value {
+        let now = Instant::now();
+        let mut users: std::collections::BTreeMap<u64, Vec<&Entry>> = Default::default();
+        for entry in entries.values().filter(|e| e.member.is_some()) {
+            users.entry(entry.user).or_default().push(entry);
+        }
+        let members: Vec<Value> = (users.into_iter())
+            .map(|(id, list)| {
+                let main = (list.iter().find(|e| e.channel.is_some()))
+                    .or_else(|| {
+                        list.iter()
+                            .max_by_key(|e| e.status.active.unwrap_or(e.opened))
+                    })
+                    .expect("nonempty");
+                let recent =
+                    |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(15);
+                let loss = (main.stats.as_ref())
+                    .filter(|(at, _)| main.channel.is_some() && recent(at))
+                    .map(|(_, stats)| {
+                        let worst = |a: &Value, b: &Value| {
+                            a.as_f64().unwrap_or(0.0).max(b.as_f64().unwrap_or(0.0))
+                        };
+                        (worst(&stats["lossSent"], &stats["lossReceived"]) * 10.0).round() / 10.0
+                    });
+                json!({"id":id,"ping":main.ping,"loss":loss})
+            })
+            .collect();
+        json!({"event":"quality","members":members})
     }
 
     /// Bring every session into line with a recorded change: what each may
@@ -1576,6 +1614,7 @@ impl Sessions {
         entries.insert(
             lease.session().to_owned(),
             Entry {
+                ping: None,
                 token: digest(token.as_bytes()),
                 user,
                 name,
@@ -1611,6 +1650,29 @@ impl Sessions {
         let mut entries = self.entries.lock().expect("sessions");
         entries.retain(|_, e| e.deadline.is_none_or(|d| d > now));
         let mut voice = self.voice.lock().expect("voice");
+        // Everyone is told how good each other's connection is, when it changes.
+        if voice
+            .quality
+            .0
+            .is_none_or(|at| now.saturating_duration_since(at) >= QUALITY)
+        {
+            let record = Self::quality(&entries);
+            let key = record.to_string();
+            voice.quality.0 = Some(now);
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if key != voice.quality.1 && !sessions.is_empty() {
+                voice.quality.1 = key;
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
         voice.seats.retain(|_, (_, until)| *until > now);
         voice
             .strikes
@@ -1747,6 +1809,8 @@ impl Sessions {
             registered.saving = false;
             registered.deadline = None;
             registered.challenge.clear();
+            let quality = Self::quality(&entries);
+            self.tell(id, quality);
             // One more reader for the text groups of the channels it can see.
             self.refresh(&mut entries);
             return;
@@ -1764,6 +1828,18 @@ impl Sessions {
         };
         if entry.deadline.is_some_and(|d| d <= Instant::now()) {
             entries.remove(id);
+            return;
+        }
+        // The relay's own measure of the connection, every couple of seconds.
+        if event["event"] == "stats" {
+            entry.ping = event["record"]["ping"].as_u64();
+            if entry.member.is_some() && entry.channel.is_some() {
+                let (sent, lost) = (&event["record"]["sent"], &event["record"]["lost"]);
+                self.tell(
+                    id,
+                    json!({"event":"transport.stats","sent":sent,"lost":lost}),
+                );
+            }
             return;
         }
         if event["event"] == "record"

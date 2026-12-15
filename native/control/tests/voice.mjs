@@ -394,7 +394,7 @@ try {
   assert.equal((await ben.ask({ op: "member.info", userId: 99 })).error, "not_found");
   assert.equal((await phone.ask({ op: "stats.report", bytesSent: 1200.4, rateSent: -5, lossSent: 250, voiceBitrate: 64000 })).ok, true);
   const info = (await ben.ask({ op: "member.info", userId: 1 })).info;
-  assert.deepEqual([info.id, info.username, info.admin, info.channelId, info.ping], [1, "ana", true, lobby.id, null]);
+  assert.deepEqual([info.id, info.username, info.admin, info.channelId, Number.isInteger(info.ping)], [1, "ana", true, lobby.id, true]);
   assert.deepEqual([info.stats.bytesSent, info.stats.rateSent, info.stats.lossSent, info.stats.voiceBitrate], [1200, 0, 100, 64000]);
   assert(info.devices >= 1 && info.connectedMs >= info.idleMs && info.idleMs >= 0);
   assert.equal((await phone.ask({ op: "member.info", userId: 2 })).info.stats, null);
@@ -718,6 +718,12 @@ try {
   assert.equal((await http("GET", media, { token: back.token })).status, 404);
   for (let i = 0; i < 40 && stored(attached.attachment.id); i += 1) await sleep(50);
   assert(!stored(attached.attachment.id));
+  // Everyone learns how good each connection is: the relay's round trip, and loss reported from inside a channel.
+  const measured = await ben.next(r => r.event === "quality" && r.members.every(m => Number.isInteger(m.ping)), 12000);
+  assert.deepEqual(measured.members.map(m => [m.id, m.loss]), measured.members.map(m => [m.id, null]));
+  assert(measured.members.some(m => m.id === 2) && measured.members.every(m => m.ping < 1000), JSON.stringify(measured));
+  assert.equal(typeof (await ben.ask({ op: "member.info", userId: 1 })).info.ping, "number");
+
   // Channel changes are rationed for each person, allowed or not.
   const hurried = [];
   for (let i = 0; i < 12; i += 1) hurried.push((await back.ask({ op: "channel.create", name: "Flood" }, true)).error);

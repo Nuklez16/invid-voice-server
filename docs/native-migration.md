@@ -232,7 +232,7 @@ Channels with text keys are owed a new epoch after a ban, a kick, a device remov
 
 Evidence: `control/tests/voice.mjs` and a unit test for commit parsing and the signed bytes.
 
-Still outstanding: the history device's own shares (it is told of and asked for, but this server does not yet open its wraps to share them with newcomers), and removing devices unseen for 90 days; category icon upload (panel); `ping` in `member.info` is null (the relay does not report a round trip yet); the `timeoutUntil` and `retryAfter` fields on a timed-out poke's refusal. An external database change still revokes every session, by design, until this service is the only writer.
+Still outstanding: the history device's own shares (it is told of and asked for, but this server does not yet open its wraps to share them with newcomers), and removing devices unseen for 90 days; category icon upload (panel); the `timeoutUntil` and `retryAfter` fields on a timed-out poke's refusal. An external database change still revokes every session, by design, until this service is the only writer.
 
 ### Text chat
 
@@ -253,6 +253,10 @@ Still outstanding: the history device, and the `emojis` and `limits` the 1.0.0 `
 Evidence: `control/tests/voice.mjs` uploads, lists, fetches and deletes a file with and without a sealed record, sends and fetches an attachment whole, by ranges and by `HEAD`, checks each refusal and status code, that another member cannot claim an attachment, and that stored bytes go when the record does. Unit tests cover file names and percent-coding.
 
 Still outstanding: adding and removing custom emoji and category icons (panel work); an upload that is cut short or overruns is handled but not yet exercised by a test; at most 64 HTTPS connections are served at once, transfers included; the sweep does not run while nobody is connected.
+
+### Connection quality
+
+The relay's two-second measurements reach the control plane: each session's round trip is kept, `member.info` reports it, and a session in a voice channel is sent `transport.stats` with packets sent and lost. Every five seconds, when anything changed, everyone is sent `quality` with each person's round trip and, while they are in a channel and reporting, their packet loss; a device is sent it on registering. Evidence: `control/tests/voice.mjs`.
 
 ### Staged service measurement
 
