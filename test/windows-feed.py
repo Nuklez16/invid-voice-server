@@ -34,11 +34,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
+        Path(marker).touch()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-        Path(marker).touch()
 
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
