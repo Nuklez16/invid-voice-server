@@ -131,6 +131,9 @@ try {
     };
     client.send({ cert, port: grant.port, ticket: grant.ticket });
     const hello = await client.next(r => r.event === "hello");
+    assert.deepEqual(hello.channels, [], `${name}: hello channels before device proof`);
+    assert.deepEqual(hello.members, [], `${name}: hello members before device proof`);
+    assert.deepEqual(hello.devices, [], `${name}: hello devices before device proof`);
     client.hello = hello;
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });

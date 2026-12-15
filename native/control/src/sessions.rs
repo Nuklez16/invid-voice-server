@@ -2286,8 +2286,11 @@ impl Sessions {
         }
         match event["event"].as_str() {
             Some("joined") if !entry.joined => {
+                // The 1.0 client enumerates these protocol 2 lists before proof.
+                // Only registration may populate them.
                 let hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
                     "server":*self.server.read().expect("server"),"features":[],
+                    "channels":[],"members":[],"devices":[],
                     "me":{"id":entry.user,"username":entry.name,"avatar":entry.avatar}});
                 if self
                     .relay
