@@ -66,8 +66,9 @@ fn listen(port: u16) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// Completes when the service is asked to stop: Ctrl+C, a terminate signal,
-/// or the tray that started it closing its end of standard input.
+/// Completes when the service is asked to stop: Ctrl+C, a terminate signal
+/// (or on Windows Ctrl+Break, the console closing or shutdown), or the tray
+/// that started it closing its end of standard input.
 async fn stopped() {
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -83,7 +84,23 @@ async fn stopped() {
                 Err(_) => std::future::pending::<()>().await,
             }
         }
-        #[cfg(not(unix))]
+        // WinSW stops the service with Ctrl+C (above); a console closing, a
+        // sign-out or a shutdown ends it the same way.
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+            let (Ok(mut brk), Ok(mut close), Ok(mut shutdown)) =
+                (ctrl_break(), ctrl_close(), ctrl_shutdown())
+            else {
+                return std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
+                _ = shutdown.recv() => {}
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         std::future::pending::<()>().await
     };
     let tray = async {

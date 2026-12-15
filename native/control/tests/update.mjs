@@ -85,6 +85,11 @@ try {
   try { linkSync(program, join(prefix, "invid-voice")); } catch { copyFileSync(program, join(prefix, "invid-voice")); }
   assert.deepEqual(await run("update", "check"), { code: 0, out: `Version ${next} is available (this is ${current}).`, err: "" });
   assert.equal((await run("update")).code, 2);
+  // The Windows side's commands refuse what is wrong, and change nothing here.
+  assert.deepEqual(await run("update", "finish", "--target", "1.1", "--result", "ok"), { code: 1, out: "", err: "Usage: invid-voice update finish --target <version> --result ok|failed" });
+  assert.deepEqual(await run("update", "finish", "--target", next, "--result", "maybe"), { code: 1, out: "", err: "Usage: invid-voice update finish --target <version> --result ok|failed" });
+  assert.deepEqual(await run("service", "mode", "tray", "--user", "nobody"), { code: 1, out: "", err: "On Linux the installer sets up the systemd unit; \"service mode\" is for Windows." });
+  assert(!existsSync(join(data, "update-status.json")));
 
   // With automatic updates off, a newer version is reported and left alone.
   writeFileSync(join(data, "update-request.json"), JSON.stringify({ auto: false, check: Date.now(), install: 0 }));

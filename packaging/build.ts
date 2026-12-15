@@ -1,15 +1,16 @@
 import { checkLinuxBinary } from "./compatibility.ts";
-import { nativeServer, relayBinary } from "./relay.ts";
+import { nativeServer, nativeVersion, windowsServer } from "./relay.ts";
 // Builds the two release packages into dist/:
 //   invid-voice-server-<version>-linux-x64.tar.gz   Debian 12/13
 //   invid-voice-server-<version>-win-x64.zip        Windows 10/11, Server 2019+
 //   invid-voice-server-<version>-win-x64-setup.exe  the same, as a setup wizard
-// The Linux package is the native server: one program (native/control's
-// invid-voice, with the relay inside it), the built panel and an installer
-// script. The Windows package still holds the Node runtime, invid-relay and
-// this app with its production dependencies. The setup wizard
-// (packaging/windows/setup/setup.nsi) runs that script; it needs NSIS's
-// makensis (Debian: apt install nsis) and is skipped, with a warning, without it.
+// Both are the native server: one program (native/control's invid-voice,
+// with the relay inside it), the built panel and the installer scripts; no
+// Node runtime. The Windows package adds the service wrapper (WinSW) and the
+// tray icon. The setup wizard (packaging/windows/setup/setup.nsi) runs
+// install.ps1; it needs NSIS's makensis (Debian: apt install nsis) and is
+// skipped, with a warning, without it. Building the Windows program off
+// Windows needs MinGW-w64 (see windowsServer in relay.ts).
 //
 //   npm run package            both
 //   npm run package -- linux   one
@@ -21,42 +22,11 @@ import { download, root } from "./fetch.ts";
 import { writeTrayIcons } from "./icons.ts";
 import { zip, type Entry } from "./zip.ts";
 
-const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const dist = join(root, "dist");
 const wanted = process.argv.slice(2).filter((name) => name === "linux" || name === "win");
 const targets = wanted.length ? wanted : ["linux", "win"];
 
 if (!existsSync(join(root, "panel", "dist", "index.html"))) throw new Error("Build the panel first: npm run build:panel");
-
-/** The app as it is installed: sources, built panel, production dependencies. */
-function stageApp(to: string): void {
-  mkdirSync(to, { recursive: true });
-  for (const name of ["package.json", "package-lock.json", "src", "keys"]) cpSync(join(root, name), join(to, name), { recursive: true });
-  cpSync(join(root, "panel", "dist"), join(to, "panel", "dist"), { recursive: true });
-  execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: to, stdio: "inherit", shell: process.platform === "win32" });
-  stubOptionalPackages(join(to, "node_modules"));
-}
-
-/**
- * Packages that shipped dependencies try to load but that are not bundled:
- * ws (bufferutil, utf-8-validate) and debug (supports-color), each in a
- * try/catch. Without a copy here Node keeps looking in every parent folder up
- * to C:\node_modules, which any user on Windows can create, and would run what
- * it finds there in the server (as SYSTEM). These stubs end the search. Found by
- * scanning the staged tree for requires of packages it does not contain; the
- * rest were tests, benchmarks and lint configs, which nothing loads.
- */
-const OPTIONAL_STUBS = ["bufferutil", "utf-8-validate", "supports-color"];
-
-function stubOptionalPackages(modules: string): void {
-  for (const name of OPTIONAL_STUBS) {
-    const dir = join(modules, name);
-    if (existsSync(dir)) continue; // really bundled
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name, version: "0.0.0-not-bundled", private: true, main: "index.js" }, null, 2)}\n`);
-    writeFileSync(join(dir, "index.js"), `// Not bundled with Invid Voice Server; see packaging/build.ts.\nthrow new Error("${name} is not bundled");\n`);
-  }
-}
 
 function files(dir: string, base = dir): Entry[] {
   return readdirSync(dir).sort().flatMap((name) => {
@@ -66,7 +36,7 @@ function files(dir: string, base = dir): Entry[] {
 }
 
 /** Setup.exe around the staged Windows package, when makensis is there. */
-function buildSetup(stage: string, out: string): void {
+function buildSetup(stage: string, out: string, built: string): void {
   try {
     execFileSync("makensis", ["-VERSION"], { stdio: "ignore" });
   } catch {
@@ -76,7 +46,7 @@ function buildSetup(stage: string, out: string): void {
   const setup = join(root, "packaging", "windows", "setup");
   execFileSync("makensis", [
     "-V2", "-INPUTCHARSET", "UTF8",
-    `-DVERSION=${version}`, `-DPACKAGE_DIR=${stage}`, `-DSETUP_DIR=${setup}`, `-DOUTFILE=${out}`,
+    `-DVERSION=${built}`, `-DFILEVERSION=${built.split("-")[0]}.0`, `-DPACKAGE_DIR=${stage}`, `-DSETUP_DIR=${setup}`, `-DOUTFILE=${out}`,
     join(setup, "setup.nsi"),
   ], { stdio: "inherit" });
   console.log(`dist/${relative(dist, out)}`);
@@ -85,8 +55,6 @@ function buildSetup(stage: string, out: string): void {
 // Other versions' packages in dist/ are left alone.
 mkdirSync(dist, { recursive: true });
 rmSync(join(dist, "stage"), { recursive: true, force: true });
-const app = join(dist, "stage", "app");
-if (targets.includes("win")) stageApp(app);
 
 if (targets.includes("linux")) {
   const program = nativeServer();
@@ -111,12 +79,18 @@ if (targets.includes("linux")) {
 }
 
 if (targets.includes("win")) {
-  const name = `invid-voice-server-${version}-win-x64`;
+  const program = windowsServer();
+  // The package is the version the program says it is: install.ps1 and the
+  // updater both compare the two. Off Windows it cannot be run, so it is read
+  // from where the program takes it.
+  const built = process.platform === "win32"
+    ? execFileSync(program, ["--version"], { encoding: "utf8" }).trim()
+    : nativeVersion();
+  const name = `invid-voice-server-${built}-win-x64`;
   const stage = join(dist, "stage", name);
-  cpSync(app, join(stage, "app"), { recursive: true });
-  mkdirSync(join(stage, "app", "bin"), { recursive: true });
-  writeFileSync(join(stage, "app", "bin", "invid-relay.exe"), relayBinary("win"));
-  writeFileSync(join(stage, "node.exe"), await download("node-win-x64"));
+  mkdirSync(stage, { recursive: true });
+  cpSync(program, join(stage, "invid-voice.exe"));
+  cpSync(join(root, "panel", "dist"), join(stage, "panel", "dist"), { recursive: true });
   writeFileSync(join(stage, "invid-voice-service.exe"), await download("winsw-win-x64"));
   for (const script of ["install.ps1", "folder.ps1", "uninstall.ps1", "update.ps1", "invid-voice.cmd", "invid-voice-service.xml"]) {
     cpSync(join(root, "packaging", "windows", script), join(stage, script));
@@ -124,10 +98,10 @@ if (targets.includes("win")) {
   // The tray icon: its script and its icons, drawn from the panel's logo.
   cpSync(join(root, "packaging", "windows", "tray", "tray.ps1"), join(stage, "tray", "tray.ps1"));
   writeTrayIcons(join(root, "panel", "src", "logo.svg"), join(stage, "tray"));
-  writeFileSync(join(stage, "VERSION"), `${version}\r\n`);
+  writeFileSync(join(stage, "VERSION"), `${built}\r\n`);
   writeFileSync(join(dist, `${name}.zip`), zip(files(stage).map((entry) => ({ ...entry, name: `${name}/${entry.name}` }))));
   console.log(`dist/${name}.zip`);
-  buildSetup(stage, join(dist, `${name}-setup.exe`));
+  buildSetup(stage, join(dist, `${name}-setup.exe`), built);
 }
 
 rmSync(join(dist, "stage"), { recursive: true, force: true });

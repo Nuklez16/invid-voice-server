@@ -19,6 +19,12 @@
 # Like install.sh, it checks everything it can before it stops the running
 # server, stages the new files beside the old ones, and puts the old ones back
 # with their original mode if anything after the stop fails.
+#
+# This is the native server (invid-voice.exe, no Node runtime). It installs on
+# a machine without a server, over 1.0.0, or over a later native release;
+# never over anything older, and never as a downgrade (invid-voice upgrade
+# version). The data in %ProgramData%\InvidVoice is kept, checked first
+# (invid-voice upgrade data) and backed up.
 #Requires -RunAsAdministrator
 param(
   [ValidateSet('Service', 'Tray')][string]$Mode,
@@ -59,7 +65,10 @@ $service = 'InvidVoiceServer'
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $runValue = 'InvidVoiceServerTray'
 $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Invid Voice Server.lnk'
-$items = @('app', 'node.exe', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'folder.ps1', 'uninstall.ps1', 'update.ps1', 'VERSION')
+$items = @('invid-voice.exe', 'panel', 'tray', 'invid-voice.cmd', 'invid-voice-service.exe', 'invid-voice-service.xml', 'folder.ps1', 'uninstall.ps1', 'update.ps1', 'VERSION')
+$exe = 'invid-voice.exe'
+# 1.0.0's program rules: removed once this install has succeeded.
+$oldProgramRules = @('Invid Voice Server (program, node.exe)', 'Invid Voice Server (program, invid-relay.exe)')
 
 # --- Checks, before anything is stopped ---------------------------------------
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This package is for 64-bit Windows.' }
@@ -70,13 +79,13 @@ foreach ($item in $items) {
 }
 # (In Windows PowerShell 5.1 a native program's stderr, redirected, is an error record, hence the try.)
 try {
-  $packageVersion = (& (Join-Path $here 'node.exe') (Join-Path $here 'app\src\main.ts') --version 2>&1 | Out-String).Trim()
+  $packageVersion = (& (Join-Path $here $exe) --version 2>&1 | Out-String).Trim()
   $versionExit = $LASTEXITCODE
 } catch {
   $packageVersion = $_.Exception.Message
   $versionExit = 1
 }
-if ($versionExit -ne 0) { throw "The bundled Node runtime does not run on this machine, so nothing was changed: $packageVersion" }
+if ($versionExit -ne 0) { throw "The server program does not run on this machine, so nothing was changed: $packageVersion" }
 
 # What was installed before, to keep its mode and account.
 $previous = $null
@@ -84,17 +93,20 @@ $modeFile = Join-Path $prefix 'run-mode.json'
 if (Test-Path -LiteralPath $modeFile) {
   try { $previous = (Get-Content -LiteralPath $modeFile -Raw -Encoding UTF8) | ConvertFrom-Json } catch { $previous = $null }
 }
-$updating = (Test-Path -LiteralPath (Join-Path $prefix 'node.exe')) -or [bool](Get-Service -Name $service -ErrorAction SilentlyContinue)
+# 1.0.0 ran on the bundled Node runtime (node.exe); a native release is invid-voice.exe.
+$fromNode = Test-Path -LiteralPath (Join-Path $prefix 'node.exe')
+$updating = $fromNode -or (Test-Path -LiteralPath (Join-Path $prefix $exe)) -or [bool](Get-Service -Name $service -ErrorAction SilentlyContinue)
 
-$preflight = Join-Path $here 'app\src\upgrade.ts'
+$preflight = Join-Path $here $exe
 $targetVersion = (Get-Content -LiteralPath (Join-Path $here 'VERSION') -Raw).Trim()
 if ($targetVersion -ne $packageVersion) { throw 'The package version does not match VERSION.' }
 if ($updating) {
-  $installedVersion = (Get-Content -LiteralPath (Join-Path $prefix 'VERSION') -Raw).Trim()
+  $installedVersion = ''
+  if (Test-Path -LiteralPath (Join-Path $prefix 'VERSION')) { $installedVersion = (Get-Content -LiteralPath (Join-Path $prefix 'VERSION') -Raw).Trim() }
   if (-not $installedVersion) { throw 'Cannot identify the installed version.' }
-  & (Join-Path $here 'node.exe') $preflight version $targetVersion $installedVersion
+  & $preflight upgrade version $targetVersion $installedVersion
 } else {
-  & (Join-Path $here 'node.exe') $preflight version $targetVersion
+  & $preflight upgrade version $targetVersion
 }
 if ($LASTEXITCODE -ne 0) { throw 'Unsupported upgrade. Install 1.0.0 before the native release.' }
 if (Test-Path -LiteralPath $backup) { throw "Resolve the previous recovery folder first: $backup" }
@@ -196,13 +208,13 @@ function New-PrivateFolder([string]$dir) {
 # Keep recovered files private until service installation restores access.
 # The parent of the snapshot is private to SYSTEM and administrators.
 function New-DataSnapshot {
-  & (Join-Path $staged 'node.exe') (Join-Path $staged 'app\src\upgrade.ts') data $data
+  & (Join-Path $staged $exe) upgrade data $data
   if ($LASTEXITCODE -ne 0) { throw 'Data integrity or link check failed.' }
   $dir = Join-Path $env:ProgramData ("InvidVoice-before-upgrade-" + [guid]::NewGuid().ToString('N'))
   New-PrivateFolder $dir
   $copy = Join-Path $dir 'data'
   Copy-Item -LiteralPath $data -Destination $copy -Recurse -Force
-  & (Join-Path $staged 'node.exe') (Join-Path $staged 'app\src\upgrade.ts') data $copy
+  & (Join-Path $staged $exe) upgrade data $copy
   if ($LASTEXITCODE -ne 0) { throw 'Backup validation failed.' }
   Write-Host "Pre-upgrade backup: $dir"
   return $dir
@@ -239,9 +251,9 @@ try {
     }
   }
   Invoke-Optional 'Adding the firewall program rules' {
+    # The one program listens on both ports (1.0.0 had node.exe and invid-relay.exe).
     $programs = @(
-      @{ Name = 'Invid Voice Server (program, node.exe)'; Path = (Join-Path $prefix 'node.exe') },
-      @{ Name = 'Invid Voice Server (program, invid-relay.exe)'; Path = (Join-Path $prefix 'app\bin\invid-relay.exe') }
+      @{ Name = 'Invid Voice Server (program, invid-voice.exe)'; Path = (Join-Path $prefix $exe) }
     )
     foreach ($program in $programs) {
       Get-NetFirewallRule -DisplayName $program.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -282,10 +294,9 @@ try {
   # The mode itself: the service, the data folder's permissions, run-mode.json,
   # starting the server and waiting for it to answer. The tray parts (its
   # rights on the service, the panel's switch task, starting the tray) only warn.
-  $node = Join-Path $prefix 'node.exe'
-  $main = Join-Path $prefix 'app\src\main.ts'
+  $program = Join-Path $prefix $exe
   $env:INVID_VOICE_DATA = $data
-  & $node $main service install --mode $modeName --user $sid
+  & $program service install --mode $modeName --user $sid
   if ($LASTEXITCODE -ne 0) { throw "Setting up $modeName mode failed (exit code $LASTEXITCODE); see the messages above." }
 
   # The mode, for Setup, and an entry in Installed apps. Uninstalling from
@@ -305,6 +316,19 @@ try {
     foreach ($name in $entry.Keys) { Set-ItemProperty -LiteralPath $UninstallKey -Name $name -Value $entry[$name] -Type String }
     foreach ($name in 'NoModify', 'NoRepair') { Set-ItemProperty -LiteralPath $UninstallKey -Name $name -Value 1 -Type DWord }
     Set-ItemProperty -LiteralPath $UninstallKey -Name EstimatedSize -Value $sizeKb -Type DWord
+  }
+
+  # 1.0.0's update task ran this from "<program folder>.update" and reports
+  # the outcome with the program it had, which this install has replaced.
+  # So report it here, with the program that is now installed.
+  if ($fromNode -and $here.StartsWith("$prefix.update\", [StringComparison]::OrdinalIgnoreCase)) {
+    Invoke-Optional 'Reporting the update' {
+      & $program update finish --target $targetVersion --result ok | Out-Null
+    }
+  }
+
+  Invoke-Optional 'Removing the firewall rules for 1.0.0''s programs' {
+    foreach ($old in $oldProgramRules) { Get-NetFirewallRule -DisplayName $old -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
   }
 
   # Last: nothing after this can fail and need the old version back.
@@ -332,7 +356,13 @@ try {
       $restoreMode = if ($previous -and $previous.mode -eq 'tray') { 'tray' } else { 'service' }
       $restoreUser = if ($previous -and $previous.userSid) { $previous.userSid } else { $sid }
       $env:INVID_VOICE_DATA = $data
-      & (Join-Path $prefix 'node.exe') (Join-Path $prefix 'app\src\main.ts') service install --mode $restoreMode --user $restoreUser
+      # The version put back: 1.0.0 on its Node runtime, or a native release.
+      if (Test-Path -LiteralPath (Join-Path $prefix 'node.exe')) {
+        Get-NetFirewallRule -DisplayName 'Invid Voice Server (program, invid-voice.exe)' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+        & (Join-Path $prefix 'node.exe') (Join-Path $prefix 'app\src\main.ts') service install --mode $restoreMode --user $restoreUser
+      } else {
+        & (Join-Path $prefix $exe) service install --mode $restoreMode --user $restoreUser
+      }
       if ($LASTEXITCODE -ne 0) { throw 'Could not restore the previous service or tray mode.' }
       Write-Warning "Restored the previous $restoreMode installation."
     }
@@ -347,7 +377,7 @@ Write-Host ''
 Write-Host "Invid Voice Server $((Get-Content (Join-Path $prefix 'VERSION')).Trim()) is installed in $modeName mode."
 if (-not $updating) {
   Start-Sleep -Seconds 3
-  $code = & $node $main setup-code
+  $code = & $program setup-code
   Write-Host ''
   Write-Host "  Setup code:  $code"
   Write-Host '  Web panel:   http://127.0.0.1:9988  (this machine only)'

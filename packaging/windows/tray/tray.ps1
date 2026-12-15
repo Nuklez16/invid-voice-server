@@ -77,7 +77,7 @@ foreach ($name in 'running', 'starting', 'stopped') {
 
 # --- State ------------------------------------------------------------------
 $script:mode = $mode
-$script:child = $null          # the server's process (cmd.exe running node), tray mode
+$script:child = $null          # the server's process (cmd.exe running invid-voice.exe), tray mode
 $script:wantRunning = $true    # tray mode: the server should be running
 $script:startedAt = [DateTime]::MinValue
 $script:ready = $false
@@ -126,13 +126,12 @@ function Start-Server {
   if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 10MB)) {
     Move-Item -LiteralPath $log -Destination (Join-Path $logs 'server.1.log') -Force
   }
-  $node = Join-Path $prefix 'node.exe'
-  $main = Join-Path $prefix 'app\src\main.ts'
+  $program = Join-Path $prefix 'invid-voice.exe'
   # cmd.exe only appends the output to the log. The paths are the program and
   # data folders, which cannot contain a double quote.
   $start = New-Object System.Diagnostics.ProcessStartInfo
   $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
-  $start.Arguments = '/d /s /c ""' + $node + '" "' + $main + '" >>"' + $log + '" 2>&1"'
+  $start.Arguments = '/d /s /c ""' + $program + '" >>"' + $log + '" 2>&1"'
   $start.WorkingDirectory = $prefix
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
@@ -152,7 +151,7 @@ function Start-Server {
 function Stop-Server([int]$waitMs) {
   if (-not (Test-ChildRunning)) { $script:child = $null; return }
   # Closing stdin asks the server to stop cleanly; if it has not within the
-  # wait, end it and everything it started (invid-relay).
+  # wait, end it and everything it started.
   try { $script:child.StandardInput.Close() } catch { }
   if (-not $script:child.WaitForExit($waitMs)) {
     try { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $script:child.Id /T /F | Out-Null } catch { }
@@ -202,10 +201,10 @@ function Invoke-Switch([string]$target) {
   if ($target -eq 'tray') { $text = 'Run the server from this tray instead of as a service? It then runs only while you are signed in. Windows asks for administrator rights.' }
   $answer = [System.Windows.Forms.MessageBox]::Show($text, 'Invid Voice Server', [System.Windows.Forms.MessageBoxButtons]::OKCancel, [System.Windows.Forms.MessageBoxIcon]::Question)
   if ($answer -ne [System.Windows.Forms.DialogResult]::OK) { return }
-  $arguments = @('"' + (Join-Path $prefix 'app\src\main.ts') + '"', 'service', 'mode', $target, '--pause')
+  $arguments = @('service', 'mode', $target, '--pause')
   if ($target -eq 'tray') { $arguments += @('--user', $me) }
   try {
-    Start-Process -FilePath (Join-Path $prefix 'node.exe') -ArgumentList $arguments -Verb RunAs -WorkingDirectory $prefix | Out-Null
+    Start-Process -FilePath (Join-Path $prefix 'invid-voice.exe') -ArgumentList $arguments -Verb RunAs -WorkingDirectory $prefix | Out-Null
   } catch {
     # Cancelled at the UAC prompt.
   }

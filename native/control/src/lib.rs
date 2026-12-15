@@ -64,6 +64,7 @@ mod transfer;
 pub mod update;
 pub mod updater;
 pub mod upgrade;
+pub mod windows;
 
 /// Check the administrator-owned installation and a stopped database copy
 /// before the first native upgrade. This is a compatibility gate only.

@@ -1,6 +1,8 @@
-//! How the server is run: the systemd unit the Linux package installs.
-//! The panel reads the state and may change start at boot when the server
-//! runs as root; otherwise it shows the command to run.
+//! How the server is run: the systemd unit the Linux package installs, or on
+//! Windows the service or tray mode (`windows.rs`). On Linux the panel reads
+//! the state and may change start at boot when the server runs as root;
+//! otherwise it shows the command to run.
+use crate::windows::running;
 use serde_json::{Value, json};
 use std::{collections::HashMap, process::Command};
 
@@ -17,7 +19,7 @@ pub struct State {
 }
 
 impl State {
-    fn json(self) -> Value {
+    pub(crate) fn json(self) -> Value {
         json!({"installed": self.installed, "state": self.state, "startAtBoot": self.start_at_boot})
     }
 
@@ -97,15 +99,6 @@ pub fn state() -> State {
     }
 }
 
-/// How this process was started: by the service, the tray, or by hand.
-fn running() -> &'static str {
-    match std::env::var("INVID_VOICE_RUN").as_deref() {
-        Ok("service") => "service",
-        Ok("tray") => "tray",
-        _ => "manual",
-    }
-}
-
 fn root() -> bool {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"));
@@ -114,6 +107,9 @@ fn root() -> bool {
 
 /// What the panel shows of how the server is run.
 pub fn info() -> Value {
+    if cfg!(windows) {
+        return crate::windows::info();
+    }
     let service = state();
     let linux = cfg!(target_os = "linux");
     let boot = (linux && service.installed)
@@ -159,11 +155,30 @@ pub fn set_start_at_boot(enabled: bool) -> Result<(), (u16, String)> {
     }
 }
 
+/// The panel's switch between service and tray mode: Windows only. The
+/// error is the status and the message.
+pub fn request_mode_switch(target: &str, client_port: u16) -> Result<&'static str, (u16, String)> {
+    if cfg!(windows) {
+        return crate::windows::request_mode_switch(target, client_port).map(|mode| mode.name());
+    }
+    match target {
+        "service" | "tray" => Err((
+            409,
+            "This server cannot switch to that mode from here.".into(),
+        )),
+        _ => Err((400, "Unknown mode.".into())),
+    }
+}
+
 /// `invid-voice service <action>`. Returns the exit code.
-pub fn command(args: &[String], as_json: bool) -> u8 {
+pub fn command(args: &[String], options: &crate::windows::Options) -> u8 {
+    if cfg!(windows) {
+        return crate::windows::command(args, options);
+    }
+    let as_json = options.json;
     let action = args.first().map_or("status", String::as_str);
     if !cfg!(target_os = "linux") {
-        eprintln!("Service management is for the Linux package.");
+        eprintln!("Service management is for the Windows and Linux packages.");
         return 1;
     }
     if action == "status" {

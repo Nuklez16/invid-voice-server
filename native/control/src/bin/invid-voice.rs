@@ -29,11 +29,19 @@ const HELP: &str = "Invid Voice Server
   set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)
   service status [--json]
                          how the server is run and whether it is running
-  service start|stop|restart|enable|disable
-                         root: the systemd unit
+  service start|stop|restart
+                         the Windows service or systemd unit
+  service enable|disable start with the machine, or not
+  service mode <service|tray> [--user <account>]
+                         Windows, elevated: switch how the server runs
+  service install --mode <service|tray> [--user <account>]
+                         Windows, elevated: used by install.ps1
+  service uninstall      Windows, elevated: used by uninstall.ps1
   update check           say whether a newer version is published
-  update run [--install] root: install a newer version if one is due
-                         (--install: even with automatic updates off)";
+  update run [--install] root or SYSTEM: install a newer version if one is due
+                         (--install: even with automatic updates off)
+  update finish --target <version> --result ok|failed
+                         Windows: update.ps1's report after the installer";
 
 /// A value as the settings list prints it.
 fn shown(value: &serde_json::Value) -> String {
@@ -109,9 +117,30 @@ fn command(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Signed updates: `update check`, and `update run` for the privileged side.
-fn update(data: &std::path::Path, rest: &[String], install: bool) -> ExitCode {
+/// Options only some commands take.
+#[derive(Default)]
+struct Extra {
+    install: bool,
+    json: bool,
+    pause: bool,
+    mode: Option<String>,
+    user: Option<String>,
+    target: Option<String>,
+    result: Option<String>,
+}
+
+/// Signed updates: `update check`, and `update run` and `update finish` for
+/// the privileged side.
+fn update(data: &std::path::Path, rest: &[String], extra: &Extra) -> ExitCode {
     use invid_control::updater;
+    if rest.first().map(String::as_str) == Some("finish") {
+        return ExitCode::from(updater::finish(
+            data,
+            extra.target.as_deref(),
+            extra.result.as_deref(),
+        ));
+    }
+    let install = extra.install;
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -132,7 +161,9 @@ fn update(data: &std::path::Path, rest: &[String], install: bool) -> ExitCode {
         },
         Some("run") => ExitCode::from(runtime.block_on(updater::run(data, install))),
         _ => {
-            eprintln!("Usage: invid-voice update check | run [--install]");
+            eprintln!(
+                "Usage: invid-voice update check | run [--install] | finish --target <version> --result ok|failed"
+            );
             ExitCode::from(2)
         }
     }
@@ -144,8 +175,7 @@ fn main() -> ExitCode {
         .ok()
         .filter(|keys| !keys.is_empty());
     let mut positional: Vec<String> = Vec::new();
-    let mut install = false;
-    let mut json = false;
+    let mut extra = Extra::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -163,16 +193,21 @@ fn main() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
-            "--install" => install = true,
-            "--json" => json = true,
-            "--data" | "--keys" => {
+            "--install" => extra.install = true,
+            "--json" => extra.json = true,
+            "--pause" => extra.pause = true,
+            "--data" | "--keys" | "--mode" | "--user" | "--target" | "--result" => {
                 let Some(value) = inline.or_else(|| args.next()) else {
                     eprintln!("{name} needs a value.");
                     return ExitCode::from(2);
                 };
                 match name.as_str() {
                     "--data" => data = Some(value.into()),
-                    _ => keys = Some(value),
+                    "--keys" => keys = Some(value),
+                    "--mode" => extra.mode = Some(value),
+                    "--user" => extra.user = Some(value),
+                    "--target" => extra.target = Some(value),
+                    _ => extra.result = Some(value),
                 }
             }
             option if option.starts_with('-') && option.len() > 1 => {
@@ -189,10 +224,24 @@ fn main() -> ExitCode {
         return ExitCode::from(invid_control::upgrade::command(&positional[1..]));
     }
     if positional.first().map(String::as_str) == Some("service") {
-        return ExitCode::from(invid_control::service::command(&positional[1..], json));
+        let options = invid_control::windows::Options {
+            data: &data,
+            json: extra.json,
+            mode: extra.mode.as_deref(),
+            user: extra.user.as_deref(),
+        };
+        let code = invid_control::service::command(&positional[1..], &options);
+        // Run from the tray's elevated window: keep it open to read.
+        if extra.pause {
+            use std::io::Write;
+            print!("\nPress Enter to close this window.");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        return ExitCode::from(code);
     }
     if positional.first().map(String::as_str) == Some("update") {
-        return update(&data, &positional[1..], install);
+        return update(&data, &positional[1..], &extra);
     }
     if let Some((name, rest)) = positional.split_first() {
         return command(&data, name, rest).unwrap_or_else(|problem| {

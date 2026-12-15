@@ -30,10 +30,9 @@ function Write-Log([string]$text) {
 
 function Invoke-Cli([string[]]$arguments) {
   # (In Windows PowerShell 5.1 a native program's redirected stderr is an error record.)
-  $node = Join-Path $prefix 'node.exe'
-  $main = Join-Path $prefix 'app\src\main.ts'
+  $program = Join-Path $prefix 'invid-voice.exe'
   $ErrorActionPreference = 'Continue'
-  $lines = @(& $node $main @arguments 2>&1 | ForEach-Object { "$_" })
+  $lines = @(& $program @arguments 2>&1 | ForEach-Object { "$_" })
   $code = $LASTEXITCODE
   foreach ($line in $lines) { Write-Log $line }
   return @{ lines = $lines; code = $code }
@@ -47,7 +46,7 @@ $target = ($checked.lines | Where-Object { $_ -like 'target *' } | Select-Object
 if (-not $folder -or -not $target) { exit $checked.code }
 $folder = $folder.Substring(6)
 $target = $target.Substring(7)
-# Beside the program folder, as updater.ts makes it: in Program Files, or in
+# Beside the program folder, as `update run` makes it: in Program Files, or in
 # the administrators-only folder an install elsewhere sits in (folder.ps1).
 $staging = "$prefix.update"
 # The folder update run made: under the admin-only staging folder, nowhere else.

@@ -1,12 +1,16 @@
 //! Signed updates, published to https://updates.invid.au/voice-server/.
 //!
 //! Nothing here runs inside the server with privileges. The privileged side
-//! is `invid-voice update run`, started as root by a systemd timer, every six
+//! is `invid-voice update run`, started as root by a systemd timer (Linux) or
+//! as SYSTEM by a scheduled task through update.ps1 (Windows), every six
 //! hours and shortly after boot, and when the panel asks. It reads the signed
 //! feed, and when a newer version is due downloads it, checks it against the
-//! feed, unpacks it and runs the package's own installer, which stops the
-//! server, swaps the program files and starts it again (putting the previous
-//! version back if the new one does not start). The server only shows the
+//! feed and unpacks it. On Linux it then runs the package's own installer,
+//! which stops the server, swaps the program files and starts it again
+//! (putting the previous version back if the new one does not start). On
+//! Windows it prints `ready <folder>` and `target <version>` for update.ps1,
+//! which runs the package's install.ps1 from outside the program folder and
+//! reports with `update finish`, as 1.0.0 did. The server only shows the
 //! status and passes on the operator's requests.
 use crate::{
     fetch,
@@ -103,14 +107,33 @@ pub struct Asked {
 }
 
 pub struct Paths {
+    /// The privileged side's status: readable by everyone who may see the server's state.
     pub status: PathBuf,
+    /// The server's requests, in the data folder it may write to.
     pub request: PathBuf,
+    /// Windows: an administrators-only folder for the download, beside the
+    /// program folder.
+    pub staging: Option<PathBuf>,
 }
 
 pub fn paths(data: &Path) -> Paths {
+    match crate::windows::installed() {
+        Some(layout) => windows_paths(data, &layout),
+        None => Paths {
+            status: data.join("update-status.json"),
+            request: data.join("update-request.json"),
+            staging: None,
+        },
+    }
+}
+
+/// As the 1.0.0 updater placed them: the status in the program's state
+/// folder, which only administrators can change.
+fn windows_paths(data: &Path, layout: &crate::windows::Layout) -> Paths {
     Paths {
-        status: data.join("update-status.json"),
+        status: layout.update_status.clone().into(),
         request: data.join("update-request.json"),
+        staging: Some(format!("{}.update", layout.prefix).into()),
     }
 }
 
@@ -324,26 +347,41 @@ async fn download(item: &Package, dir: &Path) -> Result<PathBuf, Failure> {
     Ok(path)
 }
 
+/// .NET's ZipFile, which refuses entries that would land outside the folder.
+const EXTRACT_ZIP: &str = "$in = $env:INVID_VOICE_INPUT | ConvertFrom-Json
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($in.zip, $in.dir)";
+
 /// Unpacks a package into `dir` and returns its one top folder, checked
 /// against the version.
 fn unpack(file: &Path, dir: &Path, version: &str) -> Result<PathBuf, Failure> {
     let into = dir.join("unpacked");
     std::fs::create_dir_all(&into)?;
-    let ran = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(file)
-        .arg("-C")
-        .arg(&into)
-        .arg("--no-same-owner")
-        .output()?;
-    if !ran.status.success() {
-        let said = String::from_utf8_lossy(&ran.stderr);
+    let failed = |said: &str| {
         let tail: Vec<&str> = said.trim().lines().rev().take(2).collect();
-        return Err(format!(
+        format!(
             "Unpacking the update failed: {}",
             tail.into_iter().rev().collect::<Vec<_>>().join(" ")
         )
-        .into());
+    };
+    if file.extension().is_some_and(|kind| kind == "zip") {
+        let input =
+            json!({"zip": file.to_string_lossy(), "dir": into.to_string_lossy()}).to_string();
+        let ran = crate::windows::powershell(EXTRACT_ZIP, &input, Duration::from_secs(600));
+        if ran.code != 0 {
+            return Err(failed(&format!("{}\n{}", ran.stdout, ran.stderr)).into());
+        }
+    } else {
+        let ran = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(file)
+            .arg("-C")
+            .arg(&into)
+            .arg("--no-same-owner")
+            .output()?;
+        if !ran.status.success() {
+            return Err(failed(&String::from_utf8_lossy(&ran.stderr)).into());
+        }
     }
     let top: Vec<_> = std::fs::read_dir(&into)?.collect::<Result<_, _>>()?;
     let [only] = top.as_slice() else {
@@ -357,8 +395,11 @@ fn unpack(file: &Path, dir: &Path, version: &str) -> Result<PathBuf, Failure> {
     Ok(folder)
 }
 
-/// Whether this process may install: root.
+/// Whether this process may install: root, or on Windows elevated or SYSTEM.
 fn elevated() -> bool {
+    if cfg!(windows) {
+        return crate::windows::is_elevated();
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"));
     uid.and_then(|ids| ids.split_whitespace().nth(1)) == Some("0")
@@ -366,6 +407,9 @@ fn elevated() -> bool {
 
 /// Installed from a release package, so it can update itself.
 pub fn packaged() -> bool {
+    if cfg!(windows) {
+        return crate::windows::installed().is_some();
+    }
     let Ok(prefix) = prefix().canonicalize() else {
         return false;
     };
@@ -408,13 +452,19 @@ pub async fn run(data: &Path, force: bool) -> u8 {
     let Some(platform) = platform() else {
         return fail("Updates are published for 64-bit Windows and Linux only.");
     };
-    if platform != Platform::LinuxX64 {
-        return fail("On Windows, updates are installed by the update task.");
-    }
+    let windows = platform == Platform::WindowsX64;
     if !elevated() {
-        return fail("Run this as root: sudo invid-voice update run");
+        return fail(match windows {
+            true => "Run this elevated, or use the tray's Check for updates.",
+            false => "Run this as root: sudo invid-voice update run",
+        });
     }
-    if !prefix().join("invid-voice").exists() {
+    if windows && crate::windows::installed().is_none() {
+        return fail(
+            "This copy was not installed from the Windows package, so it cannot update itself.",
+        );
+    }
+    if !windows && !prefix().join("invid-voice").exists() {
         return fail(
             "This copy was not installed from the Linux package, so it cannot update itself.",
         );
@@ -515,7 +565,13 @@ pub async fn run(data: &Path, force: bool) -> u8 {
         }
         Decision::Install(version, package) => (version, package),
     };
-    let staging = match tempdir() {
+    // Windows: beside the program folder, so administrators only; update.ps1
+    // removes it once the installer has run.
+    let made = match &paths.staging {
+        Some(staging) => fresh(staging).map(|()| staging.clone()),
+        None => tempdir(),
+    };
+    let staging = match made {
         Ok(staging) => staging,
         Err(problem) => return fail(&format!("No folder to download into: {problem}")),
     };
@@ -526,7 +582,7 @@ pub async fn run(data: &Path, force: bool) -> u8 {
         at: now(),
         ..checked.clone()
     };
-    let outcome: Result<(), String> = async {
+    let outcome: Result<bool, String> = async {
         report(stage("downloading", String::new()));
         println!("Downloading Invid Voice Server {target}…");
         let file = download(&package, &staging)
@@ -534,14 +590,24 @@ pub async fn run(data: &Path, force: bool) -> u8 {
             .map_err(|problem| problem.to_string())?;
         let folder = unpack(&file, &staging, &target).map_err(|problem| problem.to_string())?;
         report(stage("installing", String::new()));
+        if windows {
+            // update.ps1 takes it from here.
+            println!("ready {}", folder.display());
+            println!("target {target}");
+            return Ok(false);
+        }
         println!("Installing {target}…");
         install(&folder.join("install.sh"))
             .map_err(|problem| format!("Installing {target} failed: {problem}"))
+            .map(|()| true)
     }
     .await;
-    let _ = std::fs::remove_dir_all(&staging);
+    if paths.staging.is_none() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     match outcome {
-        Ok(()) => {
+        Ok(false) => 0,
+        Ok(true) => {
             report(stage("done", String::new()));
             println!("Updated to {target}.");
             0
@@ -563,7 +629,7 @@ fn tempdir() -> std::io::Result<PathBuf> {
         crate::store::token(9).map_err(|problem| std::io::Error::other(problem.to_string()))?
     );
     let dir = std::env::temp_dir().join(name);
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = &mut std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -571,6 +637,68 @@ fn tempdir() -> std::io::Result<PathBuf> {
     }
     builder.create(&dir)?;
     Ok(dir)
+}
+
+/// The Windows staging folder, emptied. A link there is removed, not followed.
+fn fresh(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() => std::fs::remove_dir_all(dir)?,
+        Ok(_) => std::fs::remove_file(dir).or_else(|_| std::fs::remove_dir(dir))?,
+        Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
+        Err(problem) => return Err(problem),
+    }
+    std::fs::create_dir(dir)
+}
+
+/// `invid-voice update finish --target <version> --result ok|failed`:
+/// update.ps1's report, made by whichever version is installed after the
+/// installer ran. Returns the exit code.
+pub fn finish(data: &Path, target: Option<&str>, result: Option<&str>) -> u8 {
+    let (Some(target), Some(result @ ("ok" | "failed"))) = (target, result) else {
+        eprintln!("Usage: invid-voice update finish --target <version> --result ok|failed");
+        return 1;
+    };
+    if update::version(target).is_err() {
+        eprintln!("Usage: invid-voice update finish --target <version> --result ok|failed");
+        return 1;
+    }
+    let paths = paths(data);
+    let previous = read_status(&paths);
+    let status = finished(
+        &current_version(),
+        target,
+        result == "ok",
+        previous.as_ref(),
+        now(),
+    );
+    let ok = status.state == "done";
+    if let Err(problem) = write_status(&paths, &status) {
+        eprintln!("The update status could not be written: {problem}");
+        return 1;
+    }
+    u8::from(!ok)
+}
+
+/// The status after the installer: done only when it said so and the
+/// version running is the one it was to install.
+fn finished(current: &str, target: &str, ok: bool, previous: Option<&Status>, at: i64) -> Status {
+    let ok = ok && current == target;
+    Status {
+        state: if ok { "done" } else { "failed" }.into(),
+        current: current.to_owned(),
+        latest: previous
+            .and_then(|last| last.latest.clone())
+            .or_else(|| Some(target.to_owned())),
+        target: Some(target.to_owned()),
+        message: match ok {
+            true => String::new(),
+            false => format!(
+                "The installer did not finish; version {current} is running. See the update log in the logs folder."
+            ),
+        },
+        checked_at: previous.and_then(|last| last.checked_at),
+        at,
+    }
 }
 
 /// `invid-voice update check`: says whether a newer version is published.
@@ -596,13 +724,21 @@ pub async fn check() -> Result<String, Failure> {
 
 /// Whether the panel can start a check now, and if not, why.
 fn check_now() -> (bool, &'static str) {
-    match packaged() {
-        true => (true, ""),
-        false => (
+    if !packaged() {
+        return (
             false,
             "Updates install only on a server installed from a release package.",
-        ),
+        );
     }
+    // In tray mode the server runs as the signed-in user, who may not start
+    // the SYSTEM task.
+    if cfg!(windows) && crate::windows::running() != "service" {
+        return (
+            false,
+            "In tray mode, use Check for updates in the tray icon's menu (Windows asks for administrator rights).",
+        );
+    }
+    (true, "")
 }
 
 /// What the panel shows of updates.
@@ -621,7 +757,8 @@ pub fn sync_auto(data: &Path, auto: bool) {
 }
 
 /// The panel's Check now (and Install now, which installs even with
-/// automatic updates off). The write itself starts the update unit.
+/// automatic updates off). On Linux the write itself starts the update unit;
+/// on Windows (service mode, so this runs as SYSTEM) the task is started.
 pub fn request(data: &Path, install: bool) -> Result<(), String> {
     let (available, reason) = check_now();
     if !available {
@@ -643,6 +780,20 @@ pub fn request(data: &Path, install: bool) -> Result<(), String> {
         }
     })
     .map_err(|problem| format!("The update request could not be written: {problem}"))?;
+    if cfg!(windows) {
+        let ran = crate::windows::run(
+            &crate::windows::system32("schtasks.exe"),
+            &["/Run", "/TN", crate::windows::UPDATE_TASK],
+            None,
+            Duration::from_secs(30),
+        );
+        if ran.code != 0 {
+            return Err(format!(
+                "Windows would not start the update task ({}).",
+                ran.tail(2)
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -781,6 +932,74 @@ mod tests {
             decided(&offer("1.0.0"), "0.5.4", quiet, None, false),
             Ok(Decision::Install(..))
         ));
+    }
+
+    #[test]
+    fn windows_keeps_the_1_0_0_files_and_reports_the_installer() {
+        let layout = crate::windows::layout("C:\\Program Files\\Invid Voice Server");
+        let placed = windows_paths(Path::new("data"), &layout);
+        assert_eq!(
+            placed.status,
+            PathBuf::from("C:\\Program Files\\Invid Voice Server\\state\\update.json")
+        );
+        assert_eq!(
+            placed.request,
+            Path::new("data").join("update-request.json")
+        );
+        assert_eq!(
+            placed.staging,
+            Some(PathBuf::from(
+                "C:\\Program Files\\Invid Voice Server.update"
+            ))
+        );
+        // Off Windows, the data folder, and no staging folder.
+        if !cfg!(windows) {
+            assert_eq!(paths(Path::new("data")).staging, None);
+        }
+        let last = Status {
+            state: "installing".into(),
+            current: "1.1.0".into(),
+            latest: Some("1.1.1".into()),
+            target: Some("1.1.1".into()),
+            message: String::new(),
+            checked_at: Some(3),
+            at: 4,
+        };
+        let done = finished("1.1.1", "1.1.1", true, Some(&last), 9);
+        assert_eq!(
+            done,
+            Status {
+                state: "done".into(),
+                current: "1.1.1".into(),
+                message: String::new(),
+                at: 9,
+                ..last.clone()
+            }
+        );
+        // The old version put back, or an installer that said it failed.
+        let back = finished("1.1.0", "1.1.1", true, Some(&last), 9);
+        assert_eq!(
+            (back.state.as_str(), back.current.as_str()),
+            ("failed", "1.1.0")
+        );
+        assert!(back.message.contains("version 1.1.0 is running"));
+        assert_eq!(finished("1.1.1", "1.1.1", false, None, 9).state, "failed");
+        // With no earlier status (a new program folder), the target is the latest.
+        assert_eq!(
+            finished("1.1.1", "1.1.1", true, None, 9).latest.as_deref(),
+            Some("1.1.1")
+        );
+        // Bad reports are refused before anything is written.
+        let dir =
+            std::env::temp_dir().join(format!("invid-finish-{}", crate::store::token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(finish(&dir, Some("1.1"), Some("ok")), 1);
+        assert_eq!(finish(&dir, Some("1.1.1"), Some("maybe")), 1);
+        assert_eq!(finish(&dir, None, Some("ok")), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(finish(&dir, Some("9.9.9"), Some("ok")), 1);
+        assert_eq!(read_status(&paths(&dir)).unwrap().state, "failed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

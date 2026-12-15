@@ -504,14 +504,42 @@ impl Panel {
             }
             // How the server is run. Reading systemd's state blocks briefly.
             (&Method::GET, "/service") => Ok(send(StatusCode::OK, &service_info().await)),
-            (&Method::POST, "/service/mode") => match body.get("mode").and_then(Value::as_str) {
-                Some("service" | "tray") => Err(Refusal(
-                    StatusCode::CONFLICT,
-                    "invalid",
-                    "This server cannot switch to that mode from here.".into(),
-                )),
-                _ => Err(invalid("Unknown mode.")),
-            },
+            // Windows: the switch to tray mode, through the elevated helper task.
+            (&Method::POST, "/service/mode") => {
+                let target = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let port = self
+                    .with(|db| store::setting(db, "clientPort").map_err(broken))
+                    .await?
+                    .parse()
+                    .unwrap_or(9987);
+                let asked = tokio::task::spawn_blocking(move || {
+                    crate::service::request_mode_switch(&target, port)
+                })
+                .await;
+                let mode = match asked {
+                    Ok(Ok(mode)) => mode,
+                    Ok(Err((status, message))) => {
+                        let status = StatusCode::from_u16(status)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        return Err(Refusal(status, "invalid", message));
+                    }
+                    Err(_) => {
+                        return Err(Refusal(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "invalid",
+                            "The switch could not be asked for.".into(),
+                        ));
+                    }
+                };
+                self.with(move |db| store::audit(db, ACTOR, "service.mode", mode).map_err(broken))
+                    .await?;
+                log::info("panel", format!("Switching to {mode} mode"));
+                Ok(ok(json!({"service": service_info().await})))
+            }
             (&Method::POST, "/service/boot") => {
                 let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
                     return Err(invalid("enabled is true or false."));
