@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { root } from "./fetch.ts";
 
 const LINUX = "x86_64-unknown-linux-gnu";
+const WINDOWS_GNU = "x86_64-pc-windows-gnu";
 
 /**
  * Builds the native workspace for release and returns the folder the programs
@@ -19,6 +20,11 @@ export function cargoRelease(target: string, ...args: string[]): string {
   const env: NodeJS.ProcessEnv = { ...process.env };
   // The Windows program ships without its symbols (they are most of its size).
   if (target.includes("windows")) env.CARGO_PROFILE_RELEASE_STRIP = "symbols";
+  if (target === WINDOWS_GNU) {
+    // The Ubuntu 22.04 MinGW headers otherwise hide Win32 APIs used by AWS-LC.
+    const flags = env.CFLAGS_x86_64_pc_windows_gnu ?? env.CFLAGS ?? "";
+    env.CFLAGS_x86_64_pc_windows_gnu = `${flags} -D_WIN32_WINNT=0x0A00`.trim();
+  }
   if (sysroot) {
     if (!existsSync(join(sysroot, "usr", "include", "stdio.h"))) throw new Error(`${sysroot} is not a sysroot; make one with packaging/sysroot.sh.`);
     env.CFLAGS_x86_64_unknown_linux_gnu = `--sysroot=${sysroot}`;
@@ -37,7 +43,7 @@ export function cargoRelease(target: string, ...args: string[]): string {
 export function relayBinary(platform: "linux" | "win"): Buffer {
   const windows = platform === "win";
   const target = windows
-    ? process.platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-pc-windows-gnu"
+    ? process.platform === "win32" ? "x86_64-pc-windows-msvc" : WINDOWS_GNU
     : LINUX;
   return readFileSync(join(cargoRelease(target), windows ? "invid-relay.exe" : "invid-relay"));
 }
@@ -53,7 +59,7 @@ export function nativeServer(): string {
  * target add x86_64-pc-windows-gnu). It needs only DLLs every Windows has.
  */
 export function windowsServer(): string {
-  const target = process.platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-pc-windows-gnu";
+  const target = process.platform === "win32" ? "x86_64-pc-windows-msvc" : WINDOWS_GNU;
   return join(cargoRelease(target, "-p", "invid-control", "--bin", "invid-voice"), "invid-voice.exe");
 }
 

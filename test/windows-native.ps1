@@ -3,6 +3,7 @@
 param(
   [Parameter(Mandatory)][string]$BridgeZip,
   [Parameter(Mandatory)][string]$CandidateZip,
+  [Parameter(Mandatory)][string]$Setup,
   [string]$Feed,
   [Parameter(Mandatory)][ValidateSet('Service', 'Tray')][string]$Mode
 )
@@ -94,6 +95,7 @@ $inject = @'
 [IO.File]::WriteAllText($fault, $source.Replace($mark, "$inject`r`n$mark"), [Text.Encoding]::UTF8)
 if ((Invoke-Installer $fault '' 'rollback') -eq 0 -or
     !(Select-String -Quiet -LiteralPath (Join-Path $root 'rollback.err') -SimpleMatch 'Native rehearsal failure after candidate startup.')) {
+  Get-Content -LiteralPath (Join-Path $root 'rollback.err') | Write-Output
   throw 'The installer did not reach the rollback fault point.'
 }
 Assert-Running '1.0.0'
@@ -113,13 +115,22 @@ if ($Feed) {
   $clean = Join-Path $root 'clean'
   Expand-Archive -LiteralPath $CandidateZip -DestinationPath $clean
   $script = Join-Path $clean 'invid-voice-server-1.1.0-win-x64\install.ps1'
-  if ((Invoke-Installer $script '' 'native') -ne 0) { throw 'Native installer failed.' }
+  if ((Invoke-Installer $script '' 'native') -ne 0) {
+    Get-Content -LiteralPath (Join-Path $root 'native.err') | Write-Output
+    throw 'Native installer failed.'
+  }
 }
 Assert-Running '1.1.0'
 Assert-Data
 if ((Test-Path -LiteralPath (Join-Path $program 'node.exe')) -or (Test-Path -LiteralPath (Join-Path $program 'app')) -or
     (Get-NetFirewallRule -DisplayName $oldRules -ErrorAction SilentlyContinue)) { throw 'The bridge runtime or firewall rules remain installed.' }
 Get-NetFirewallRule -DisplayName $nativeRule | Out-Null
+foreach ($transport in @('TCP', 'UDP')) {
+  $rule = Get-NetFirewallRule -DisplayName "Invid Voice Server (app, $transport 9987)"
+  $ports = $rule | Get-NetFirewallPortFilter
+  if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
+      $ports.Protocol -ne $transport -or $ports.LocalPort -ne '9987') { throw "Invalid $transport firewall rule." }
+}
 $task = Get-ScheduledTask -TaskPath '\Invid Voice Server\' -TaskName 'Update'
 if ($task.Principal.UserId -notin @('SYSTEM','S-1-5-18','NT AUTHORITY\SYSTEM') -or $task.State -eq 'Disabled' -or
     !$task.Actions[0].Arguments.Contains((Join-Path $program 'update.ps1'))) { throw 'The installed Update task changed.' }
@@ -149,5 +160,22 @@ if ($Mode -eq 'Service') {
     Assert-Running '1.1.0' $targetMode
     Assert-Data
   }
+}
+if (!$Feed) {
+  $setupPath = (Resolve-Path -LiteralPath $Setup).Path
+  function Invoke-Setup {
+    $attempt = Start-Process -FilePath $setupPath -ArgumentList '/S' -PassThru
+    if (!$attempt.WaitForExit(300000)) { throw 'Silent setup did not exit.' }
+    return $attempt.ExitCode
+  }
+  $null = New-Item -Path "$program.new" -ItemType Directory
+  if ((Invoke-Setup) -ne 1) { throw 'Silent setup did not report a staging conflict.' }
+  Assert-Running '1.1.0'
+  Assert-Data
+  [IO.Directory]::Delete("$program.new")
+  if ((Invoke-Setup) -ne 0) { throw 'Silent setup could not reinstall the native package.' }
+  Assert-Running '1.1.0'
+  Assert-Data
+  Write-Output 'Silent setup reported the staging conflict and reinstalled the native package.'
 }
 Write-Output "Native upgrade, private snapshots and recovery passed in $Mode mode."
