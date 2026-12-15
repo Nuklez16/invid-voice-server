@@ -41,10 +41,14 @@ try {
   mkdirSync(join(dir, "tls"));
   writeFileSync(join(dir, "tls/cert"), pair.cert);
   writeFileSync(join(dir, "tls/key"), pair.key, { mode: 0o600 });
-  child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
-    { stdio: ["ignore", "pipe", "inherit"] });
-  const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
-  const port = Number(String(line).split(":")[1]);
+  /** Starts the server, on `fixed` when restarting it where it was. */
+  async function start(fixed) {
+    child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
+      { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...(fixed ? { INVID_STAGED_PORT: String(fixed) } : {}) } });
+    const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
+    return Number(String(line).split(":")[1]);
+  }
+  const port = await start();
 
   const login = body => new Promise((resolve, reject) => {
     const req = request({ host: "127.0.0.1", port, path: "/api/session", method: "POST", ca: pair.cert, agent: false,
@@ -292,12 +296,33 @@ try {
   // Two native desktop cores with protected identities and real MLS, when
   // the sibling voice_probe is given. Needs a disposable Secret Service.
   if (probe) {
-    const result = spawnSync(probe, { input: JSON.stringify({ port, server, channel: studio.id,
-      pin: new X509Certificate(pair.cert).fingerprint256,
-      clients: [11, 12].map(id => ({ account: id, pass: issuer.pass(server, { id, name: `probe${id}` }) })) }),
+    const fixture = { port, server, channel: studio.id, pin: new X509Certificate(pair.cert).fingerprint256 };
+    const passes = (id, count) => Array.from({ length: count }, () => issuer.pass(server, { id, name: `probe${id}` }));
+    const result = spawnSync(probe, { input: JSON.stringify({ ...fixture,
+      clients: [11, 12].map(id => ({ account: id, passes: passes(id, 1) })) }),
       timeout: 120000, encoding: "utf8", stdio: ["pipe", "pipe", "inherit"] });
     assert.equal(result.stdout.trim(), "Secured");
     console.log("Two native clients secured voice through the native server");
+
+    // The server is stopped and started again where it was. The client signs
+    // in afresh by itself and returns to its channel with a new group.
+    for (const client of clients.splice(0)) client.process.kill();
+    const resumed = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
+    clients.push({ process: resumed });
+    const said = createInterface({ input: resumed.stdout })[Symbol.asyncIterator]();
+    const word = async () => {
+      const result = await Promise.race([said.next(), sleep(60000, null, { ref: false })]);
+      assert(result && !result.done, "the probe said nothing");
+      return result.value.trim();
+    };
+    resumed.stdin.end(JSON.stringify({ ...fixture, resume: true, clients: [{ account: 13, passes: passes(13, 4) }] }));
+    assert.equal(await word(), "Joined");
+    const gone = once(child, "exit");
+    child.kill();
+    await gone;
+    assert.equal(await start(port), port);
+    assert.equal(await word(), "Secured");
+    console.log("A native client returned to voice after the server restarted");
   }
   console.log("Native voice room checks passed");
 } finally {

@@ -247,7 +247,12 @@ pub fn run_with_keys(
         .enable_all()
         .build()?
         .block_on(async move {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            // Tests restart the service where it was; otherwise any free port.
+            let port = std::env::var("INVID_STAGED_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok())
+                .unwrap_or(0);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
             let (Some(security), Some((cert, key))) = (security, pem) else {
                 return serve(acceptor, listener, info, None).await;
             };
