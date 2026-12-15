@@ -6,9 +6,15 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-feed = event["inputs"]["signed_fixture"].encode("utf-8")
 package = Path(sys.argv[1])
+if len(sys.argv) == 2:
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    feed = event["inputs"]["signed_fixture"].encode("utf-8")
+    feed_name = "latest.json"
+else:
+    feed = Path(sys.argv[2]).read_bytes()
+    feed_name = "stable-v1.json"
+version = json.loads(json.loads(feed)["signed"])["version"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -17,9 +23,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/voice-server/latest.json":
-            data, marker = feed, "legacy"
-        elif path == "/voice-server/1.0.0/invid-voice-server-1.0.0-win-x64.zip":
+        if path == f"/voice-server/{feed_name}":
+            data, marker = feed, "requested-feed"
+        elif path == f"/voice-server/{version}/{package.name}":
             data = bytearray(package.read_bytes())
             marker = "valid"
             if not Path("retry").exists():

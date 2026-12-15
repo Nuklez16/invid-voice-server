@@ -1,7 +1,6 @@
 name: Release packages
 
-# Builds the Debian and Windows packages for a version tag and attaches them
-# to a draft release with their checksums.
+# Builds packages for review. The release machine promotes the verified bytes.
 on:
   push:
     tags: ["v*"]
@@ -12,26 +11,30 @@ on:
         type: boolean
         default: false
       signed_fixture:
-        description: Optional signed JSON fixture for the pinned private package run. Never supply a key.
+        description: Signed envelope for the reviewed master packages or the published bridge
         type: string
         required: false
       recheck_bridge:
         description: Recheck the reviewed a16ae0e packages on disposable guests
         type: boolean
         default: false
+      candidate_run:
+        description: Successful Release packages run ID for the native upgrade rehearsal
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   package:
-    if: inputs.recheck_bridge != true
-    outputs:
-      bridge: ${{ steps.checksums.outputs.bridge }}
+    if: inputs.recheck_bridge != true && inputs.candidate_run == ''
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
@@ -40,45 +43,34 @@ jobs:
       - run: npm run typecheck
       - run: rustup target add x86_64-pc-windows-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 nasm nsis
-      - run: npm run build:relay
       - run: npm run package
+      - run: npm run build:relay
       - run: npm test
       - name: Checksums
-        id: checksums
         working-directory: dist
         run: |
-          sha256sum invid-voice-server-* > SHA256SUMS
-          if [[ -f invid-voice-server-1.0.0-win-x64.zip ]]; then
-            echo "bridge=true" >> "$GITHUB_OUTPUT"
+          version=$(node -p 'require("../package.json").version')
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "Package version $version does not match $GITHUB_REF_NAME." >&2
+            exit 1
           fi
+          sha256sum "invid-voice-server-$version-linux-x64.tar.gz" "invid-voice-server-$version-win-x64.zip" \
+            "invid-voice-server-$version-win-x64-setup.exe" > SHA256SUMS
+          git rev-parse HEAD > BUILD_COMMIT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages
-          path: dist/
+          path: |
+            dist/invid-voice-server-*
+            dist/SHA256SUMS
+            dist/BUILD_COMMIT
           if-no-files-found: error
 
-  draft:
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: packages
-          path: dist
-      - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist/* --draft --title "Invid Voice Server ${GITHUB_REF_NAME#v}" --generate-notes
-
   bridge:
-    needs: package
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-      !cancelled() && (needs.package.outputs.bridge == 'true' || inputs.recheck_bridge)
+      inputs.recheck_bridge && inputs.candidate_run == ''
     permissions:
       actions: read
       contents: read
@@ -98,20 +90,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Get the reviewed bridge independently of Actions retention
-        if: inputs.recheck_bridge
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --dir candidate
           echo '46f736eb3bb0497390d9671c02dea7e29ac556ee06774ab9af2f6f3165e3fd70  candidate/SHA256SUMS' | sha256sum --check
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.recheck_bridge != true
-        with:
-          name: packages
-          path: candidate
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
       - name: Verify candidate and fetch legacy packages
         shell: bash
         env:
@@ -140,7 +124,7 @@ jobs:
 
   native-windows:
     if: >-
-      inputs.recheck_bridge && github.event_name == 'workflow_dispatch' &&
+      inputs.recheck_bridge && inputs.candidate_run == '' && github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/develop' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: windows-2025
@@ -161,3 +145,96 @@ jobs:
       - run: node native/control/tests/discovery.mjs native/target/debug/invid-control.exe
       - run: cargo build --locked --manifest-path native/Cargo.toml --example peer
       - run: node native/control/tests/session.mjs - --native native/target/debug/invid-control.exe native/target/debug/examples/peer.exe
+
+  native-inputs:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      ((github.ref == 'refs/heads/develop' && inputs.signed_fixture == '') ||
+       (github.ref == 'refs/heads/master' && inputs.signed_fixture != '')) &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      inputs.candidate_run != '' && inputs.recheck_bridge != true
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      commit: ${{ steps.run.outputs.commit }}
+    steps:
+      - name: Check the candidate run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+        run: |
+          [[ $CANDIDATE_RUN =~ ^[0-9]+$ ]]
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" | jq -er --arg branch "$GITHUB_REF_NAME" '
+            select(.path == ".github/workflows/release.yml" and .conclusion == "success" and
+              .event == "workflow_dispatch" and .head_branch == $branch) | .head_sha')
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          if [[ $GITHUB_REF_NAME == master ]]; then [[ $commit == "$GITHUB_SHA" ]]; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  native-upgrade:
+    needs: native-inputs
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, mode: bookworm }
+          - { os: ubuntu-24.04, mode: trixie }
+          - { os: windows-2022, mode: Service }
+          - { os: windows-2025, mode: Service }
+          - { os: windows-2025, mode: Tray }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run }}
+      - name: Verify exact candidate and bridge packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ needs.native-inputs.outputs.commit }}
+          SIGNED_FIXTURE: ${{ inputs.signed_fixture }}
+        run: |
+          [[ $(cat candidate/BUILD_COMMIT) == "$EXPECTED_COMMIT" ]]
+          (cd candidate && sha256sum --check --strict SHA256SUMS)
+          if [[ -n $SIGNED_FIXTURE ]]; then node test/native-fixture.mjs candidate; fi
+          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --dir bridge \
+            --pattern SHA256SUMS --pattern '*-win-x64.zip' --pattern '*-linux-x64.tar.gz'
+          echo '46f736eb3bb0497390d9671c02dea7e29ac556ee06774ab9af2f6f3165e3fd70  bridge/SHA256SUMS' | sha256sum --check
+          (cd bridge && sha256sum --check --strict --ignore-missing SHA256SUMS)
+          test -f bridge/invid-voice-server-1.0.0-win-x64.zip
+          test -f bridge/invid-voice-server-1.0.0-linux-x64.tar.gz
+      - name: Upgrade the disposable Debian guest
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y debian-archive-keyring debootstrap systemd-container
+          guest=$(mktemp -d)
+          sudo debootstrap --variant=minbase --include=systemd,systemd-sysv,curl,python3,procps \
+            '${{ matrix.mode }}' "$guest" https://deb.debian.org/debian
+          fixture=()
+          if [[ -f candidate/fixture.json ]]; then fixture+=(candidate/fixture.json); fi
+          sudo bash test/systemd-native.sh "$guest" bridge/invid-voice-server-1.0.0-linux-x64.tar.gz \
+            candidate/invid-voice-server-1.1.0-linux-x64.tar.gz "${fixture[@]}"
+      - name: Upgrade the disposable Windows guest
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $options = @{}
+          if (Test-Path -LiteralPath candidate\fixture.json) { $options.Feed = 'candidate\fixture.json' }
+          .\test\windows-native.ps1 -BridgeZip bridge\invid-voice-server-1.0.0-win-x64.zip `
+            -CandidateZip candidate\invid-voice-server-1.1.0-win-x64.zip -Mode '${{ matrix.mode }}' @options
