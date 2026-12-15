@@ -98,6 +98,32 @@ pub(super) fn failed<E>(_: E) -> Refused {
     ("unavailable", "The server could not save that.".to_owned())
 }
 
+/// What goes between colons, `:gg:` for an emoji named gg: 2 to 32 lower-case
+/// letters, digits or underscores.
+pub(super) fn emoji_name(value: &Value) -> Result<String, Refused> {
+    let name = value.as_str().unwrap_or("").trim().to_lowercase();
+    let name = name.strip_prefix(':').unwrap_or(&name);
+    let name = name.strip_suffix(':').unwrap_or(name);
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    if !(2..=32).contains(&name.len()) || !name.bytes().all(plain) {
+        return Err((
+            "invalid",
+            "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ."
+                .into(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// The server's emoji as applications are told of them.
+pub(super) fn emojis(tx: &Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut rows = tx.prepare_cached("SELECT id,name FROM emojis ORDER BY name")?;
+    let list = rows.query_map([], |r| {
+        Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+    })?;
+    Ok(list.collect::<rusqlite::Result<_>>()?)
+}
+
 /// A list of distinct strings, as the 1.0.0 server reads one.
 pub(super) fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused> {
     let invalid = || ("invalid", format!("{what} must be a list."));
@@ -566,7 +592,54 @@ pub(super) fn apply(
                 out.rekey = Some(None);
                 return Ok(out);
             }
-            "member.roles" | "member.admin" | "member.unban" | "channel.permissions" => {}
+            // An image the panel has already checked and stored under `file`.
+            "emoji.add" => {
+                let name = emoji_name(&record["name"])?;
+                let taken = tx
+                    .prepare("SELECT 1 FROM emojis WHERE name=?1")
+                    .and_then(|mut found| found.exists([&name]))
+                    .map_err(failed)?;
+                if taken {
+                    return Err((
+                        "invalid",
+                        format!("There is already an emoji called :{name}:."),
+                    ));
+                }
+                let (file, kind, size) = (&record["file"], &record["type"], &record["size"]);
+                tx.execute(
+                    "INSERT INTO emojis (id,name,type,size,created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![file.as_str(), name, kind.as_str(), size.as_i64(), now()],
+                )
+                .map_err(failed)?;
+                audit(tx, &actor, "emoji.add", &format!(":{name}:"))?;
+                out.everyone
+                    .push(json!({"event":"emojis","emojis":emojis(tx).map_err(failed)?}));
+                out.reply.insert(
+                    "emoji".into(),
+                    json!({"id":file,"name":name,"type":kind,"size":size}),
+                );
+                return Ok(out);
+            }
+            "emoji.delete" => {
+                let id = record["id"].as_str().unwrap_or("");
+                let name: Option<String> = tx
+                    .query_row("SELECT name FROM emojis WHERE id=?1", [id], |r| r.get(0))
+                    .optional()
+                    .map_err(failed)?;
+                let name = name.ok_or(("not_found", "That emoji no longer exists.".to_owned()))?;
+                tx.execute("DELETE FROM emojis WHERE id=?1", [id])
+                    .map_err(failed)?;
+                out.remove.push(id.to_owned());
+                audit(tx, &actor, "emoji.delete", &format!(":{name}:"))?;
+                out.everyone
+                    .push(json!({"event":"emojis","emojis":emojis(tx).map_err(failed)?}));
+                return Ok(out);
+            }
+            "member.roles"
+            | "member.admin"
+            | "member.unban"
+            | "channel.permissions"
+            | "category.image" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -756,6 +829,37 @@ pub(super) fn apply(
         }
         "device.remove" => crate::keys::apply(tx, &actor, request, &mut out)?,
         "channel.delete" if crate::messages::delete_thread(tx, request, &mut out)? => {}
+        // A category's own icon, checked and stored by the panel; none clears it.
+        "category.image" if request.panel => {
+            let id = record["categoryId"].as_str().unwrap_or("");
+            let found: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT name,image_file FROM categories WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(failed)?;
+            let (name, previous) =
+                found.ok_or(("not_found", "That category no longer exists.".to_owned()))?;
+            let file = record["file"].as_str();
+            tx.execute(
+                "UPDATE categories SET image_file=?1,image_type=?2,image_size=?3,image_version=image_version+?4 WHERE id=?5",
+                params![
+                    file,
+                    file.and(record["type"].as_str()),
+                    file.and(record["size"].as_i64()).unwrap_or(0),
+                    i64::from(file.is_some()),
+                    id
+                ],
+            )
+            .map_err(failed)?;
+            out.remove.extend(previous);
+            let what = if file.is_some() { "set" } else { "removed" };
+            audit(tx, &actor, "category.image", &format!("{name}: {what}"))?;
+            out.reply
+                .insert("category".into(), crate::structure::category_json(tx, id)?);
+        }
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     if out.rekey.is_none() && !before.is_empty() {

@@ -9,7 +9,7 @@ import { request } from "node:https";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -109,6 +109,7 @@ try {
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     client.channels = (await client.next(r => r.event === "channels")).channels;
+    client.emojis = (await client.next(r => r.event === "emojis")).emojis;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
   }
@@ -207,6 +208,49 @@ try {
   await ana.next(r => r.event === "member.forgotten" && r.userId === 7);
   assert.deepEqual((await good("GET", "/members")).members.map(m => m.id).sort(), [1, 2]);
 
+  // Custom emoji and a category's own icon: checked by their bytes, told to
+  // applications, and served to the panel as the image they proved to be.
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(40, 7)]);
+  const gif = Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(30, 3)]);
+  refused(await api("POST", "/emojis", { name: "x", data: png.toString("base64") }), 400, "invalid", "An emoji's name is 2 to 32 letters, numbers or underscores, such as gg or pog_champ.");
+  refused(await api("POST", "/emojis", { name: "gg" }), 400, "invalid", "Choose an image.");
+  refused(await api("POST", "/emojis", { name: "gg", data: Buffer.from("<svg onload=alert(1)>").toString("base64") }), 400, "invalid", "An emoji is a PNG, GIF, WebP or JPEG image.");
+  refused(await api("POST", "/emojis", { name: "gg", data: Buffer.concat([png, Buffer.alloc(256 * 1024)]).toString("base64") }), 413, "too_large", "An emoji can be up to 256 KB.");
+  const emoji = (await good("POST", "/emojis", { name: " :GG: ", data: png.toString("base64") })).emoji;
+  assert.deepEqual(emoji, { id: emoji.id, name: "gg", type: "image/png", size: png.length });
+  assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, [{ id: emoji.id, name: "gg" }]);
+  refused(await api("POST", "/emojis", { name: "gg", data: gif.toString("base64") }), 400, "invalid", "There is already an emoji called :gg:.");
+  store = new Store(join(data, "voice.db"));
+  assert.deepEqual((await good("GET", "/emojis")).emojis, store.emojis());
+  store.close();
+  const shown = await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([shown.status, shown.headers.get("content-type"), shown.headers.get("content-security-policy"), shown.headers.get("x-content-type-options")],
+    [200, "image/png", "default-src 'none'; sandbox", "nosniff"]);
+  assert.deepEqual(Buffer.from(await shown.arrayBuffer()), png);
+  assert.equal((await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`)).status, 401);
+  // Someone connecting now is told of it, and reacts with it.
+  const cat = await connect(3, "cat");
+  assert.deepEqual(cat.emojis, [{ id: emoji.id, name: "gg" }]);
+  await good("DELETE", `/emojis/${emoji.id}`);
+  assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, []);
+  refused(await api("DELETE", `/emojis/${emoji.id}`), 404, "not_found", "That emoji no longer exists.");
+  assert.equal((await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`, { headers: { Cookie: cookie } })).status, 404);
+  cat.process.stdin.end();
+
+  const iconed = (await good("PUT", `/categories/${made.id}/image`, { data: gif.toString("base64") })).category;
+  assert.equal(iconed.image, `/api/category-icons/${made.id}?v=1`);
+  const icon = await fetch(`http://127.0.0.1:${panelPort}${iconed.image}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([icon.status, icon.headers.get("content-type")], [200, "image/gif"]);
+  assert.deepEqual(Buffer.from(await icon.arrayBuffer()), gif);
+  assert.equal((await good("PUT", `/categories/${made.id}/image`, { data: png.toString("base64") })).category.image, `/api/category-icons/${made.id}?v=2`);
+  refused(await api("PUT", "/categories/cat_nothing/image", { data: png.toString("base64") }), 404, "not_found", "That category no longer exists.");
+  // Only the image in use is kept: the replaced one and the refused one are gone.
+  const kept = () => readdirSync(join(data, "files")).length;
+  assert.equal(kept(), 1);
+  assert.equal((await good("DELETE", `/categories/${made.id}/image`)).category.image, null);
+  for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed image stayed on disk");
+  refused(await api("GET", `/category-icons/${made.id}`), 404, "not_found", "That category has no icon.");
+
   // A channel deleted from the panel goes for everyone.
   await good("DELETE", `/channels/${notes.id}`);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
@@ -214,7 +258,7 @@ try {
   refused(await api("GET", "/channels/a.b/overrides"), 404, "not_found", "Not found.");
 
   const audit = (await good("GET", "/audit")).entries.map(e => `${e.actor}|${e.action}`);
-  for (const action of ["channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
   }
   child.kill("SIGTERM");

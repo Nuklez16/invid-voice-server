@@ -146,7 +146,7 @@ async fn account(dir: &Path, authority: &Authority, email: &str) -> Result<Accou
             };
             write_private(
                 &path,
-                &format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"),
+                format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"),
             )?;
             der
         }

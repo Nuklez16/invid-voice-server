@@ -211,6 +211,8 @@ impl Registration {
         // Unread counts, once: later changes arrive as `read` records.
         let reads = crate::messages::reads(&tx, user)?;
         events.push(json!({"event":"reads","reads":reads}));
+        // The server's own emoji, by name; their images are fetched over HTTPS.
+        events.push(json!({"event":"emojis","emojis":crate::admin::emojis(&tx)?}));
         let known = match announce {
             true => crate::admin::known(&tx, user).map_err(|(_, message)| message)?,
             false => None,

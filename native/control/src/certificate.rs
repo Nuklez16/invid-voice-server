@@ -178,7 +178,7 @@ pub fn make_self_signed(names: &[String]) -> Result<(String, String), Failure> {
 }
 
 /// Writes a private key so that only the service's account can read it.
-pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -187,7 +187,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(text.as_bytes())
+    options.open(path)?.write_all(text.as_ref())
 }
 
 fn self_signed(dir: &Path, settings: &Settings) -> Result<Certificate, Failure> {

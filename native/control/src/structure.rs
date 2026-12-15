@@ -529,7 +529,7 @@ fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
     .map_err(failed)
 }
 
-fn category_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
+pub(super) fn category_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
     tx.query_row(
         "SELECT name,icon,position,image_file IS NOT NULL,image_version FROM categories WHERE id=?1",
         [id],

@@ -108,6 +108,14 @@ pub(super) fn members(db: &Connection, online: &[Value]) -> Read {
     Ok(list)
 }
 
+pub(super) fn emojis(db: &Connection) -> Read {
+    let mut rows = db.prepare("SELECT id,name,type,size FROM emojis ORDER BY name")?;
+    let list = rows.query_map([], |r| {
+        Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"type":r.get::<_,String>(2)?,"size":r.get::<_,i64>(3)?}))
+    })?;
+    Ok(list.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(super) fn bans(db: &Connection) -> Read {
     let mut rows = db.prepare(
         "SELECT member_id,username,reason,banned_by,created_at FROM bans ORDER BY created_at DESC",

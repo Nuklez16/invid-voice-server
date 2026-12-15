@@ -240,7 +240,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         // The panel is what a port or certificate mistake is fixed from, so it
         // is opened even when those are wrong; a panel that cannot open is not
         // a reason to keep applications out.
-        let panel = crate::panel::Panel::new(panel_db, sessions.clone(), shown.clone(), &panel_host);
+        let panel = crate::panel::Panel::new(panel_db, sessions.clone(), shown.clone(), &panel_host, data.join("files"));
         let panel_listener = match crate::panel::listen(&panel_host, panel_port) {
             Ok(listener) => {
                 let scheme = if crate::panel::is_loopback(&panel_host) { "http" } else { "https" };

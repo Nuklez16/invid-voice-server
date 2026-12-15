@@ -10,7 +10,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -48,6 +48,8 @@ fn refusal(code: &str, message: String) -> Refusal {
         "not_found" => (StatusCode::NOT_FOUND, "not_found"),
         "slow_down" => (StatusCode::TOO_MANY_REQUESTS, "slow_down"),
         "stale" => (StatusCode::CONFLICT, "stale"),
+        "too_large" => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+        "files_off" => (StatusCode::FORBIDDEN, "files_off"),
         "busy" => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
         "unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         _ => (StatusCode::BAD_REQUEST, "invalid"),
@@ -119,6 +121,8 @@ pub(crate) struct Panel {
     sessions: Arc<Sessions>,
     certificate: Arc<RwLock<Certificate>>,
     assets: PathBuf,
+    /// Where emoji and category icons are kept, with the other files.
+    files: PathBuf,
     secure: bool,
     started: i64,
     tokens: Mutex<HashMap<String, i64>>,
@@ -136,12 +140,14 @@ impl Panel {
         sessions: Arc<Sessions>,
         certificate: Arc<RwLock<Certificate>>,
         host: &str,
+        files: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
             db: Arc::new(Mutex::new(db)),
             sessions,
             certificate,
             assets: assets(),
+            files,
             secure: !is_loopback(host),
             started: crate::certificate::now(),
             tokens: Mutex::default(),
@@ -305,17 +311,23 @@ impl Panel {
                     "Send JSON.",
                 ));
             }
-            let data = Limited::new(request.into_body(), 64 * 1024)
-                .collect()
-                .await
-                .map_err(|_| {
-                    refuse(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "invalid",
-                        "That request is too large.",
-                    )
-                })?
-                .to_bytes();
+            // An emoji or category icon arrives as base64 in JSON, so its route takes a larger body.
+            let image =
+                path == "/emojis" || (path.starts_with("/categories/") && path.ends_with("/image"));
+            let data = Limited::new(
+                request.into_body(),
+                if image { 512 * 1024 } else { 64 * 1024 },
+            )
+            .collect()
+            .await
+            .map_err(|_| {
+                refuse(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid",
+                    "That request is too large.",
+                )
+            })?
+            .to_bytes();
             let text: &[u8] = if data.is_empty() { b"{}" } else { &data };
             match serde_json::from_slice::<Value>(text) {
                 Ok(Value::Object(body)) => body,
@@ -606,6 +618,87 @@ impl Panel {
             .map_err(|(code, message, _)| refusal(code, message))
     }
 
+    /// Checks an uploaded icon (a custom emoji or a category icon) and keeps
+    /// it in the files folder under a new name. `what` begins the refusals.
+    fn keep_image(
+        &self,
+        body: &Map<String, Value>,
+        what: &str,
+    ) -> Result<(String, &'static str, usize), Refusal> {
+        use base64::{Engine, engine::general_purpose as base};
+        let text: String = (body.get("data").and_then(Value::as_str).unwrap_or(""))
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '=')
+            .collect();
+        let data = (base::STANDARD_NO_PAD.decode(&text))
+            .or_else(|_| base::URL_SAFE_NO_PAD.decode(&text))
+            .unwrap_or_default();
+        if data.is_empty() {
+            return Err(invalid("Choose an image."));
+        }
+        if data.len() > 256 * 1024 {
+            return Err(Refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                format!("{what} can be up to 256 KB."),
+            ));
+        }
+        // Kept and served as the type its bytes prove, whatever it was called.
+        let kind = match &data[..] {
+            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
+            [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => "image/webp",
+            _ => {
+                return Err(invalid(format!(
+                    "{what} is a PNG, GIF, WebP or JPEG image."
+                )));
+            }
+        };
+        let file = crate::structure::random_id("", 16).map_err(|(_, message)| broken(message))?;
+        crate::certificate::write_private(&self.files.join(&file), &data).map_err(broken)?;
+        Ok((file, kind, data.len()))
+    }
+
+    /// Sends an emoji or category icon as the image type its bytes proved,
+    /// never as anything a browser would run.
+    fn image(&self, file: &str, kind: &str, gone: &str) -> Result<Reply, Refusal> {
+        let data = (word(file)
+            .then(|| std::fs::read(self.files.join(file)).ok())
+            .flatten())
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "not_found", gone))?;
+        let mut reply = Response::new(Full::new(Bytes::from(data)));
+        let headers = reply.headers_mut();
+        headers.insert(header::CONTENT_TYPE, kind.parse().map_err(broken)?);
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
+        Ok(reply)
+    }
+
     /// The server's structure and its people: channels, categories, roles, members and bans.
     async fn manage(
         &self,
@@ -677,6 +770,109 @@ impl Panel {
             (&Method::DELETE, ["categories", id]) => {
                 body.insert("categoryId".into(), (*id).into());
                 done(self.change("category.delete", body).await?)
+            }
+            (&Method::PUT, ["categories", id, "image"]) => {
+                let (file, kind, size) = self.keep_image(&body, "A category icon")?;
+                let record = json!({"categoryId": id, "file": file, "type": kind, "size": size});
+                let Value::Object(record) = record else {
+                    unreachable!()
+                };
+                match self.change("category.image", record).await {
+                    Ok(reply) => done(reply),
+                    Err(refused) => {
+                        let _ = std::fs::remove_file(self.files.join(&file));
+                        Err(refused)
+                    }
+                }
+            }
+            (&Method::DELETE, ["categories", id, "image"]) => {
+                body.insert("categoryId".into(), (*id).into());
+                body.remove("file");
+                done(self.change("category.image", body).await?)
+            }
+            // The same path the app is given, so the panel shows `category.image` as it is.
+            (&Method::GET, ["category-icons", id]) => {
+                let id = (*id).to_owned();
+                let found = self
+                    .with(move |db| {
+                        db.query_row(
+                            "SELECT image_file,image_type FROM categories WHERE id=?1 AND image_file IS NOT NULL",
+                            [id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()
+                        .map_err(broken)
+                    })
+                    .await?;
+                let (file, kind) = found.ok_or_else(|| {
+                    refuse(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "That category has no icon.",
+                    )
+                })?;
+                self.image(&file, &kind, "That category has no icon.")
+            }
+            (&Method::GET, ["emojis"]) => {
+                let emojis = self
+                    .with(|db| crate::panel_data::emojis(db).map_err(broken))
+                    .await?;
+                Ok(send(StatusCode::OK, &json!({"emojis": emojis})))
+            }
+            (&Method::POST, ["emojis"]) => {
+                // The name is checked before the image, as the 1.0.0 server does.
+                let name = crate::admin::emoji_name(body.get("name").unwrap_or(&Value::Null))
+                    .map_err(|(code, message)| refusal(code, message))?;
+                let wanted = name.clone();
+                let taken = self
+                    .with(move |db| {
+                        db.prepare("SELECT 1 FROM emojis WHERE name=?1")
+                            .and_then(|mut found| found.exists([wanted]))
+                            .map_err(broken)
+                    })
+                    .await?;
+                if taken {
+                    return Err(invalid(format!(
+                        "There is already an emoji called :{name}:."
+                    )));
+                }
+                let (file, kind, size) = self.keep_image(&body, "An emoji")?;
+                let record = json!({"name": name, "file": file, "type": kind, "size": size});
+                let Value::Object(record) = record else {
+                    unreachable!()
+                };
+                match self.change("emoji.add", record).await {
+                    Ok(reply) => done(reply),
+                    Err(refused) => {
+                        let _ = std::fs::remove_file(self.files.join(&file));
+                        Err(refused)
+                    }
+                }
+            }
+            (&Method::GET, ["emojis", id]) => {
+                let id = (*id).to_owned();
+                let wanted = id.clone();
+                let kind = self
+                    .with(move |db| {
+                        db.query_row("SELECT type FROM emojis WHERE id=?1", [wanted], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()
+                        .map_err(broken)
+                    })
+                    .await?;
+                let kind = kind.ok_or_else(|| {
+                    refuse(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "That emoji no longer exists.",
+                    )
+                })?;
+                self.image(&id, &kind, "That emoji no longer exists.")
+            }
+            (&Method::DELETE, ["emojis", id]) => {
+                body.insert("id".into(), (*id).into());
+                done(self.change("emoji.delete", body).await?)
             }
             (&Method::GET, ["members"]) => {
                 let (online, _) = self.sessions.present();

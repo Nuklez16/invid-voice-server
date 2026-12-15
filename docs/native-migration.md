@@ -271,7 +271,9 @@ The web panel is served by the service on `panelHost`:`panelPort` (plain HTTP on
 
 The panel's channel, category, role, member, ban and inactive-member routes go to the same code a signed-in Admin's requests do, as the panel: every permission, above every role, and not rationed. Connected applications are told of each change as they are of an Admin's. The lists are compared with what the 1.0.0 `Store` reads from the same database. A change made while another program has just written to the database is read again and retried once. Evidence: `control/tests/panel-manage.mjs`.
 
-Outstanding: the panel's category image, emoji, update and service routes; history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
+Custom emoji and category icons are managed from the panel: an upload is checked by its bytes (PNG, GIF, WebP or JPEG, up to 256 KB), kept in the files folder under a new name and served back only as that type; a replaced or removed image is deleted. Applications are sent `emojis` on registering and whenever the list changes. Evidence: `control/tests/panel-manage.mjs`.
+
+Outstanding: the panel's update and service routes; history escrow and auto-update are saved but nothing acts on them yet; the updater; service installation; Windows not yet run. The periodic sweep of unsent attachments was refused before this change because it ran with nobody behind it; it now runs, but no test waits the ten minutes for it.
 
 ### Staged service measurement
 
