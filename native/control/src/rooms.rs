@@ -108,6 +108,11 @@ struct Held {
 
 #[derive(Default)]
 pub(super) struct Rooms {
+    /// A text group agrees keys for one channel's messages and forwards no
+    /// media: its members are told when it is ready instead of being granted.
+    text: bool,
+    /// The generation each text reader was last told is ready.
+    ready: HashMap<String, String>,
     rooms: HashMap<String, Room>,
     grants: HashMap<String, Media>,
     /// Grants of the previous generation kept for people who stayed.
@@ -133,6 +138,40 @@ fn b64(value: &Value, range: std::ops::RangeInclusive<usize>) -> Result<String, 
 }
 
 impl Rooms {
+    /// The group of one channel's text readers.
+    pub fn text() -> Self {
+        Self {
+            text: true,
+            ..Self::default()
+        }
+    }
+
+    fn name(&self, step: &str) -> String {
+        format!("{}.{step}", if self.text { "text" } else { "voice" })
+    }
+
+    /// The generation of a channel's group and whether it is confirmed, for
+    /// one of its members.
+    pub fn current(&self, channel: &str, session: &str) -> Option<(String, bool)> {
+        let room = self.rooms.get(channel)?;
+        (room.members.iter().any(|m| m.session == session))
+            .then(|| (room.generation.clone(), room.ready()))
+    }
+
+    /// A failed text negotiation retires the group. The next prepare must
+    /// include every authorised reader again, even those who timed out.
+    pub fn fail_text(&mut self, now: Instant, out: &mut Vec<Out>) {
+        for (channel, room) in &self.rooms {
+            for member in &room.members {
+                out.push(Out::Tell(
+                    member.session.clone(),
+                    json!({"event":"text.failed","channelId":channel,"generation":room.generation}),
+                ));
+            }
+        }
+        self.sync(Vec::new(), now, out);
+    }
+
     fn closed(member: &Participant) -> Media {
         Media {
             session: member.session.clone(),
@@ -156,6 +195,24 @@ impl Rooms {
         expired: Option<&str>,
         out: &mut Vec<Out>,
     ) {
+        if self.text {
+            if let Some(room) = room {
+                if self.ready.get(&member.session).map(String::as_str) != Some(room) {
+                    self.ready.insert(member.session.clone(), room.to_owned());
+                    out.push(Out::Tell(
+                        member.session.clone(),
+                        json!({"event":"text.ready","channelId":member.channel,"generation":room}),
+                    ));
+                }
+            } else if let Some(expired) = expired {
+                self.ready.remove(&member.session);
+                out.push(Out::Tell(
+                    member.session.clone(),
+                    json!({"event":"text.expired","generation":expired,"channelId":member.channel}),
+                ));
+            }
+            return;
+        }
         if room.is_none() && expired.is_none() {
             return;
         }
@@ -288,6 +345,7 @@ impl Rooms {
             for member in &room.members {
                 let stays = next.and_then(|next| next.iter().find(|m| m.same(member)));
                 if let Some(stays) = stays
+                    && !self.text
                     && self.hold(stays, now, out)
                 {
                     continue;
@@ -325,10 +383,11 @@ impl Rooms {
                 .iter()
                 .map(|m| json!({"device":m.device,"user":m.user,"signingKey":m.signing_key,"sender":m.sender}))
                 .collect();
+            let event = self.name("roster");
             for member in &list {
                 out.push(Out::Tell(
                     member.session.clone(),
-                    json!({"event":"voice.roster","channelId":channel,"generation":generation,"roster":roster}),
+                    json!({"event":event,"channelId":channel,"generation":generation,"roster":roster}),
                 ));
             }
             self.rooms.insert(
@@ -415,6 +474,9 @@ impl Rooms {
         out: &mut Vec<Out>,
     ) -> Result<(), Refusal> {
         let stale = Refusal("stale", "Group membership has changed.");
+        let (text, packages, told) = (self.text, self.name("packages"), self.name("welcome"));
+        let scope = if text { "text." } else { "voice." };
+        let step = request["op"].as_str().and_then(|op| op.strip_prefix(scope));
         let Some(channel) = request["channelId"].as_str() else {
             return Err(stale);
         };
@@ -432,8 +494,8 @@ impl Rooms {
         let leader = room.members[0].session.clone();
         let generation = room.generation.clone();
         let full = room.packages.len() == room.members.len();
-        match request["op"].as_str() {
-            Some("voice.package") if !room.welcome && !room.packages.contains_key(session) => {
+        match step {
+            Some("package") if !room.welcome && !room.packages.contains_key(session) => {
                 let package = if session == leader {
                     String::new()
                 } else {
@@ -444,30 +506,30 @@ impl Rooms {
                     room.welcome = true;
                 } else if room.packages.len() == room.members.len() {
                     room.deadline = now + STAGE;
-                    let packages: Vec<&String> = room.members[1..]
+                    let list: Vec<&String> = room.members[1..]
                         .iter()
                         .map(|m| &room.packages[&m.session])
                         .collect();
                     out.push(Out::Tell(
                         leader,
-                        json!({"event":"voice.packages","channelId":channel,"generation":generation,"packages":packages}),
+                        json!({"event":packages,"channelId":channel,"generation":generation,"packages":list}),
                     ));
                 }
                 Ok(())
             }
-            Some("voice.welcome") if session == leader && !room.welcome && full => {
+            Some("welcome") if session == leader && !room.welcome && full => {
                 let welcome = b64(&request["welcome"], 1..=700_000)?;
                 room.welcome = true;
                 room.deadline = now + STAGE;
                 for member in &room.members[1..] {
                     out.push(Out::Tell(
                         member.session.clone(),
-                        json!({"event":"voice.welcome","channelId":channel,"generation":generation,"welcome":welcome}),
+                        json!({"event":told,"channelId":channel,"generation":generation,"welcome":welcome}),
                     ));
                 }
                 Ok(())
             }
-            Some("voice.confirm") if room.welcome && !room.confirmed.contains(session) => {
+            Some("confirm") if room.welcome && !room.confirmed.contains(session) => {
                 let confirmation = b64(&request["confirmation"], 32..=32)?;
                 if room
                     .confirmation
@@ -483,7 +545,7 @@ impl Rooms {
                 room.confirmation = Some(confirmation);
                 room.confirmed.insert(session.to_owned());
                 if room.ready() {
-                    room.deadline = now + ROTATE;
+                    room.deadline = now + if text { 2 * ROTATE } else { ROTATE };
                     room.packages.clear();
                     room.confirmation = None;
                     let members = room.members.clone();
@@ -495,7 +557,7 @@ impl Rooms {
             }
             // Only the leader validates key packages. It names the device whose
             // package failed, so that member is released rather than the leader.
-            Some("voice.reject") if session == leader && !room.welcome && full => {
+            Some("reject") if session == leader && !room.welcome && full => {
                 let offender = room.members[1..]
                     .iter()
                     .find(|m| request["device"].as_str() == Some(m.device.as_str()))

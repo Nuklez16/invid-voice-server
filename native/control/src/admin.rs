@@ -23,6 +23,8 @@ pub(super) struct Request {
     pub devices: Vec<(String, u64)>,
     /// People kicked and not yet back.
     pub kicked: Vec<u64>,
+    /// The generation of each confirmed text group this device is in, by channel.
+    pub generations: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -54,6 +56,16 @@ pub(super) struct Applied {
     pub rekey: Option<Option<Vec<String>>>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
+    /// A refusal that keeps what was written before it, with its extra fields.
+    pub refusal: Option<(&'static str, String, Map<String, Value>)>,
+    /// Records for every session of one person.
+    pub members: Vec<(u64, Value)>,
+    /// A channel whose text group was just used to seal a message.
+    pub used: Option<String>,
+    /// Someone typing in a channel, told to its other readers.
+    pub typing: Option<(String, u64)>,
+    /// A thread was made: who can see what is read again.
+    pub threads: bool,
 }
 
 /// The requests this module answers.
@@ -71,6 +83,7 @@ pub(super) fn handles(op: &str) -> bool {
             | "key.redeem"
     ) || crate::keys::handles(op)
         || crate::structure::handles(op)
+        || crate::messages::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -433,7 +446,11 @@ pub(super) fn overrides_of(tx: &Transaction<'_>, channel: &str) -> Result<Value,
     Ok(json!({"event":"overrides","channelId":channel,"overrides":list}))
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, Refused> {
+pub(super) fn apply(
+    tx: &Transaction<'_>,
+    state: &mut crate::messages::State,
+    request: &Request,
+) -> Result<Applied, Refused> {
     let record = &request.record;
     let id = i64::try_from(request.actor).map_err(failed)?;
     let access = read_access(tx, id).map_err(failed)?;
@@ -451,6 +468,17 @@ pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, 
     let op = record["op"].as_str().unwrap_or("");
     if matches!(op, "e2ee.keys" | "e2ee.commit") {
         crate::keys::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::messages::handles(op) {
+        crate::messages::apply(tx, state, request, &mut out)?;
+        // A new thread is one more place its channel's readers can see.
+        if out.threads {
+            for &user in &request.online {
+                let id = i64::try_from(user).map_err(failed)?;
+                out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+            }
+        }
         return Ok(out);
     }
     // Who can read each channel with text keys, to see whose readers change.

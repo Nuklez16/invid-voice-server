@@ -36,7 +36,7 @@ fn invalid(message: String) -> Refused {
 }
 
 /// A base64url value without padding, of `min` to `max` bytes.
-fn b64(value: &Value, min: usize, max: usize, what: &str) -> Result<String, Refused> {
+pub(super) fn b64(value: &Value, min: usize, max: usize, what: &str) -> Result<String, Refused> {
     let shape = || invalid(format!("{what} is not valid base64url."));
     let text = value.as_str().ok_or_else(shape)?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
@@ -49,7 +49,7 @@ fn b64(value: &Value, min: usize, max: usize, what: &str) -> Result<String, Refu
     }
 }
 
-fn integer(value: &Value, min: u64, what: &str) -> Result<u64, Refused> {
+pub(super) fn integer(value: &Value, min: u64, what: &str) -> Result<u64, Refused> {
     let found = value.as_u64().or_else(|| {
         (value.as_f64())
             .filter(|n| n.fract() == 0.0 && *n >= 0.0)
@@ -204,20 +204,20 @@ pub(super) fn history(
 }
 
 /// Who can see channels, worked out once for many people.
-struct Viewers {
+pub(super) struct Viewers {
     policy: Policy,
     seen: HashMap<i64, Access>,
 }
 
 impl Viewers {
-    fn load(tx: &Transaction<'_>) -> Result<Self, Refused> {
+    pub fn load(tx: &Transaction<'_>) -> Result<Self, Refused> {
         Ok(Self {
             policy: Policy::load(tx).map_err(failed)?,
             seen: HashMap::new(),
         })
     }
 
-    fn can(&mut self, user: i64, channel: &str) -> Result<bool, Refused> {
+    pub fn can(&mut self, user: i64, channel: &str) -> Result<bool, Refused> {
         if !self.seen.contains_key(&user) {
             self.seen
                 .insert(user, self.policy.access(user).map_err(failed)?);

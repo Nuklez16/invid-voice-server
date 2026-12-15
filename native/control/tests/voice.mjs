@@ -93,10 +93,15 @@ try {
           seen.push(JSON.parse(result.value));
         }
       },
-      async ask(record) {
-        const id = ++n;
-        client.send({ id, ...record });
-        return client.next(r => r.re === id);
+      /** The reply to a request. A channel change over the person's ration waits and goes again, unless `once`. */
+      async ask(record, once = false) {
+        for (;;) {
+          const id = ++n;
+          client.send({ id, ...record });
+          const reply = await client.next(r => r.re === id);
+          if (once || reply.message !== "You're changing channels too quickly.") return reply;
+          await sleep(reply.retryAfter);
+        }
       },
       /** Whether nothing matching arrives within `wait` ms. */
       async quiet(matches, wait = 400) {
@@ -109,7 +114,7 @@ try {
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     // What registration tells a device about itself, taken so later checks see only changes.
-    for (const event of ["channels", "categories", "permissions", "me", "roles", "history"]) client[event] = await client.next(r => r.event === event);
+    for (const event of ["channels", "categories", "permissions", "me", "roles", "history", "reads"]) client[event] = await client.next(r => r.event === event);
     client.devices = (await client.next(r => r.event === "devices")).devices;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
@@ -438,7 +443,8 @@ try {
   const rejoined = (await phone.next(r => r.event === "member.known" && r.member.userId === 9 && r.member.lastSeen)).member;
   assert(rejoined.roleIds.length === 0 && rejoined.lastSeen > 0, JSON.stringify(rejoined));
   assert.deepEqual(fresh.me.me.roles, []);
-  fresh.process.kill();
+  fresh.process.stdin.end();
+  await once(fresh.process, "exit", { signal: AbortSignal.timeout(8000) });
   await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
 
   // Text archive keys: the server checks a commit's shape, signer and recipients, stores the wraps and passes them on.
@@ -504,6 +510,154 @@ try {
   assert.equal((await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", studio.id, 4, remade.devices) })).created, true);
   for (const client of [ana, ben, phone, back]) client.seen.splice(0, client.seen.length, ...client.seen.filter(r => r.event !== "e2ee.commit"));
 
+  // Text: every device reading a channel agrees a group for it, and a message must name that group and the channel's key.
+  const live = deviceId => clients.findLast(c => c.device.deviceId === deviceId && c.process.exitCode === null && c.process.signalCode === null);
+  /** Brings `asker` into the confirmed text group of `channel`; the generation and its members, leader first. */
+  async function gather(channel, asker) {
+    const prepared = await asker.ask({ op: "text.prepare", channelId: channel });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.equal(prepared.ready, false);
+    const { generation, roster } = await asker.next(r => r.event === "text.roster" && r.generation === prepared.generation);
+    const members = roster.map(r => live(r.device));
+    assert(members.every(Boolean) && members.includes(asker), JSON.stringify(roster));
+    const [leader, ...rest] = members;
+    const step = { channelId: channel, generation };
+    assert.equal((await leader.ask({ op: "text.package", ...step, package: null })).ok, true);
+    for (const m of rest) assert.equal((await m.ask({ op: "text.package", ...step, package: "cGFja2FnZQ" })).ok, true);
+    if (rest.length) {
+      assert.equal((await leader.next(r => r.event === "text.packages" && r.generation === generation)).packages.length, rest.length);
+      assert.equal((await leader.ask({ op: "text.welcome", ...step, welcome: "d2VsY29tZQ" })).ok, true);
+      for (const m of rest) await m.next(r => r.event === "text.welcome" && r.generation === generation);
+    }
+    for (const m of members) assert.equal((await m.ask({ op: "text.confirm", ...step, confirmation })).ok, true);
+    for (const m of members) await m.next(r => r.event === "text.ready" && r.generation === generation);
+    return { generation, members };
+  }
+  const bytes = n => Buffer.alloc(n, 7).toString("base64url");
+  const seal = (client, generation, epoch = 4) => ({ epoch, device: client.device.deviceId, iv: bytes(12), ct: bytes(40), v: 2, generation, mls: bytes(64) });
+  assert.deepEqual(ben.reads.reads, []);
+  assert.equal((await ben.ask({ op: "text.prepare", channelId: hidden.id })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "text.package", channelId: studio.id, generation: "none", package: null })).error, "stale");
+  // No group yet: nothing can be sent.
+  assert.equal((await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, "none") })).error, "invalid");
+  const chat = await gather(studio.id, ben);
+  for (const reader of [ana, phone, ben, back]) assert(chat.members.includes(reader));
+  const again2 = await ben.ask({ op: "text.prepare", channelId: studio.id });
+  assert.deepEqual([again2.ok, again2.generation, again2.ready], [true, chat.generation, true]);
+  for (const [change, error] of [[{ sealed: undefined, body: "plain" }, "invalid"], [{ sealed: seal(ben, chat.generation, 3) }, "invalid"], [{ sealed: seal(ben, chat.generation, 5) }, "invalid"],
+    [{ sealed: seal(back, chat.generation) }, "invalid"], [{ sealed: seal(ben, "other") }, "invalid"], [{ sealed: { ...seal(ben, chat.generation), v: 1 } }, "invalid"],
+    [{ sealed: { ...seal(ben, chat.generation), mls: bytes(8) } }, "invalid"], [{ channelId: hidden.id }, "not_found"], [{ replyTo: 999 }, "not_found"],
+    [{ mentions: { roles: ["nope"] } }, "invalid"], [{ mentions: { users: [0] } }, "invalid"], [{ attachmentIds: ["nope"] }, "invalid"]]) {
+    const refusal = await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, chat.generation), ...change });
+    assert.deepEqual([refusal.ok, refusal.error], [false, error], JSON.stringify([change, refusal]));
+  }
+  const sent = (await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, chat.generation), mentions: { users: [3, 2, 99] } })).message;
+  assert.deepEqual([sent.channelId, sent.author.id, sent.body, sent.sealed, sent.deleted, sent.mentions, sent.reactions, sent.thread],
+    [studio.id, 2, "", seal(ben, chat.generation), false, { users: [3, 2, 99], roles: [], everyone: false, here: false }, [], null]);
+  for (const reader of [ana, phone, back, ben]) assert.deepEqual((await reader.next(r => r.event === "message")).message, sent);
+  // Only someone it mentions who can read the channel has it counted, and never the author.
+  assert.deepEqual(await back.next(r => r.event === "read"), { event: "read", channelId: studio.id, lastReadId: 0, mentions: 1 });
+  assert(await ben.quiet(r => r.event === "read"));
+  assert.equal((await back.ask({ op: "read.mark", channelId: studio.id, messageId: 999 })).error, "not_found");
+  assert.equal((await back.ask({ op: "read.mark", channelId: studio.id, messageId: sent.id })).ok, true);
+  assert.deepEqual(await back.next(r => r.event === "read"), { event: "read", channelId: studio.id, lastReadId: sent.id, mentions: 0 });
+  const reply = (await back.ask({ op: "text.send", channelId: studio.id, sealed: seal(back, chat.generation), replyTo: sent.id })).message;
+  assert.deepEqual(reply.replyTo, { id: sent.id, author: { id: 2, username: "ben" }, body: "", sealed: sent.sealed, deleted: false, attachments: 0 });
+  for (const reader of [ana, phone, back, ben]) await reader.next(r => r.event === "message" && r.message.id === reply.id);
+  // History pages by one cursor at a time.
+  const page = await ana.ask({ op: "text.history", channelId: studio.id });
+  assert.deepEqual([page.messages.map(m => m.id), page.hasBefore, page.hasAfter, page.hasMore], [[sent.id, reply.id], false, false, false]);
+  const older = await ana.ask({ op: "text.history", channelId: studio.id, before: reply.id, limit: 1 });
+  assert.deepEqual([older.messages.map(m => m.id), older.hasBefore, older.hasAfter], [[sent.id], false, true]);
+  const newer = await ana.ask({ op: "text.history", channelId: studio.id, after: sent.id });
+  assert.deepEqual([newer.messages.map(m => m.id), newer.hasBefore, newer.hasAfter], [[reply.id], true, false]);
+  assert.equal((await ana.ask({ op: "text.history", channelId: studio.id, before: 1, after: 1 })).error, "invalid");
+  assert.equal((await ana.ask({ op: "text.history", channelId: studio.id, limit: 101 })).error, "invalid");
+  assert.equal((await ben.ask({ op: "text.history", channelId: hidden.id })).error, "not_found");
+  // Only its author edits a message; the edit is sealed like a new one.
+  assert.equal((await back.ask({ op: "text.edit", messageId: sent.id, sealed: seal(back, chat.generation) })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "text.edit", messageId: sent.id, sealed: seal(ben, "other") })).error, "invalid");
+  const edited = (await ben.ask({ op: "text.edit", messageId: sent.id, sealed: { ...seal(ben, chat.generation), ct: bytes(24) } })).message;
+  assert(edited.editedAt >= sent.createdAt && edited.mentions === null && edited.sealed.ct === bytes(24), JSON.stringify(edited));
+  assert.deepEqual(await back.next(r => r.event === "message.updated"), { event: "message.updated", message: edited, edited: true });
+  // Reactions: one emoji, counted for each person once.
+  for (const emoji of ["ok", ":nope:", "\u{1f44d}x", ""]) assert.equal((await back.ask({ op: "reaction.add", messageId: sent.id, emoji })).error, "invalid");
+  assert.equal((await back.ask({ op: "reaction.add", messageId: 999, emoji: "\u{1f44d}" })).error, "not_found");
+  for (const client of [back, back, ana]) assert.equal((await client.ask({ op: "reaction.add", messageId: sent.id, emoji: "\u{1f44d}" })).ok, true);
+  await ben.next(r => r.event === "message.updated" && r.message.reactions[0]?.userIds.length === 2);
+  assert.equal((await back.ask({ op: "reaction.remove", messageId: sent.id, emoji: "\u{1f44d}" })).ok, true);
+  assert.deepEqual((await ben.next(r => r.event === "message.updated" && r.message.reactions[0]?.userIds.join() === "1")).message.reactions, [{ emoji: "\u{1f44d}", userIds: [1] }]);
+  // Pins need text.manage.
+  assert.equal((await back.ask({ op: "message.pin", messageId: sent.id })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "message.pin", messageId: sent.id })).ok, true);
+  assert.deepEqual(await back.next(r => r.event === "pins"), { event: "pins", channelId: studio.id });
+  const pinned = (await back.ask({ op: "pins.list", channelId: studio.id })).messages;
+  assert.deepEqual([pinned.length, pinned[0].id, pinned[0].pinnedBy], [1, sent.id, 1]);
+  assert.equal((await phone.ask({ op: "message.unpin", messageId: sent.id })).ok, true);
+  await back.next(r => r.event === "pins");
+  assert.deepEqual((await back.ask({ op: "pins.list", channelId: studio.id })).messages, []);
+  // Typing reaches the channel's other readers, not the typist's own devices, and not more than once in a while.
+  assert.equal((await ana.ask({ op: "typing", channelId: studio.id })).ok, true);
+  assert.deepEqual(await ben.next(r => r.event === "typing"), { event: "typing", channelId: studio.id, userId: 1 });
+  assert(await phone.quiet(r => r.event === "typing"));
+  assert.equal((await ana.ask({ op: "typing", channelId: studio.id })).ok, true);
+  await back.next(r => r.event === "typing");
+  assert(await back.quiet(r => r.event === "typing"));
+  // A thread hangs off a message; its starter renames it and a moderator locks it.
+  assert.equal((await ben.ask({ op: "thread.create", channelId: studio.id, name: "  ", messageId: sent.id })).error, "invalid");
+  assert.equal((await ben.ask({ op: "thread.create", channelId: studio.id, name: "Plans", messageId: 999 })).error, "not_found");
+  const thread = (await ben.ask({ op: "thread.create", channelId: studio.id, name: "Plans", messageId: sent.id })).thread;
+  assert.deepEqual([thread.kind, thread.parentId, thread.originId, thread.creatorId, thread.archived, thread.locked, thread.count], ["thread", studio.id, sent.id, 2, false, false, 0]);
+  assert.deepEqual(await ana.next(r => r.event === "thread"), { event: "thread", thread });
+  assert.deepEqual((await ana.next(r => r.event === "message.updated" && r.message.thread)).message.thread, { id: thread.id, name: "Plans", count: 0, lastAt: null });
+  assert.equal((await ben.ask({ op: "thread.create", channelId: studio.id, name: "Again", messageId: sent.id })).error, "invalid");
+  assert.equal((await ben.ask({ op: "thread.create", channelId: thread.id, name: "Nested" })).error, "invalid");
+  assert.deepEqual((await back.ask({ op: "threads.list", channelId: studio.id })).threads.map(t => t.id), [thread.id]);
+  assert.equal((await back.ask({ op: "thread.update", threadId: thread.id, name: "Mine" })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "thread.update", threadId: thread.id, locked: true })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "thread.update", threadId: thread.id, name: "Plans for June" })).thread.name, "Plans for June");
+  await ana.next(r => r.event === "message.updated" && r.message.thread?.name === "Plans for June");
+  // The thread is a conversation of its own: its readers agree a group for it, and it needs its own key.
+  const side = await gather(thread.id, back);
+  assert.equal((await back.ask({ op: "text.send", channelId: thread.id, sealed: seal(back, side.generation) })).error, "invalid");
+  assert.equal((await phone.ask({ op: "thread.update", threadId: thread.id, locked: true, archived: true })).thread.locked, true);
+  assert.equal((await ben.ask({ op: "thread.update", threadId: thread.id, archived: false })).error, "forbidden");
+  assert.deepEqual((await back.ask({ op: "threads.list", channelId: studio.id, archived: true })).threads.map(t => t.archived), [true]);
+  assert.deepEqual((await back.ask({ op: "threads.list", channelId: studio.id })).threads, []);
+  // Deleting: the author, or someone with text.manage. The row stays, emptied.
+  assert.equal((await back.ask({ op: "text.delete", messageId: sent.id })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "text.delete", messageId: sent.id })).ok, true);
+  const gone = (await ben.next(r => r.event === "message.updated" && r.message.deleted)).message;
+  assert.deepEqual([gone.id, gone.sealed, gone.mentions, gone.reactions, gone.replyTo], [sent.id, null, null, [], null]);
+  assert.equal((await ben.ask({ op: "text.edit", messageId: sent.id, sealed: seal(ben, chat.generation) })).error, "not_found");
+  assert.equal((await ana.ask({ op: "text.history", channelId: studio.id })).messages[1].replyTo.deleted, true);
+  // Channel changes are rationed for each person, allowed or not.
+  const hurried = [];
+  for (let i = 0; i < 12; i += 1) hurried.push((await back.ask({ op: "channel.create", name: "Flood" }, true)).error);
+  assert(hurried.slice(0, 10).every(error => error === "forbidden") && hurried[11] === "slow_down", JSON.stringify(hurried));
+  // A newcomer changes who reads the channel: the old group ends and a message sealed for it is refused.
+  const ivy = await connect(11, "ivy");
+  await ben.next(r => r.event === "text.expired" && r.generation === chat.generation && r.channelId === studio.id);
+  assert.equal((await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, chat.generation) })).error, "invalid");
+  const wider = await gather(studio.id, ivy);
+  assert.equal(wider.members.length, chat.members.length + 1);
+  // Anti-spam: eight messages in ten seconds, then refusals; three of those time the sender out of text.
+  for (let i = 0; i < 8; i += 1) assert.equal((await ivy.ask({ op: "text.send", channelId: studio.id, sealed: seal(ivy, wider.generation) })).ok, true);
+  for (let i = 0; i < 3; i += 1) {
+    const slow = await ivy.ask({ op: "text.send", channelId: studio.id, sealed: seal(ivy, wider.generation) });
+    assert(slow.error === "slow_down" && slow.retryAfter > 0 && slow.retryAfter <= 10000, JSON.stringify(slow));
+  }
+  assert((await ivy.next(r => r.event === "me" && r.me.timeoutUntil)).me.timeoutUntil > Date.now());
+  const hushed = await ivy.ask({ op: "text.send", channelId: studio.id, sealed: seal(ivy, wider.generation) });
+  assert(hushed.error === "timed_out" && hushed.timeoutUntil > Date.now() && hushed.retryAfter > 0, JSON.stringify(hushed));
+  assert.equal((await ivy.ask({ op: "reaction.add", messageId: reply.id, emoji: "\u{1f44d}" })).error, "timed_out");
+  ivy.process.stdin.end();
+  await once(ivy.process, "exit", { signal: AbortSignal.timeout(8000) });
+  await ben.next(r => r.event === "text.expired" && r.generation === wider.generation);
+  for (const client of [ana, ben, phone, back]) {
+    client.seen.splice(0, client.seen.length, ...client.seen.filter(r => !/^(message|text\.|typing|thread|pins|read|e2ee\.)/.test(r.event ?? "") && r.event !== "member.known"));
+  }
+
   // Moderation needs the permission and a higher role than the target.
   const refused = await ben.ask({ op: "member.kick", userId: 3 });
   assert.deepEqual([refused.ok, refused.error], [false, "forbidden"]);
@@ -567,7 +721,8 @@ try {
       ["ana|member.roles|ben: Mods", "ana|member.roles|ben: none", "ana|member.roles|cal: Admin"]);
     assert.equal(all.filter(entry => entry.includes("|channel.permissions|Lobby: ")).length, 3);
     const log = all.filter(entry => /\|member\.(mute|unmute|move|timeout|kick|ban)\|/.test(entry));
-    assert.deepEqual(log, ["ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
+    assert.deepEqual(all.filter(entry => entry.includes("|message.delete|")), [`ana|message.delete|ben in ${studio.id}`]);
+    assert.deepEqual(log, ["anti-spam|member.timeout|ivy: 5 minutes", "ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
       "ana|member.timeout|ben: 5 minutes", "ana|member.kick|cal: round is over", "ana|member.ban|ben: spam"]);
     assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=2").get().n, 1);
     saved.close();

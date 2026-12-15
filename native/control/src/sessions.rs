@@ -61,6 +61,8 @@ struct Entry {
     /// what changed is sent again.
     seen: HashMap<String, String>,
     opened: Instant,
+    /// Channels and threads this member can see.
+    visible: HashSet<String>,
     /// The connection figures this device last reported, and when.
     stats: Option<(Instant, Value)>,
     frame_ms: u32,
@@ -72,6 +74,8 @@ struct Entry {
 /// How long a dropped connection's place in a full channel is kept for it.
 const SEAT: Duration = Duration::from_secs(120);
 /// Pokes one person may send in a window, to anyone.
+/// Channel and category changes one person may make at once; one more each second.
+const CHANGES: f64 = 10.0;
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// How long a device has to answer a request for a text epoch, and how
@@ -103,6 +107,10 @@ struct Voice {
     strikes: HashMap<String, (u32, Instant)>,
     /// When each leader reported a bad key package, by device.
     rejects: HashMap<String, Vec<Instant>>,
+    /// What each person has left to spend on channel and category changes.
+    budgets: HashMap<u64, (f64, Instant)>,
+    /// The groups that protect each channel's text.
+    texts: crate::texts::Texts,
     /// When each person last poked someone, to keep pokes from flooding.
     pokes: HashMap<u64, Vec<Instant>>,
     /// Channels owed a new text epoch, and which device was asked for it.
@@ -211,6 +219,123 @@ impl Sessions {
             voice.rooms.sync(Self::participants(entries), now, &mut out);
             self.apply(entries, &mut voice, out, now);
         }
+        // Text groups follow who is connected and may read each channel.
+        let mut out = Vec::new();
+        (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
+        self.text_tells(out);
+    }
+
+    fn tell_text(&self, session: &str, record: Value) -> bool {
+        self.relay
+            .apply(Command::Deliver {
+                session: Some(session.to_owned()),
+                sessions: vec![],
+                record,
+                text: true,
+            })
+            .is_ok()
+    }
+
+    /// What text groups have to say to their readers.
+    fn text_tells(&self, out: Vec<Out>) {
+        for item in out {
+            if let Out::Tell(session, record) = item {
+                self.tell_text(&session, record);
+            }
+        }
+    }
+
+    /// The connected devices that may read a channel's text, in the order
+    /// they registered: the first leads the channel's group.
+    fn readers(entries: &HashMap<String, Entry>, channel: &str) -> Vec<Participant> {
+        let mut list: Vec<(u64, Participant)> = (entries.iter())
+            .filter(|(_, e)| e.member.is_some() && e.visible.contains(channel))
+            .map(|(id, e)| {
+                let reader = Participant {
+                    session: id.clone(),
+                    device: e.device.clone(),
+                    sender: e.lease.sender(),
+                    user: e.user,
+                    channel: channel.to_owned(),
+                    microphone: false,
+                    screenshare: false,
+                    bitrate: 0,
+                    frame_ms: e.frame_ms,
+                    signing_key: e.signing_key.clone(),
+                };
+                (e.order, reader)
+            })
+            .collect();
+        list.sort_by_key(|(order, _)| *order);
+        list.into_iter().map(|(_, reader)| reader).collect()
+    }
+
+    /// A step in agreeing a channel's text group.
+    fn text_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let now = Instant::now();
+        let channel = record["channelId"].as_str().unwrap_or("").to_owned();
+        let mut out = Vec::new();
+        let mut voice = self.voice.lock().expect("voice");
+        let reply = if record["op"] == "text.prepare" {
+            let readers = Self::readers(entries, &channel);
+            match voice.texts.prepare(&channel, id, readers, now, &mut out) {
+                Ok((generation, ready)) => {
+                    json!({"re":re,"ok":true,"generation":generation,"ready":ready})
+                }
+                Err(crate::texts::Busy(code, message, wait)) => {
+                    let mut refusal = json!({"re":re,"ok":false,"error":code,"message":message});
+                    if let Some(wait) = wait {
+                        refusal["retryAfter"] = wait.into();
+                    }
+                    refusal
+                }
+            }
+        } else {
+            match voice.texts.handle(id, record, now, &mut out) {
+                Ok(()) => json!({"re":re,"ok":true}),
+                Err(crate::rooms::Refusal(code, message)) => {
+                    json!({"re":re,"ok":false,"error":code,"message":message})
+                }
+            }
+        };
+        let mut left = false;
+        for item in out {
+            match item {
+                Out::Tell(session, record) => {
+                    self.tell_text(&session, record);
+                }
+                Out::Reject { offender, leader } => {
+                    let key = entries.get(&leader).map(|e| e.device.clone());
+                    let recent = key.map_or(0, |device| {
+                        let list = voice.rejects.entry(device).or_default();
+                        list.retain(|at| now.saturating_duration_since(*at) < STRIKE_MAX);
+                        list.push(now);
+                        list.len()
+                    });
+                    if recent > REJECTS_PER_LEADER {
+                        // A leader rejecting everyone is the likelier fault.
+                        left |= self.eject(entries, &mut voice, &leader, true, now);
+                    } else {
+                        // The device whose key package failed sits out; the rest start again.
+                        voice.texts.strike(&channel, &offender, now);
+                        let mut out = Vec::new();
+                        (voice.texts).sync(
+                            |channel| Self::readers(entries, channel),
+                            now,
+                            &mut out,
+                        );
+                        self.text_tells(out);
+                    }
+                }
+                Out::Publish(_) => {}
+            }
+        }
+        drop(voice);
+        if left {
+            self.refresh(entries);
+        }
+        reply
     }
 
     fn participants(entries: &HashMap<String, Entry>) -> Vec<Participant> {
@@ -330,7 +455,16 @@ impl Sessions {
         // One announcement for each registered device that goes.
         if entry.member.is_some() {
             self.changed.notify_one();
-            self.voice.lock().expect("voice").redispatch = true;
+            {
+                let mut voice = self.voice.lock().expect("voice");
+                voice.redispatch = true;
+                // The text groups it was reading go on without it.
+                voice.texts.forget(id);
+                let mut out = Vec::new();
+                let now = Instant::now();
+                (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
+                self.text_tells(out);
+            }
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
@@ -371,12 +505,52 @@ impl Sessions {
                 );
             }
         }
+        // Each of these can send everyone a channel list, so one person
+        // looping them would flood every connection.
+        if matches!(
+            record["op"].as_str(),
+            Some(
+                "channel.create"
+                    | "channel.update"
+                    | "channel.delete"
+                    | "channel.reorder"
+                    | "channel.permissions"
+                    | "category.create"
+                    | "category.update"
+                    | "category.delete"
+            )
+        ) {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            if voice.budgets.len() > 10_000 {
+                voice.budgets.clear();
+            }
+            let (tokens, at) = voice.budgets.entry(entry.user).or_insert((CHANGES, now));
+            *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64()).min(CHANGES);
+            *at = now;
+            if *tokens < 1.0 {
+                let wait = ((1.0 - *tokens) * 1000.0).ceil() as u64;
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing channels too quickly.","retryAfter":wait}),
+                );
+            }
+            *tokens -= 1.0;
+        }
         let mut online: Vec<u64> = (entries.values())
             .filter(|e| e.member.is_some())
             .map(|e| e.user)
             .collect();
         online.sort_unstable();
         online.dedup();
+        // One lock at a time: a guard taken inside the request would be held to its end.
+        let (kicked, generations) = {
+            let voice = self.voice.lock().expect("voice");
+            let generations = match record["op"].as_str() {
+                Some("text.send" | "text.edit") => voice.texts.generations(id),
+                _ => HashMap::new(),
+            };
+            (voice.kicked.iter().copied().collect(), generations)
+        };
         let request = crate::admin::Request {
             actor: entry.user,
             actor_name: entry.name.clone(),
@@ -384,14 +558,19 @@ impl Sessions {
             online,
             device: entry.device.clone(),
             devices: Self::devices(entries),
-            kicked: (self.voice.lock().expect("voice").kicked.iter().copied()).collect(),
+            kicked,
+            generations,
         };
+        let text = record["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("text."));
         let Some(done) = self.security.database.administer(request) else {
             return Some(
                 json!({"re":re,"ok":false,"error":"busy","message":"The server is busy. Try again."}),
             );
         };
         let (owner, id) = (self.clone(), id.to_owned());
+        let record_id = re.clone();
         tokio::spawn(async move {
             let mut left = None;
             let mut rekey = None;
@@ -400,9 +579,21 @@ impl Sessions {
                     let mut reply = std::mem::take(&mut change.reply);
                     left = change.left;
                     rekey = change.rekey.take();
+                    let refusal = change.refusal.take();
                     owner.applied(change);
                     reply.insert("re".into(), re);
-                    reply.insert("ok".into(), true.into());
+                    match refusal {
+                        None => {
+                            reply.insert("ok".into(), true.into());
+                        }
+                        Some((code, message, extra)) => {
+                            reply = extra;
+                            reply.insert("re".into(), record_id.clone());
+                            reply.insert("ok".into(), false.into());
+                            reply.insert("error".into(), code.into());
+                            reply.insert("message".into(), message.into());
+                        }
+                    }
                     Value::Object(reply)
                 }
                 Ok(Err((code, message))) => {
@@ -412,7 +603,10 @@ impl Sessions {
                     json!({"re":re,"ok":false,"error":"unavailable","message":"The server could not save that."})
                 }
             };
-            owner.tell(&id, reply);
+            match text {
+                true => owner.tell_text(&id, reply),
+                false => owner.tell(&id, reply),
+            };
             if rekey.is_some() {
                 owner.rekey(rekey).await;
             }
@@ -545,6 +739,7 @@ impl Sessions {
         });
         entry.manage = state.manage;
         entry.overseer = state.overseer;
+        entry.visible = state.visible.clone();
         let mut changed = Vec::new();
         for record in &state.events {
             let text = record.to_string();
@@ -659,6 +854,15 @@ impl Sessions {
                 out.push((id.clone(), record.clone()));
             }
         }
+        if let Some(channel) = &change.used {
+            let mut voice = self.voice.lock().expect("voice");
+            voice.texts.touch(channel, Instant::now());
+        }
+        for (user, record) in &change.members {
+            for (id, _) in (entries.iter()).filter(|(_, e)| e.user == *user && e.member.is_some()) {
+                out.push((id.clone(), record.clone()));
+            }
+        }
         if let Some((from, to, record)) = &change.poke {
             let mut voice = self.voice.lock().expect("voice");
             voice.pokes.entry(*from).or_default().push(Instant::now());
@@ -739,25 +943,29 @@ impl Sessions {
             groups.push((registered(&|e| e.overseer), record));
         }
         for (channel, record) in change.viewers {
-            // The permissions record lists exactly the channels a session sees.
-            let key = format!("{}:", Value::String(channel));
-            let sees = |e: &Entry| {
-                e.seen
-                    .get("permissions")
-                    .is_some_and(|sent| sent.contains(&key))
-            };
-            groups.push((registered(&sees), record));
+            groups.push((registered(&|e| e.visible.contains(&channel)), record));
+        }
+        if let Some((channel, typist)) = change.typing {
+            // Not to the typist's own devices.
+            let others = registered(&|e| e.user != typist && e.visible.contains(&channel));
+            let record = json!({"event":"typing","channelId":channel,"userId":typist});
+            groups.push((others, record));
         }
         for (session, record) in out {
             self.tell(&session, record);
         }
         for (sessions, record) in groups {
             if !sessions.is_empty() {
+                // Messages go out on the text stream, in order with each other.
+                let text = matches!(
+                    record["event"].as_str(),
+                    Some("message" | "message.updated")
+                );
                 let _ = self.relay.apply(Command::Deliver {
                     session: None,
                     sessions,
                     record,
-                    text: false,
+                    text,
                 });
             }
         }
@@ -1283,6 +1491,7 @@ impl Sessions {
                 overseer: false,
                 seen: HashMap::new(),
                 opened: Instant::now(),
+                visible: HashSet::new(),
                 stats: None,
                 frame_ms: 10,
                 order: 0,
@@ -1304,6 +1513,9 @@ impl Sessions {
             .strikes
             .retain(|_, (_, until)| *until + STRIKE_MAX > now);
         let mut out = Vec::new();
+        let mut told = Vec::new();
+        voice.texts.maintain(now, &mut told);
+        self.text_tells(told);
         let (stalled, unattributed) = voice.rooms.maintain(now, &mut out);
         let mut left = self.apply(&mut entries, &mut voice, out, now);
         for session in stalled {
@@ -1337,6 +1549,7 @@ impl Sessions {
             frame_ms,
             devices,
             known,
+            visible,
         }) = saved
             && entry.saving
             && {
@@ -1417,6 +1630,7 @@ impl Sessions {
             registered.manage = manage;
             registered.frame_ms = frame_ms;
             registered.overseer = overseer;
+            registered.visible = visible;
             registered.seen = seen;
             {
                 let mut voice = self.voice.lock().expect("voice");
@@ -1430,6 +1644,8 @@ impl Sessions {
             registered.saving = false;
             registered.deadline = None;
             registered.challenge.clear();
+            // One more reader for the text groups of the channels it can see.
+            self.refresh(&mut entries);
             return;
         }
         self.drop_entry(&mut entries, id, false);
@@ -1447,6 +1663,33 @@ impl Sessions {
             entries.remove(id);
             return;
         }
+        if event["event"] == "record"
+            && event["text"] == true
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some(
+                    "text.prepare"
+                        | "text.package"
+                        | "text.welcome"
+                        | "text.confirm"
+                        | "text.reject"
+                )
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.text_op(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if !self.tell_text(id, reply) {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
         if event["event"] == "record"
             && event["text"] == false
             && entry.member.is_some()
@@ -1520,19 +1763,23 @@ impl Sessions {
         let Some(entry) = entries.get_mut(id) else {
             return;
         };
+        // Requests named `text.` travel on the text stream, and are answered there.
+        let text = event["text"] == true;
         if event["event"] == "record"
-            && event["text"] == false
             && entry.member.is_some()
-            && event["record"]["op"]
-                .as_str()
-                .is_some_and(crate::admin::handles)
+            && (event["record"]["op"].as_str())
+                .is_some_and(|op| crate::admin::handles(op) && op.starts_with("text.") == text)
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
             let reply = match admitted {
                 Ok(()) => self.administer(&entries, id, &event["record"]),
                 Err(busy) => Some(busy),
             };
-            if reply.is_some_and(|reply| !self.tell(id, reply)) {
+            let told = |reply| match text {
+                true => self.tell_text(id, reply),
+                false => self.tell(id, reply),
+            };
+            if reply.is_some_and(|reply| !told(reply)) {
                 self.drop_entry(&mut entries, id, true);
             }
             return;

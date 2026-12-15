@@ -104,6 +104,7 @@ pub(super) struct Registered {
     pub devices: Vec<Value>,
     /// `member.known`, when this sign-in changes the member list.
     pub known: Option<Value>,
+    pub visible: std::collections::HashSet<String>,
 }
 
 pub(super) struct Registration {
@@ -198,6 +199,7 @@ impl Registration {
             manage,
             events,
             overseer,
+            visible,
         } = snapshot(&tx, user)?;
         let frame_ms = tx
             .prepare_cached("SELECT value FROM settings WHERE key='voiceFrameMs'")?
@@ -205,6 +207,10 @@ impl Registration {
             .optional()?
             .map_or(10, |value| if value == "5" { 5 } else { 10 });
         let devices = bundles(&tx)?;
+        let mut events = events;
+        // Unread counts, once: later changes arrive as `read` records.
+        let reads = crate::messages::reads(&tx, user)?;
+        events.push(json!({"event":"reads","reads":reads}));
         let known = match announce {
             true => crate::admin::known(&tx, user).map_err(|(_, message)| message)?,
             false => None,
@@ -223,6 +229,7 @@ impl Registration {
             frame_ms,
             devices,
             known,
+            visible,
         })
     }
 }
@@ -236,6 +243,8 @@ pub(super) struct Snapshot {
     pub events: Vec<Value>,
     /// May ban, and so is told when the ban list changes.
     pub overseer: bool,
+    /// Every channel and thread this member can see, whose text they may read.
+    pub visible: std::collections::HashSet<String>,
 }
 
 pub(super) fn snapshot(
@@ -264,7 +273,19 @@ pub(super) fn snapshot(
     // The history device's public keys, so applications wrap text epochs for it.
     let history = crate::keys::history(tx)?.map(|(_, bundle)| bundle);
     events.push(json!({"event":"history","history":history}));
+    let mut seeing = crate::permissions::read_access(tx, user)?;
+    let visible = tx
+        .prepare_cached("SELECT id FROM channels")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|id| {
+            let grants = seeing.channel(id);
+            grants.is_some_and(|grants| grants.contains(crate::permissions::Permission::View))
+        })
+        .collect();
     Ok(Snapshot {
+        visible,
         overseer: access
             .server()
             .contains(crate::permissions::Permission::Ban),
@@ -490,6 +511,7 @@ pub(super) fn bundles(
 fn administer(
     db: &mut Connection,
     version: i64,
+    state: &mut crate::messages::State,
     request: &crate::admin::Request,
 ) -> Result<crate::admin::Applied, Refused> {
     let failed = || ("unavailable", "The server could not save that.".to_owned());
@@ -499,7 +521,7 @@ fn administer(
     if !unchanged(&tx, version) {
         return Err(failed());
     }
-    let applied = crate::admin::apply(&tx, request)?;
+    let applied = crate::admin::apply(&tx, state, request)?;
     tx.commit().map_err(|_| failed())?;
     Ok(applied)
 }
@@ -534,6 +556,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("voice-db".into())
             .spawn(move || {
+                let mut texts = crate::messages::State::default();
                 while let Some(work) = rx.blocking_recv() {
                     match work {
                         Work::Policy(done) => {
@@ -571,7 +594,7 @@ impl Worker {
                             );
                         }
                         Work::Administer(request, done) => {
-                            let _ = done.send(administer(&mut db, version, &request));
+                            let _ = done.send(administer(&mut db, version, &mut texts, &request));
                         }
                     }
                 }
