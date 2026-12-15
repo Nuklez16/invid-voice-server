@@ -14,8 +14,27 @@ $original = [IO.File]::ReadAllBytes($hostsFile)
 $priorCA = $env:NODE_EXTRA_CA_CERTS
 $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'signed-bridge')
 function Invoke-InstalledUpdate {
-  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File (Join-Path $ProgramDir 'update.ps1') -Install *> $null
-  return $LASTEXITCODE
+  # Run the installed script out of process, as the real scheduled task does.
+  # The 1.0.0 wrapper tries its removed node.exe one last time after the
+  # native installer reports completion. PowerShell 5.1 turns redirected
+  # stderr from that wrapper into a terminating error in this test shell.
+  $script = Join-Path $ProgramDir 'update.ps1'
+  $stderr = Join-Path $work.FullName 'updater.stderr'
+  $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Install" `
+    -RedirectStandardError $stderr -PassThru -NoNewWindow
+  if (!$process.WaitForExit(300000)) { throw 'Installed updater timed out.' }
+  $diagnostics = [IO.File]::ReadAllText($stderr)
+  if ($diagnostics.Trim()) {
+    $legacy = Join-Path $ProgramDir 'node.exe'
+    if (!$Feed -or !(Test-Path valid) -or (Test-Path $legacy) -or
+        !$diagnostics.Contains("The term '$legacy' is not recognized") -or
+        !$diagnostics.Contains('CommandNotFoundException')) {
+      throw "Unexpected installed updater diagnostics: $diagnostics"
+    }
+    Write-Output 'Observed the legacy post-install Node lookup.' | Out-Host
+  }
+  return $process.ExitCode
 }
 function Read-UpdateStatus {
   Get-Content (Join-Path $ProgramDir 'state\update.json') -Raw | ConvertFrom-Json
@@ -47,6 +66,10 @@ try {
   New-Item -Path (Join-Path $work.FullName 'retry') -ItemType File | Out-Null
   $retryExit = Invoke-InstalledUpdate
   $status = Read-UpdateStatus
+  if ($Feed -and ($status.current -ne $target -or (Test-Path "$ProgramDir.update") -or
+      !(Test-Path (Join-Path $ProgramDir 'invid-voice.exe')))) {
+    throw 'Native status, executable or staging cleanup did not verify.'
+  }
   if ($retryExit -ne 0 -or !(Test-Path valid) -or $status.state -ne 'done' -or $status.target -ne $target) {
     Write-UpdateDiagnostics
     throw "Signed retry failed (exit $retryExit, $($status.state): $($status.message))."
