@@ -224,7 +224,15 @@ Registration now announces `member.known` when someone is new, renamed or back a
 
 Evidence: `control/tests/voice.mjs`.
 
-Still outstanding: deleting a thread through `channel.delete` (refused as unavailable until text is ported); a text re-key when a channel's viewers or devices change, which belongs with the text port and must land before this server carries text; category icon upload (panel); `ping` in `member.info` is null (the relay does not report a round trip yet); the `timeoutUntil` and `retryAfter` fields on a timed-out poke's refusal. An external database change still revokes every session, by design, until this service is the only writer.
+### Text archive keys
+
+`e2ee.keys`, `e2ee.commit` and `device.remove` are handled (`control/src/keys.rs`). A commit's shape, wrap hashes, signer (a registered device of the person sending it) and recipients (registered devices of people who can see the channel, and the history device) are checked as the 1.0.0 server checks them; a new epoch and its wraps are stored in one transaction and each wrap is passed to its device if connected. A second key for an existing epoch is dropped, a share adds wraps, and wraps for someone kicked and not yet back are withheld. A device that lacks epochs has the connected holders who can still see the channel asked with `e2ee.need`, at most every 30 seconds per channel and device. Registration and changes send `history` (the history device's public keys, or null).
+
+Channels with text keys are owed a new epoch after a ban, a kick, a device removal or a person leaving (all of them), and when who can read a channel changes through roles, overrides or channel changes (those channels). The longest-connected device that can still see the channel is asked with `e2ee.rekey`; one silent for 30 seconds is passed over for the next, and the request is dropped once the epoch exists. What is owed is held in memory, as in the 1.0.0 server.
+
+Evidence: `control/tests/voice.mjs` and a unit test for commit parsing and the signed bytes.
+
+Still outstanding: the history device's own shares (it is told of and asked for, but this server does not yet open its wraps to share them with newcomers), and removing devices unseen for 90 days; deleting a thread through `channel.delete` (refused as unavailable until text is ported); category icon upload (panel); `ping` in `member.info` is null (the relay does not report a round trip yet); the `timeoutUntil` and `retryAfter` fields on a timed-out poke's refusal. An external database change still revokes every session, by design, until this service is the only writer.
 
 ### Staged service measurement
 

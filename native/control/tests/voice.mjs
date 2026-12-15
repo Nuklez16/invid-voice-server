@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Store } from "../../../src/store.ts";
 import { ADMIN_ROLE } from "../../../src/permissions.ts";
 import { makeSelfSigned } from "../../../src/tls.ts";
-import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
+import { makeIssuer, makeDevice, makeCommit } from "../../../test/helpers.ts";
 
 const [, , program, peer, probe] = process.argv;
 const dir = mkdtempSync(join(tmpdir(), "invid-voice-"));
@@ -109,7 +109,7 @@ try {
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     // What registration tells a device about itself, taken so later checks see only changes.
-    for (const event of ["channels", "categories", "permissions", "me", "roles"]) client[event] = await client.next(r => r.event === event);
+    for (const event of ["channels", "categories", "permissions", "me", "roles", "history"]) client[event] = await client.next(r => r.event === event);
     client.devices = (await client.next(r => r.event === "devices")).devices;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
@@ -440,6 +440,69 @@ try {
   assert.deepEqual(fresh.me.me.roles, []);
   fresh.process.kill();
   await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
+
+  // Text archive keys: the server checks a commit's shape, signer and recipients, stores the wraps and passes them on.
+  assert.equal(ben.history.history, null);
+  const none = await ben.ask({ op: "e2ee.keys", channelId: studio.id });
+  assert.deepEqual([none.ok, none.latest, none.epochs], [true, 0, []]);
+  assert.equal((await ben.ask({ op: "e2ee.keys", channelId: hidden.id })).error, "not_found");
+  const ids = clients => clients.map(client => client.device.deviceId);
+  const first = makeCommit(ben.device, "text", studio.id, 1, ids([ben, phone]));
+  for (const [commit, error] of [[makeCommit(ben.device, "voice", studio.id, 1, ids([ben])), "invalid"], [{ ...first, createdAt: first.createdAt + 1 }, "invalid"],
+    [makeCommit(phone.device, "text", studio.id, 1, ids([ben])), "invalid"], [makeCommit(ben.device, "text", studio.id, 1, [makeDevice(50).deviceId]), "invalid"],
+    [makeCommit(ben.device, "text", studio.id, 3, ids([ben])), "stale"], [makeCommit(ben.device, "text", hidden.id, 1, ids([ben])), "not_found"],
+    [{ ...first, pairs: [...first.pairs].reverse() }, "invalid"], [{ ...first, wraps: [] }, "invalid"]]) {
+    assert.equal((await ben.ask({ op: "e2ee.commit", commit })).error, error, JSON.stringify(commit).slice(0, 200));
+  }
+  const made = await ben.ask({ op: "e2ee.commit", commit: first });
+  assert.deepEqual([made.created, made.stored.sort()], [true, ids([ben, phone]).sort()]);
+  const got = (await phone.next(r => r.event === "e2ee.commit")).commit;
+  assert.deepEqual([got.epoch, got.sender, got.sig, got.pairs, got.wraps.length, got.wraps[0].device], [1, ben.device.deviceId, first.sig, first.pairs, 1, phone.device.deviceId]);
+  assert.equal((await ben.next(r => r.event === "e2ee.commit")).commit.wraps[0].device, ben.device.deviceId);
+  // A second key for an epoch that exists is dropped; a share adds wraps to it.
+  assert.deepEqual((await phone.ask({ op: "e2ee.commit", commit: makeCommit(phone.device, "text", studio.id, 1, ids([back])) })).stored, []);
+  const share = await ben.ask({ op: "e2ee.commit", commit: { ...makeCommit(ben.device, "text", studio.id, 1, ids([back, phone])), share: true } });
+  assert.deepEqual([share.created, share.stored], [false, ids([back])]);
+  assert.equal((await back.next(r => r.event === "e2ee.commit")).commit.wraps[0].device, back.device.deviceId);
+  const held = await back.ask({ op: "e2ee.keys", channelId: studio.id });
+  assert.deepEqual([held.latest, held.epochs.length, held.epochs[0].epoch, held.epochs[0].wraps[0].device, held.epochs[0].scope], [1, 1, 1, back.device.deviceId, "text"]);
+  // A device without an epoch gets nothing, and the connected holders are asked to share it, once in a while.
+  const hal = await connect(10, "hal");
+  assert.deepEqual((await hal.ask({ op: "e2ee.keys", channelId: studio.id })).epochs, []);
+  for (const holder of [ben, phone, back]) {
+    assert.deepEqual(await holder.next(r => r.event === "e2ee.need"), { event: "e2ee.need", channelId: studio.id, device: hal.device.deviceId, epochs: [1] });
+  }
+  assert(await ana.quiet(r => r.event === "e2ee.need"));
+  assert.equal((await hal.ask({ op: "e2ee.keys", channelId: studio.id })).latest, 1);
+  assert(await ben.quiet(r => r.event === "e2ee.need"));
+  // When who can read a channel changes, the longest-connected device that still can is asked for a new epoch.
+  assert.equal((await override(["channel.view"], studio.id)).ok, true);
+  const asked = await ana.next(r => r.event === "e2ee.rekey");
+  assert.deepEqual([asked.scope, asked.channelId, asked.epoch, asked.devices], ["text", studio.id, 2, ids([ana, phone]).sort()]);
+  assert(await phone.quiet(r => r.event === "e2ee.rekey"));
+  assert.equal((await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", studio.id, 2, ids([ana, phone, ben])) })).error, "invalid");
+  assert.equal((await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", studio.id, 2, asked.devices) })).created, true);
+  assert.equal((await override([], studio.id)).ok, true);
+  assert.equal((await ana.next(r => r.event === "e2ee.rekey")).epoch, 3);
+  assert.equal((await phone.ask({ op: "e2ee.commit", commit: makeCommit(phone.device, "text", studio.id, 3, ids([ana, phone, ben, back, hal])) })).created, true);
+  // Removing a device: one's own that is not in use, or anyone's for someone who may ban. Its wraps go and text keys are remade.
+  for (const [client, deviceId, error] of [[ben, "nope", "not_found"], [ben, hal.device.deviceId, "forbidden"], [ben, ben.device.deviceId, "invalid"], [phone, ben.device.deviceId, "invalid"]]) {
+    assert.equal((await client.ask({ op: "device.remove", deviceId })).error, error);
+  }
+  hal.process.stdin.end();
+  await once(hal.process, "exit", { signal: AbortSignal.timeout(8000) });
+  // Refused while the device is still connected; it goes once the server has seen it leave.
+  for (let tries = 0; ; tries += 1) {
+    const removed = await phone.ask({ op: "device.remove", deviceId: hal.device.deviceId });
+    if (removed.ok) break;
+    assert(removed.error === "invalid" && tries < 40, JSON.stringify(removed));
+    await sleep(100);
+  }
+  await ben.next(r => r.event === "devices" && !r.devices.some(d => d.deviceId === hal.device.deviceId));
+  const remade = await ana.next(r => r.event === "e2ee.rekey");
+  assert.deepEqual([remade.epoch, remade.devices.includes(hal.device.deviceId), remade.devices.includes(ben.device.deviceId)], [4, false, true]);
+  assert.equal((await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", studio.id, 4, remade.devices) })).created, true);
+  for (const client of [ana, ben, phone, back]) client.seen.splice(0, client.seen.length, ...client.seen.filter(r => r.event !== "e2ee.commit"));
 
   // Moderation needs the permission and a higher role than the target.
   const refused = await ben.ask({ op: "member.kick", userId: 3 });

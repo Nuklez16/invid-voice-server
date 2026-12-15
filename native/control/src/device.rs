@@ -261,6 +261,9 @@ pub(super) fn snapshot(
         "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)}}),
     );
     events.push(json!({"event":"roles","roles":crate::structure::roles(tx)?}));
+    // The history device's public keys, so applications wrap text epochs for it.
+    let history = crate::keys::history(tx)?.map(|(_, bundle)| bundle);
+    events.push(json!({"event":"history","history":history}));
     Ok(Snapshot {
         overseer: access
             .server()
@@ -310,6 +313,14 @@ pub(super) struct Moderated {
 
 /// A refusal's code and the sentence shown to the moderator.
 pub(super) type Refused = (&'static str, String);
+
+/// What the text re-key scheduler asks the database.
+pub(super) struct RekeyRequest {
+    pub requested: Option<Option<Vec<String>>>,
+    pub pending: Vec<String>,
+    pub online: Vec<u64>,
+    pub kicked: Vec<u64>,
+}
 
 impl Moderation {
     /// Check the moderator's permission and rank and record the change with
@@ -504,6 +515,10 @@ enum Work {
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
     /// Someone's last session ended: they were last seen now.
     Left(u64),
+    Rekeys(
+        Box<RekeyRequest>,
+        oneshot::Sender<Option<crate::keys::Rekeys>>,
+    ),
     Administer(
         Box<crate::admin::Request>,
         oneshot::Sender<Result<crate::admin::Applied, Refused>>,
@@ -533,6 +548,18 @@ impl Worker {
                         // session owner still has to act on the result.
                         Work::Moderate(request, done) => {
                             let _ = done.send(request.apply(&mut db, version));
+                        }
+                        Work::Rekeys(request, done) => {
+                            let found = db.transaction().ok().and_then(|tx| {
+                                let RekeyRequest {
+                                    requested,
+                                    pending,
+                                    online,
+                                    kicked,
+                                } = *request;
+                                crate::keys::rekeys(&tx, requested, &pending, &online, &kicked).ok()
+                            });
+                            let _ = done.send(found);
                         }
                         Work::Left(user) => {
                             let now = SystemTime::now()
@@ -569,6 +596,16 @@ impl Worker {
         let (done, rx) = oneshot::channel();
         self.0
             .try_send(Work::Moderate(Box::new(request), done))
+            .ok()?;
+        Some(rx)
+    }
+    pub fn rekeys(
+        &self,
+        request: RekeyRequest,
+    ) -> Option<oneshot::Receiver<Option<crate::keys::Rekeys>>> {
+        let (done, rx) = oneshot::channel();
+        self.0
+            .try_send(Work::Rekeys(Box::new(request), done))
             .ok()?;
         Some(rx)
     }

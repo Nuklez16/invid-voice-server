@@ -74,6 +74,18 @@ const SEAT: Duration = Duration::from_secs(120);
 /// Pokes one person may send in a window, to anyone.
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// How long a device has to answer a request for a text epoch, and how
+/// often holders are asked to share one.
+const TEXT_ASK: Duration = Duration::from_secs(30);
+
+/// A text epoch a channel is owed.
+#[derive(Default)]
+struct Pending {
+    epoch: u64,
+    asked: Option<String>,
+    tried: HashSet<String>,
+    since: Option<Instant>,
+}
 const STRIKE: Duration = Duration::from_secs(30);
 const STRIKE_MAX: Duration = Duration::from_secs(600);
 const REJECTS_PER_LEADER: usize = 3;
@@ -93,6 +105,14 @@ struct Voice {
     rejects: HashMap<String, Vec<Instant>>,
     /// When each person last poked someone, to keep pokes from flooding.
     pokes: HashMap<u64, Vec<Instant>>,
+    /// Channels owed a new text epoch, and which device was asked for it.
+    rekeys: HashMap<String, Pending>,
+    /// Set when who is connected changed while an epoch is owed.
+    redispatch: bool,
+    /// When holders were last asked to share a channel's epochs with a device.
+    needs: HashMap<String, Instant>,
+    /// People kicked and not yet back: new text keys are withheld from them.
+    kicked: HashSet<u64>,
     registered: u64,
 }
 
@@ -310,6 +330,7 @@ impl Sessions {
         // One announcement for each registered device that goes.
         if entry.member.is_some() {
             self.changed.notify_one();
+            self.voice.lock().expect("voice").redispatch = true;
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
@@ -361,6 +382,9 @@ impl Sessions {
             actor_name: entry.name.clone(),
             record: record.clone(),
             online,
+            device: entry.device.clone(),
+            devices: Self::devices(entries),
+            kicked: (self.voice.lock().expect("voice").kicked.iter().copied()).collect(),
         };
         let Some(done) = self.security.database.administer(request) else {
             return Some(
@@ -370,10 +394,12 @@ impl Sessions {
         let (owner, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
             let mut left = None;
+            let mut rekey = None;
             let reply = match done.await {
                 Ok(Ok(mut change)) => {
                     let mut reply = std::mem::take(&mut change.reply);
                     left = change.left;
+                    rekey = change.rekey.take();
                     owner.applied(change);
                     reply.insert("re".into(), re);
                     reply.insert("ok".into(), true.into());
@@ -387,6 +413,9 @@ impl Sessions {
                 }
             };
             owner.tell(&id, reply);
+            if rekey.is_some() {
+                owner.rekey(rekey).await;
+            }
             // After the reply: the leaver's application sees ok first, then
             // "left" as its sessions end.
             if let Some(user) = left {
@@ -403,6 +432,107 @@ impl Sessions {
             }
         });
         None
+    }
+
+    /// Every connected device and its owner, longest connected first.
+    fn devices(entries: &HashMap<String, Entry>) -> Vec<(String, u64)> {
+        let mut list: Vec<&Entry> = entries.values().filter(|e| e.member.is_some()).collect();
+        list.sort_by_key(|e| e.opened);
+        (list.into_iter().map(|e| (e.device.clone(), e.user))).collect()
+    }
+
+    /// Ask a connected device for each text epoch still owed. `requested`
+    /// adds channels: all with text keys after a ban, kick or device
+    /// removal, or those whose readers changed. A device that has not
+    /// committed within TEXT_ASK is passed over for the next, and after
+    /// every one has been tried the first is asked again.
+    async fn rekey(&self, requested: Option<Option<Vec<String>>>) {
+        let request = {
+            let entries = self.entries.lock().expect("sessions");
+            let mut voice = self.voice.lock().expect("voice");
+            voice.redispatch = false;
+            if requested.is_none() && voice.rekeys.is_empty() {
+                return;
+            }
+            let mut online: Vec<u64> = Self::devices(&entries)
+                .into_iter()
+                .map(|(_, user)| user)
+                .collect();
+            online.sort_unstable();
+            online.dedup();
+            crate::device::RekeyRequest {
+                requested,
+                pending: voice.rekeys.keys().cloned().collect(),
+                online,
+                kicked: voice.kicked.iter().copied().collect(),
+            }
+        };
+        let Some(done) = self.security.database.rekeys(request) else {
+            // Tried again on the next tick.
+            self.voice.lock().expect("voice").redispatch = true;
+            return;
+        };
+        let Ok(Some(state)) = done.await else {
+            return;
+        };
+        let entries = self.entries.lock().expect("sessions");
+        let mut voice = self.voice.lock().expect("voice");
+        for channel in &state.requested {
+            if let Some(found) = state.channels.get(channel) {
+                let pending = Pending {
+                    epoch: found.latest + 1,
+                    ..Pending::default()
+                };
+                voice.rekeys.insert(channel.clone(), pending);
+            }
+        }
+        let online = Self::devices(&entries);
+        let now = Instant::now();
+        let mut ask = Vec::new();
+        voice.rekeys.retain(|channel, pending| {
+            let Some(found) = state.channels.get(channel) else {
+                return true;
+            };
+            if found.latest >= pending.epoch || !found.exists {
+                return false;
+            }
+            let seeing = |device: &str| {
+                (online.iter()).any(|(id, user)| id == device && found.viewers.contains(user))
+            };
+            if pending.asked.as_deref().is_some_and(seeing) {
+                return true;
+            }
+            let candidates: Vec<&String> = (online.iter())
+                .filter(|(_, user)| found.viewers.contains(user))
+                .map(|(device, _)| device)
+                .collect();
+            let fresh = candidates.iter().find(|id| !pending.tried.contains(**id));
+            let chosen = match (fresh, candidates.first()) {
+                (Some(fresh), _) => Some((*fresh).clone()),
+                (None, Some(first)) => {
+                    pending.tried.clear();
+                    Some((*first).clone())
+                }
+                (None, None) => None,
+            };
+            pending.asked = chosen.clone();
+            pending.since = chosen.as_ref().map(|_| now);
+            if let Some(device) = chosen {
+                pending.tried.insert(device.clone());
+                ask.push((
+                    device,
+                    json!({"event":"e2ee.rekey","scope":"text","channelId":channel,
+                    "epoch":found.latest + 1,"devices":found.devices}),
+                ));
+            }
+            true
+        });
+        for (device, record) in ask {
+            let session = (entries.iter()).find(|(_, e)| e.device == device && e.member.is_some());
+            if let Some((id, _)) = session {
+                self.tell(id, record);
+            }
+        }
     }
 
     /// Take up what a member may now do, and return the sidebar and identity
@@ -490,6 +620,45 @@ impl Sessions {
         }
         let mut out = Vec::new();
         let mut left = Vec::new();
+        {
+            let mut voice = self.voice.lock().expect("voice");
+            // The epoch that was owed has been made.
+            if let Some((channel, epoch)) = &change.created
+                && voice
+                    .rekeys
+                    .get(channel)
+                    .is_some_and(|pending| *epoch >= pending.epoch)
+            {
+                voice.rekeys.remove(channel);
+            }
+            let now = Instant::now();
+            for need in &change.needs {
+                let key = format!("{}\0{}", need.channel, need.device);
+                let recent = |at: &Instant| now.saturating_duration_since(*at) < TEXT_ASK;
+                if voice.needs.get(&key).is_some_and(recent) {
+                    continue;
+                }
+                voice.needs.retain(|_, at| recent(at));
+                voice.needs.insert(key, now);
+                for (holder, epochs) in &need.tells {
+                    let found =
+                        (entries.iter()).find(|(_, e)| e.device == *holder && e.member.is_some());
+                    if let Some((id, _)) = found {
+                        out.push((
+                            id.clone(),
+                            json!({"event":"e2ee.need","channelId":need.channel,
+                            "device":need.device,"epochs":epochs}),
+                        ));
+                    }
+                }
+            }
+        }
+        for (device, record) in &change.deliveries {
+            let found = (entries.iter()).find(|(_, e)| e.device == *device && e.member.is_some());
+            if let Some((id, _)) = found {
+                out.push((id.clone(), record.clone()));
+            }
+        }
         if let Some((from, to, record)) = &change.poke {
             let mut voice = self.voice.lock().expect("voice");
             voice.pokes.entry(*from).or_default().push(Instant::now());
@@ -655,7 +824,12 @@ impl Sessions {
         tokio::spawn(async move {
             let reply = match done.await {
                 Ok(Ok(change)) => {
+                    // Text keys are remade without someone kicked or banned.
+                    let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
                     owner.moderated(change);
+                    if out {
+                        owner.rekey(Some(None)).await;
+                    }
                     json!({"re":re,"ok":true})
                 }
                 Ok(Err((code, message))) => {
@@ -711,7 +885,13 @@ impl Sessions {
                     next.insert(target);
                     *bans = Arc::new(next);
                 }
-                self.voice.lock().expect("voice").seats.remove(&target);
+                {
+                    let mut voice = self.voice.lock().expect("voice");
+                    voice.seats.remove(&target);
+                    if !banned {
+                        voice.kicked.insert(target);
+                    }
+                }
                 let event = if banned { "banned" } else { "kicked" };
                 for id in sessions(&entries) {
                     // The reason is queued before the connection is released.
@@ -874,6 +1054,24 @@ impl Sessions {
             ) {
                 self.invalidate();
                 break;
+            }
+            // A device asked for a text epoch that stayed silent is passed over.
+            let due = {
+                let mut voice = self.voice.lock().expect("voice");
+                let now = Instant::now();
+                let mut due = voice.redispatch;
+                for pending in voice.rekeys.values_mut() {
+                    let late = |at: Instant| now.saturating_duration_since(at) >= TEXT_ASK;
+                    if pending.since.is_some_and(late) {
+                        pending.asked = None;
+                        pending.since = None;
+                        due = true;
+                    }
+                }
+                due
+            };
+            if due {
+                self.rekey(None).await;
             }
         }
         // A stale service must continue refusing logins until restart.
@@ -1220,6 +1418,11 @@ impl Sessions {
             registered.frame_ms = frame_ms;
             registered.overseer = overseer;
             registered.seen = seen;
+            {
+                let mut voice = self.voice.lock().expect("voice");
+                voice.kicked.remove(&registered.user);
+                voice.redispatch = true;
+            }
             registered.order = order;
             registered.member = Some(member);
             registered.status.active = Some(Instant::now());

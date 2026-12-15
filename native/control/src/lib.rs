@@ -37,6 +37,7 @@ mod admin;
 pub mod admission;
 mod device;
 pub mod discovery;
+mod keys;
 pub mod lease;
 pub mod pass;
 pub mod password;

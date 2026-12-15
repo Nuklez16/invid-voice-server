@@ -17,6 +17,12 @@ pub(super) struct Request {
     pub record: Value,
     /// Members with a registered session, whose rights are read back.
     pub online: Vec<u64>,
+    /// The device asking.
+    pub device: String,
+    /// Every connected device and its owner, longest connected first.
+    pub devices: Vec<(String, u64)>,
+    /// People kicked and not yet back.
+    pub kicked: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -40,6 +46,14 @@ pub(super) struct Applied {
     pub poke: Option<(u64, u64, Value)>,
     /// Someone who left the server, whose sessions end after the reply.
     pub left: Option<u64>,
+    /// Records for single devices, by device id.
+    pub deliveries: Vec<(String, Value)>,
+    /// Holders to ask for text epochs a device lacks.
+    pub needs: Vec<crate::keys::Need>,
+    /// Channels owed a new text epoch: all with text keys, or those named.
+    pub rekey: Option<Option<Vec<String>>>,
+    /// A channel's new text epoch.
+    pub created: Option<(String, u64)>,
 }
 
 /// The requests this module answers.
@@ -55,7 +69,8 @@ pub(super) fn handles(op: &str) -> bool {
             | "member.leave"
             | "member.poke"
             | "key.redeem"
-    ) || crate::structure::handles(op)
+    ) || crate::keys::handles(op)
+        || crate::structure::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -433,7 +448,14 @@ pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, 
         server: access.server(),
     };
     let mut out = Applied::default();
-    match record["op"].as_str().unwrap_or("") {
+    let op = record["op"].as_str().unwrap_or("");
+    if matches!(op, "e2ee.keys" | "e2ee.commit") {
+        crate::keys::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    // Who can read each channel with text keys, to see whose readers change.
+    let before = crate::keys::readers(tx)?;
+    match op {
         "member.roles" => {
             let wanted = strings(&record["roleIds"], "Roles", 1000)?;
             set_roles(tx, &actor, &record["userId"], wanted, &mut out)?;
@@ -593,8 +615,20 @@ pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, 
             out.everyone
                 .push(json!({"event":"devices","devices":devices}));
             out.left = Some(request.actor);
+            out.rekey = Some(None);
         }
+        "device.remove" => crate::keys::apply(tx, &actor, request, &mut out)?,
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
+    }
+    if out.rekey.is_none() && !before.is_empty() {
+        let after = crate::keys::readers(tx)?;
+        let changed: Vec<String> = (after.into_iter())
+            .filter(|(channel, readers)| before.get(channel) != Some(readers))
+            .map(|(channel, _)| channel)
+            .collect();
+        if !changed.is_empty() {
+            out.rekey = Some(Some(changed));
+        }
     }
     for &user in &request.online {
         let id = i64::try_from(user).map_err(failed)?;
