@@ -2261,6 +2261,26 @@ impl Sessions {
                 });
                 return;
             }
+            // A sixth device at once is told why before it is closed.
+            if valid_id
+                && record["op"] == "device.register"
+                && !reserved.contains(device.as_str())
+                && reserved.len() >= 5
+            {
+                let message =
+                    "You can be connected from up to 5 devices at once. Disconnect one first.";
+                for record in [
+                    json!({"event":"too_many_devices","max":5,"message":message}),
+                    json!({"re":record["id"],"ok":false,"error":"too_many_devices","message":message}),
+                ] {
+                    let _ = self.relay.apply(Command::Deliver {
+                        session: Some(id.to_owned()),
+                        sessions: vec![],
+                        record,
+                        text: false,
+                    });
+                }
+            }
             entries.remove(id);
             return;
         }

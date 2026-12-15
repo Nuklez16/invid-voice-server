@@ -77,7 +77,7 @@ try {
     req.end(body && JSON.stringify(body));
   });
   const info = await https("GET", "/api/info");
-  async function connect(id, name) {
+  async function connect(id, name, refused = false) {
     const device = makeDevice(id);
     const grant = await https("POST", "/api/session", { pass: issuer.pass(info.serverId, { id, name }), protocol: 2, deviceId: device.deviceId });
     if (grant.status !== 200) return grant;
@@ -114,6 +114,7 @@ try {
     const hello = await client.next(r => r.event === "hello");
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
+    if (refused) return { told: await client.next(r => r.event === "too_many_devices"), reply: await client.next(r => r.re === 1) };
     client.channels = (await client.next(r => r.event === "channels")).channels;
     client.limits = (await client.next(r => r.event === "limits")).limits;
     client.emojis = (await client.next(r => r.event === "emojis")).emojis;
@@ -282,6 +283,14 @@ try {
   assert.equal(after.prepare("SELECT count(*) AS n FROM devices WHERE device_id='unused'").get().n, 0);
   after.close();
 
+  // Five devices of one person at once; a sixth is told why and turned away.
+  const many = [];
+  for (let n = 0; n < 5; n++) many.push(await connect(9, "eve"));
+  const sixth = await connect(9, "eve", true);
+  const why = "You can be connected from up to 5 devices at once. Disconnect one first.";
+  assert.deepEqual(sixth.told, { event: "too_many_devices", max: 5, message: why });
+  assert.deepEqual([sixth.reply.ok, sixth.reply.error], [false, "too_many_devices"]);
+  for (const client of many) client.process.kill();
   const audit = (await good("GET", "/audit")).entries.map(e => `${e.actor}|${e.action}`);
   for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
