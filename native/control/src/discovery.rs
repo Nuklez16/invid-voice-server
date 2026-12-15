@@ -3,8 +3,9 @@
 use crate::{
     pass::Keys,
     sessions::{Security, Sessions},
+    transfer::{self, Pulse},
 };
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
@@ -131,7 +132,16 @@ async fn route(
     mut info: Info,
     sessions: Option<Arc<Sessions>>,
     peer: std::net::IpAddr,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+    pulse: Pulse,
+) -> Result<transfer::Reply, Infallible> {
+    // File transfers answer for themselves; everything else is small JSON.
+    let request = match &sessions {
+        Some(owner) => match transfer::route(request, owner, &pulse).await {
+            Ok(reply) => return Ok(reply),
+            Err(request) => *request,
+        },
+        None => request,
+    };
     let (status, data) = match (request.method(), request.uri().path()) {
         (&Method::GET, "/api/info") => {
             if let Some(owner) = sessions {
@@ -151,22 +161,11 @@ async fn route(
             Bytes::from_static(br#"{"ok":false,"code":"not_found"}"#),
         ),
     };
-    let response = Response::builder()
+    let response = transfer::cors(Response::builder())
         .status(status)
         .header("Cache-Control", "no-store")
         .header("Content-Type", "application/json; charset=utf-8")
-        .header("Access-Control-Allow-Origin", "*")
-        .header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, Range, X-Invid-Meta",
-        )
-        .header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        .header(
-            "Access-Control-Expose-Headers",
-            "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
-        )
-        .header("Access-Control-Max-Age", "600")
-        .body(Full::new(data))
+        .body(Full::new(data).map_err(|never| match never {}).boxed())
         .expect("fixed valid headers");
     Ok(response)
 }
@@ -197,6 +196,8 @@ async fn serve(
             let Ok(Ok(stream)) = timeout(Duration::from_secs(5), tls.accept(socket)).await else {
                 return;
             };
+            let pulse = Pulse::new();
+            let moving = pulse.clone();
             let conn = http1::Builder::new()
                 .keep_alive(false)
                 .max_headers(64)
@@ -205,9 +206,29 @@ async fn serve(
                 .header_read_timeout(Duration::from_secs(5))
                 .serve_connection(
                     TokioIo::new(stream),
-                    service_fn(move |req| route(req, info.clone(), sessions.clone(), peer.ip())),
+                    service_fn(move |req| {
+                        route(
+                            req,
+                            info.clone(),
+                            sessions.clone(),
+                            peer.ip(),
+                            pulse.clone(),
+                        )
+                    }),
                 );
-            let _ = timeout(Duration::from_secs(10), conn).await;
+            // A request has ten seconds, and a transfer as long as it keeps moving.
+            let stalled = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if moving.idle() >= 10_000 {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = conn => {}
+                _ = stalled => {}
+            }
         });
     }
 }

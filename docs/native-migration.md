@@ -244,7 +244,15 @@ Channel and category changes are rationed for each person (ten at once, one more
 
 Evidence: unit tests for the group manager (agreement, departure, two stalls), emoji and mention parsing; `control/tests/voice.mjs` drives five devices through a channel's text group and then each request and refusal above, a thread with its own group, a newcomer expiring the group, the anti-spam time-out and the change ration. The desktop probes still pass against this server. The test peer uses placeholder bytes for MLS and ciphertext; no native client sends text yet.
 
-Still outstanding: attachments and files over HTTPS (a message can already claim uploaded attachments, but nothing uploads them here yet), custom emoji management, the daily sweep that archives idle threads (they are archived when a channel's threads are listed), and the history device.
+Still outstanding: the history device, and the `emojis` and `limits` the 1.0.0 `hello` carries.
+
+### Files and attachments
+
+`POST /api/files`, `POST /api/attachments`, `GET /api/files/<id>` and `GET` or `HEAD` on `/api/attachments/<id>`, `/api/emojis/<id>` and `/api/category-icons/<id>` are served on the client HTTPS port (`control/src/transfer.rs`), with `files.list` and `file.delete` on the control stream (`control/src/files.rs`). The session token from sign-in names the caller, as a bearer header or in the query, and is accepted only while that session's connection is open and registered; the server keeps a SHA-256 digest of it, not the token. The database decides each transfer with the 1.0.0 server's checks, limits and wording: visibility, `text.attach`, time-outs, the per-kind size limits, the storage quota counting uploads still arriving, the sealed file record, and file names reduced to a safe base name. An upload is written as it arrives with owner-only permissions, kept only if it is exactly as long as it declared, and removed if the channel went meanwhile. Downloads are sent as `application/octet-stream` attachments with `nosniff`; attachments, emoji and icons support byte ranges. Only ids this server generated are ever joined to the files folder. A connection is closed when no data has moved for ten seconds, so a long transfer continues while it makes progress. Every ten minutes while someone is connected, attachments that were never sent after an hour are removed and threads idle for a week are archived.
+
+Evidence: `control/tests/voice.mjs` uploads, lists, fetches and deletes a file with and without a sealed record, sends and fetches an attachment whole, by ranges and by `HEAD`, checks each refusal and status code, that another member cannot claim an attachment, and that stored bytes go when the record does. Unit tests cover file names and percent-coding.
+
+Still outstanding: adding and removing custom emoji and category icons (panel work); an upload that is cut short or overruns is handled but not yet exercised by a test; at most 64 HTTPS connections are served at once, transfers included; the sweep does not run while nobody is connected.
 
 ### Staged service measurement
 

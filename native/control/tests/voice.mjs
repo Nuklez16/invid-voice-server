@@ -76,7 +76,7 @@ try {
     const lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
     const seen = [];
     let n = 1, pending;
-    const client = { id, device, sender: grant.sender, process, seen,
+    const client = { id, device, sender: grant.sender, token: grant.token, process, seen,
       send: record => process.stdin.write(JSON.stringify(record) + "\n"),
       /** The next record matching, among those not yet taken. */
       async next(matches, wait = 10000) {
@@ -639,6 +639,85 @@ try {
   assert.deepEqual(await back.next(r => r.event === "thread.deleted"), { event: "thread.deleted", threadId: loose.id, parentId: studio.id });
   await back.next(r => r.event === "message.updated" && r.message.id === reply.id && r.message.thread === null);
   assert.equal((await back.ask({ op: "text.prepare", channelId: loose.id })).error, "forbidden");
+  // Files and attachments travel over HTTPS with the session's token; the records follow the channel's rules.
+  const http = (method, path, { token, headers = {}, body } = {}) => new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, path, method, ca: pair.cert, agent: false, minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Length": body.length } : {}), ...headers },
+      signal: AbortSignal.timeout(8000) }, res => {
+      const chunks = [];
+      res.on("data", chunk => chunks.push(chunk));
+      res.on("end", () => {
+        const data = Buffer.concat(chunks);
+        const json = /json/.test(res.headers["content-type"] ?? "") && data.length ? JSON.parse(data) : null;
+        resolve({ status: res.statusCode, headers: res.headers, data, json });
+      });
+    }).on("error", reject);
+    req.end(body);
+  });
+  const stored = id => existsSync(join(dir, "files", id));
+  const octets = { "Content-Type": "application/octet-stream" };
+  const shelf = await ben.ask({ op: "files.list", channelId: studio.id });
+  assert.deepEqual([shelf.files, shelf.limit], [[], { maxBytes: 100 * 1024 * 1024, enabled: true }]);
+  assert.equal((await ben.ask({ op: "files.list", channelId: hidden.id })).error, "not_found");
+  const notes = Buffer.from("hello, studio");
+  const place = `/api/files?channel=${studio.id}&name=${encodeURIComponent("../notes?.txt")}`;
+  const anonymous = await http("POST", place, { body: notes });
+  assert.deepEqual([anonymous.status, anonymous.json.error], [401, "signed_out"]);
+  assert.deepEqual([(await http("POST", place, { token: "nope", body: notes })).status, (await http("GET", "/api/files/nope")).status], [401, 401]);
+  for (const [path, options, status, error] of [[`/api/files?channel=${hidden.id}&name=a`, { body: notes }, 404, "not_found"], [`/api/files?channel=${studio.id}&name=...`, { body: notes }, 400, "invalid"],
+    [place, {}, 400, "invalid"], [place, { body: notes, headers: { "X-Invid-Meta": "!" } }, 400, "invalid"],
+    [place, { body: notes, headers: { "X-Invid-Meta": Buffer.from(JSON.stringify({ epoch: 9, device: ben.device.deviceId, iv: bytes(12), ct: bytes(20) })).toString("base64url") } }, 400, "invalid"],
+    [`/api/attachments?channel=${studio.id}&kind=image`, { body: notes }, 415, "invalid"], [`/api/attachments?channel=${studio.id}&kind=pdf`, { body: notes, headers: octets }, 400, "invalid"]]) {
+    const refusal = await http("POST", path, { token: ben.token, ...options });
+    assert.deepEqual([refusal.status, refusal.json.ok, refusal.json.error], [status, false, error], path + JSON.stringify(refusal.json));
+  }
+  const kept = (await http("POST", place, { token: ben.token, body: notes })).json;
+  assert.deepEqual([kept.ok, kept.file.name, kept.file.size, kept.file.meta, kept.file.uploader, kept.file.channelId], [true, "notes.txt", notes.length, null, { id: 2, username: "ben" }, studio.id]);
+  assert.deepEqual(await ana.next(r => r.event === "files"), { event: "files", channelId: studio.id });
+  assert(stored(kept.file.id));
+  const meta = { epoch: 4, device: ben.device.deviceId, iv: bytes(12), ct: bytes(20) };
+  const sealedFile = (await http("POST", place, { token: ben.token, body: notes, headers: { "X-Invid-Meta": Buffer.from(JSON.stringify(meta)).toString("base64url") } })).json.file;
+  assert.deepEqual([sealedFile.name, sealedFile.meta], ["file", meta]);
+  assert.deepEqual((await back.ask({ op: "files.list", channelId: studio.id })).files.map(f => f.id).sort(), [kept.file.id, sealedFile.id].sort());
+  // Anyone who can see the channel fetches it, by header or by a plain link; it is only ever saved, never shown.
+  const fetched = await http("GET", `/api/files/${kept.file.id}?token=${back.token}`);
+  assert.deepEqual([fetched.status, fetched.data.toString(), fetched.headers["content-type"], fetched.headers["content-disposition"], fetched.headers["x-content-type-options"]],
+    [200, "hello, studio", "application/octet-stream", "attachment; filename*=UTF-8''notes.txt", "nosniff"]);
+  assert.equal((await http("GET", "/api/files/nope", { token: back.token })).json.error, "not_found");
+  assert.equal((await back.ask({ op: "file.delete", fileId: kept.file.id })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "file.delete", fileId: kept.file.id })).ok, true);
+  assert.equal((await phone.ask({ op: "file.delete", fileId: sealedFile.id })).ok, true);
+  assert.equal((await ben.ask({ op: "file.delete", fileId: kept.file.id })).error, "not_found");
+  assert.equal((await http("GET", `/api/files/${kept.file.id}`, { token: back.token })).status, 404);
+  for (let i = 0; i < 40 && stored(kept.file.id); i += 1) await sleep(50);
+  assert(!stored(kept.file.id) && !stored(sealedFile.id));
+  // An attachment is uploaded first, then carried by one message of its uploader's.
+  const picture = Buffer.from("0123456789");
+  const attached = (await http("POST", `/api/attachments?channel=${studio.id}&kind=image`, { token: ben.token, body: picture, headers: octets })).json;
+  assert.deepEqual(attached, { ok: true, attachment: { id: attached.attachment.id, kind: "image", type: "application/octet-stream", name: "attachment", size: 10 } });
+  assert.equal((await back.ask({ op: "text.send", channelId: studio.id, sealed: seal(back, chat.generation), attachmentIds: [attached.attachment.id] })).error, "invalid");
+  const withPicture = (await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, chat.generation), attachmentIds: [attached.attachment.id] })).message;
+  assert.deepEqual(withPicture.attachments, [attached.attachment]);
+  assert.equal((await ben.ask({ op: "text.send", channelId: studio.id, sealed: seal(ben, chat.generation), attachmentIds: [attached.attachment.id] })).error, "invalid");
+  const media = `/api/attachments/${attached.attachment.id}`;
+  const whole = await http("GET", media, { token: back.token });
+  assert.deepEqual([whole.status, whole.data.toString(), whole.headers["accept-ranges"], whole.headers["cache-control"], whole.headers["content-security-policy"]],
+    [200, "0123456789", "bytes", "no-store", "default-src 'none'; sandbox"]);
+  for (const [range, status, text, span] of [["bytes=2-5", 206, "2345", "bytes 2-5/10"], ["bytes=7-", 206, "789", "bytes 7-9/10"], ["bytes=-3", 206, "789", "bytes 7-9/10"],
+    ["bytes=4-99", 206, "456789", "bytes 4-9/10"], ["bytes=10-", 416, "", "bytes */10"], ["bytes=5-2", 416, "", "bytes */10"], ["lines=1-2", 200, "0123456789", undefined]]) {
+    const part = await http("GET", media, { token: back.token, headers: { Range: range } });
+    assert.deepEqual([part.status, part.data.toString(), part.headers["content-range"]], [status, text, span], range);
+  }
+  const head = await http("HEAD", media, { token: back.token });
+  assert.deepEqual([head.status, head.headers["content-length"], head.data.length], [200, "10", 0]);
+  assert.equal((await http("GET", "/api/emojis/nope", { token: back.token })).json.error, "not_found");
+  assert.equal((await http("GET", "/api/category-icons/nope", { token: back.token })).json.error, "not_found");
+  assert.equal((await http("GET", "/api/attachments/..%2Fvoice.db", { token: back.token })).status, 404);
+  // The attachment goes with its message.
+  assert.equal((await ben.ask({ op: "text.delete", messageId: withPicture.id })).ok, true);
+  assert.equal((await http("GET", media, { token: back.token })).status, 404);
+  for (let i = 0; i < 40 && stored(attached.attachment.id); i += 1) await sleep(50);
+  assert(!stored(attached.attachment.id));
   // Channel changes are rationed for each person, allowed or not.
   const hurried = [];
   for (let i = 0; i < 12; i += 1) hurried.push((await back.ask({ op: "channel.create", name: "Flood" }, true)).error);

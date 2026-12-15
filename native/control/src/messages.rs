@@ -736,13 +736,7 @@ impl Work<'_, '_> {
     }
 
     fn thread_changed(&mut self, id: &str) -> Result<Value, Refused> {
-        let thread = thread(self.tx, "c.id=?1", &id)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| failed(()))?;
-        let parent = thread["parentId"].as_str().unwrap_or("").to_owned();
-        self.tell(&parent, json!({"event":"thread","thread":thread}));
-        Ok(thread)
+        thread_changed(self.tx, id, self.out)
     }
 
     /// A message that exists, is not deleted and is in a channel this person can see.
@@ -1433,6 +1427,21 @@ impl Work<'_, '_> {
             }
         }
     }
+}
+
+/// Tells the people who can see a thread's channel what it is like now.
+pub(super) fn thread_changed(
+    tx: &Transaction<'_>,
+    id: &str,
+    out: &mut Applied,
+) -> Result<Value, Refused> {
+    let thread = thread(tx, "c.id=?1", &id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed(()))?;
+    let parent = thread["parentId"].as_str().unwrap_or("").to_owned();
+    (out.viewers).push((parent, json!({"event":"thread","thread":thread})));
+    Ok(thread)
 }
 
 /// `channel.delete` for a thread: someone who manages its text, or the

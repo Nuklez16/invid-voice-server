@@ -39,6 +39,8 @@ pub(super) struct Security {
 }
 
 struct Entry {
+    /// A digest of the session token, which opens file transfers over HTTPS.
+    token: [u8; 32],
     user: u64,
     name: String,
     avatar: Option<String>,
@@ -76,6 +78,7 @@ const SEAT: Duration = Duration::from_secs(120);
 /// Pokes one person may send in a window, to anyone.
 /// Channel and category changes one person may make at once; one more each second.
 const CHANGES: f64 = 10.0;
+const SWEEP: Duration = Duration::from_secs(10 * 60);
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// How long a device has to answer a request for a text epoch, and how
@@ -150,6 +153,14 @@ pub(super) struct Sessions {
     invalid: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
     voice: Mutex<Voice>,
+    /// Bytes of uploads still arriving, which count against the storage limit.
+    pub(super) incoming: std::sync::atomic::AtomicI64,
+    swept: Mutex<Instant>,
+}
+
+fn digest(token: &[u8]) -> [u8; 32] {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token);
+    hash.as_ref().try_into().expect("SHA-256")
 }
 
 fn random() -> Result<String, Error> {
@@ -177,6 +188,8 @@ impl Sessions {
             max_users: info.max_users as usize,
             entries: Mutex::default(),
             voice: Mutex::default(),
+            incoming: Default::default(),
+            swept: Mutex::new(Instant::now()),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             security,
@@ -536,31 +549,7 @@ impl Sessions {
             }
             *tokens -= 1.0;
         }
-        let mut online: Vec<u64> = (entries.values())
-            .filter(|e| e.member.is_some())
-            .map(|e| e.user)
-            .collect();
-        online.sort_unstable();
-        online.dedup();
-        // One lock at a time: a guard taken inside the request would be held to its end.
-        let (kicked, generations) = {
-            let voice = self.voice.lock().expect("voice");
-            let generations = match record["op"].as_str() {
-                Some("text.send" | "text.edit") => voice.texts.generations(id),
-                _ => HashMap::new(),
-            };
-            (voice.kicked.iter().copied().collect(), generations)
-        };
-        let request = crate::admin::Request {
-            actor: entry.user,
-            actor_name: entry.name.clone(),
-            record: record.clone(),
-            online,
-            device: entry.device.clone(),
-            devices: Self::devices(entries),
-            kicked,
-            generations,
-        };
+        let request = self.request(entries, Some(id), record.clone());
         let text = record["op"]
             .as_str()
             .is_some_and(|op| op.starts_with("text."));
@@ -626,6 +615,107 @@ impl Sessions {
             }
         });
         None
+    }
+
+    /// A request as the database worker takes it, from a session or, with
+    /// none, from the server itself.
+    fn request(
+        &self,
+        entries: &HashMap<String, Entry>,
+        id: Option<&str>,
+        record: Value,
+    ) -> crate::admin::Request {
+        let entry = id.and_then(|id| entries.get(id));
+        let mut online: Vec<u64> = (entries.values())
+            .filter(|e| e.member.is_some())
+            .map(|e| e.user)
+            .collect();
+        online.sort_unstable();
+        online.dedup();
+        // One lock at a time: a guard taken inside the request would be held to its end.
+        let (kicked, generations) = {
+            let voice = self.voice.lock().expect("voice");
+            let generations = match (id, record["op"].as_str()) {
+                (Some(id), Some("text.send" | "text.edit")) => voice.texts.generations(id),
+                _ => HashMap::new(),
+            };
+            (voice.kicked.iter().copied().collect(), generations)
+        };
+        crate::admin::Request {
+            actor: entry.map_or(0, |e| e.user),
+            actor_name: entry.map_or_else(String::new, |e| e.name.clone()),
+            record,
+            online,
+            device: entry.map_or_else(String::new, |e| e.device.clone()),
+            devices: Self::devices(entries),
+            kicked,
+            storage: self.security.files.is_some(),
+            generations,
+        }
+    }
+
+    /// The registered session a token belongs to, while its connection is open.
+    pub(super) fn caller(&self, token: &str) -> Option<String> {
+        use subtle::ConstantTimeEq;
+        let given = digest(token.as_bytes());
+        let entries = self.entries.lock().expect("sessions");
+        (entries.iter())
+            .find(|(_, e)| e.member.is_some() && bool::from(e.token.ct_eq(&given)))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Where stored files are kept, if anywhere.
+    pub(super) fn storage(&self) -> Option<&std::path::Path> {
+        self.security.files.as_deref()
+    }
+
+    /// A step the server takes for itself, for `session` or for nobody: the
+    /// reply's fields, or a refusal with its extra fields.
+    pub(super) async fn internal(
+        &self,
+        session: Option<&str>,
+        record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::transfer::Refusal> {
+        let busy = || {
+            (
+                "busy",
+                "The server is busy. Try again.".to_owned(),
+                Default::default(),
+            )
+        };
+        let request = {
+            let entries = self.entries.lock().expect("sessions");
+            if session.is_some_and(|id| entries.get(id).is_none_or(|e| e.member.is_none())) {
+                return Err((
+                    "signed_out",
+                    "Connect to the server first.".into(),
+                    Default::default(),
+                ));
+            }
+            self.request(&entries, session, record)
+        };
+        let done = self
+            .security
+            .database
+            .administer(request)
+            .ok_or_else(busy)?;
+        match done.await {
+            Ok(Ok(mut change)) => {
+                let reply = std::mem::take(&mut change.reply);
+                let refusal = change.refusal.take();
+                self.applied(change);
+                match refusal {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(reply),
+                }
+            }
+            Ok(Err((code, message))) => Err((code, message, Default::default())),
+            Err(_) => Err((
+                "unavailable",
+                "The server could not save that.".into(),
+                Default::default(),
+            )),
+        }
     }
 
     /// Every connected device and its owner, longest connected first.
@@ -1263,6 +1353,18 @@ impl Sessions {
                 self.invalidate();
                 break;
             }
+            // Now and then: attachments nobody sent and threads gone quiet.
+            let sweep = {
+                let mut swept = self.swept.lock().expect("sweep");
+                let due = swept.elapsed() >= SWEEP;
+                if due {
+                    *swept = Instant::now();
+                }
+                due
+            };
+            if sweep {
+                let _ = self.internal(None, json!({"op":"sweep"})).await;
+            }
             // A device asked for a text epoch that stayed silent is passed over.
             let due = {
                 let mut voice = self.voice.lock().expect("voice");
@@ -1474,6 +1576,7 @@ impl Sessions {
         entries.insert(
             lease.session().to_owned(),
             Entry {
+                token: digest(token.as_bytes()),
                 user,
                 name,
                 avatar,

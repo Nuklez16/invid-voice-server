@@ -23,6 +23,8 @@ pub(super) struct Request {
     pub devices: Vec<(String, u64)>,
     /// People kicked and not yet back.
     pub kicked: Vec<u64>,
+    /// Whether this server has somewhere to keep files.
+    pub storage: bool,
     /// The generation of each confirmed text group this device is in, by channel.
     pub generations: HashMap<String, String>,
 }
@@ -84,6 +86,7 @@ pub(super) fn handles(op: &str) -> bool {
     ) || crate::keys::handles(op)
         || crate::structure::handles(op)
         || crate::messages::handles(op)
+        || crate::files::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -466,6 +469,10 @@ pub(super) fn apply(
     };
     let mut out = Applied::default();
     let op = record["op"].as_str().unwrap_or("");
+    if crate::files::handles(op) || crate::files::internal(op) {
+        crate::files::apply(tx, request, &mut out)?;
+        return Ok(out);
+    }
     if matches!(op, "e2ee.keys" | "e2ee.commit") {
         crate::keys::apply(tx, &actor, request, &mut out)?;
         return Ok(out);

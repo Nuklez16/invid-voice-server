@@ -37,6 +37,7 @@ mod admin;
 pub mod admission;
 mod device;
 pub mod discovery;
+mod files;
 mod keys;
 pub mod lease;
 mod messages;
@@ -49,6 +50,7 @@ mod sessions;
 mod status;
 mod structure;
 mod texts;
+mod transfer;
 pub mod update;
 
 /// Check the administrator-owned installation and a stopped database copy
