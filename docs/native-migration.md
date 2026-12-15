@@ -216,7 +216,15 @@ Registration and every change send `roles` to all sessions, compared like the ot
 
 Evidence: `control/tests/voice.mjs` (refusals for each request without the permission, rank and held-permission rules, ordering, a live bitrate and screen share change inside a channel, default channel moves, deletion with a person inside and a stored file) and unit tests for names, numbers and colours.
 
-Still outstanding: deleting a thread through `channel.delete` (refused as unavailable until text is ported); a text re-key when a channel's viewers change, which belongs with the text port and must land before this server carries text; category icon upload (panel); `member.leave`; privilege keys; `member.list` and `member.info`. An external database change still revokes every session, by design, until this service is the only writer.
+### Member requests
+
+`member.list` (pages of 1000 by user id, banned people and those who left kept out), `member.info` and `stats.report` (answered from the sessions; the device in voice, or else the one used most recently), `member.poke` (five sent pokes in 30 seconds, the sealed note checked as the 1.0.0 server checks it), `key.redeem` (the key is spent and the Admin role given in one transaction, and the first-start key is cleared) and `member.leave` (roles, devices and their text key wraps go, the person is marked as having left, and their sessions end with `left` after the reply) are handled.
+
+Registration now announces `member.known` when someone is new, renamed or back after leaving, and the time a person's last session ended is recorded as their last seen. A moderated member's own `me` record follows a server mute or time-out.
+
+Evidence: `control/tests/voice.mjs`.
+
+Still outstanding: deleting a thread through `channel.delete` (refused as unavailable until text is ported); a text re-key when a channel's viewers or devices change, which belongs with the text port and must land before this server carries text; category icon upload (panel); `ping` in `member.info` is null (the relay does not report a round trip yet); the `timeoutUntil` and `retryAfter` fields on a timed-out poke's refusal. An external database change still revokes every session, by design, until this service is the only writer.
 
 ### Staged service measurement
 

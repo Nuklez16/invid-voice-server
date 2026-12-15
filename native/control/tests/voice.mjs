@@ -40,6 +40,7 @@ try {
   // A text channel with a stored file, which goes when the channel does.
   const scrap = store.createChannel({ name: "Scrap", kind: "text" });
   store.addFile({ id: "file_scrap1", channelId: scrap.id, name: "notes", meta: null, size: 5, uploader: { id: 1, username: "ana" }, createdAt: Date.now() });
+  const spare = store.createPrivilegeKey("spare");
   mkdirSync(join(dir, "files"));
   writeFileSync(join(dir, "files/file_scrap1"), "notes");
   store.close();
@@ -378,6 +379,68 @@ try {
   assert.equal((await phone.ask({ op: "category.delete", categoryId: games.id })).ok, true);
   assert.deepEqual((await phone.next(r => r.event === "categories" && !r.categories.length)).categories, []);
 
+  // The member list: everyone the server knows, in pages by user id.
+  const everybody = await ben.ask({ op: "member.list" });
+  assert.deepEqual(everybody.members.slice(0, 3).map(m => [m.userId, m.name, m.roleIds]), [[1, "ana", ["admin"]], [2, "ben", []], [3, "cal", []]]);
+  assert.equal(everybody.more, false);
+  assert.equal((await ben.ask({ op: "member.list", after: 1 })).members[0].userId, 2);
+  assert.equal((await ben.ask({ op: "member.list", after: -1 })).error, "invalid");
+  // What anyone may ask about someone connected, with the figures their device reports.
+  assert.equal((await ben.ask({ op: "member.info", userId: 99 })).error, "not_found");
+  assert.equal((await phone.ask({ op: "stats.report", bytesSent: 1200.4, rateSent: -5, lossSent: 250, voiceBitrate: 64000 })).ok, true);
+  const info = (await ben.ask({ op: "member.info", userId: 1 })).info;
+  assert.deepEqual([info.id, info.username, info.admin, info.channelId, info.ping], [1, "ana", true, lobby.id, null]);
+  assert.deepEqual([info.stats.bytesSent, info.stats.rateSent, info.stats.lossSent, info.stats.voiceBitrate], [1200, 0, 100, 64000]);
+  assert(info.devices >= 1 && info.connectedMs >= info.idleMs && info.idleMs >= 0);
+  assert.equal((await phone.ask({ op: "member.info", userId: 2 })).info.stats, null);
+
+  // A poke reaches the person's devices; a sealed note is checked as far as the server can.
+  assert.equal((await ben.ask({ op: "member.poke", userId: 2 })).error, "invalid");
+  assert.equal((await ben.ask({ op: "member.poke", userId: 99 })).error, "not_found");
+  assert.equal((await ben.ask({ op: "member.poke", userId: 1 })).ok, true);
+  const poked = await phone.next(r => r.event === "poke");
+  assert.deepEqual([poked.from, poked.sealed, Math.abs(Date.now() - poked.at) < 60000], [2, null, true]);
+  const note = { v: 1, from: 2, to: 1, device: ben.device.deviceId, sentAt: Date.now(), iv: "aa", ct: "bb", wraps: [{ device: phone.device.deviceId, key: "cc" }] };
+  for (const wrong of [{ to: 3 }, { device: phone.device.deviceId }, { sentAt: Date.now() - 3600000 }, { ct: 5 }, { wraps: [] }, { wraps: [{ device: ben.device.deviceId }] }]) {
+    assert.equal((await ben.ask({ op: "member.poke", userId: 1, sealed: { ...note, ...wrong } })).error, "invalid", JSON.stringify(wrong));
+  }
+  assert.equal((await ben.ask({ op: "member.poke", userId: 1, sealed: { ...note, ct: "x".repeat(33000) } })).error, "too_large");
+  assert.equal((await ben.ask({ op: "member.poke", userId: 1, sealed: note })).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "poke")).sealed, note);
+  // Only sent pokes count towards the allowance: five in half a minute.
+  for (let sent = 2; sent < 5; sent += 1) assert.equal((await ben.ask({ op: "member.poke", userId: 1 })).ok, true);
+  const slow = await ben.ask({ op: "member.poke", userId: 1 });
+  assert(slow.error === "slow_down" && slow.retryAfter > 20000 && slow.retryAfter <= 30000, JSON.stringify(slow));
+
+  // A privilege key makes its bearer an Admin, once.
+  assert.equal((await back.ask({ op: "key.redeem", key: "AAAAA-BBBBB-CCCCC-DDDDD" })).error, "invalid_key");
+  assert.equal((await back.ask({ op: "key.redeem" })).error, "invalid");
+  assert.equal((await back.ask({ op: "key.redeem", key: ` ${spare.key} ` })).ok, true);
+  assert.deepEqual((await back.next(r => r.event === "me" && r.me.admin)).me.permissions, ["*"]);
+  assert.deepEqual((await phone.next(r => r.event === "member.known" && r.member.userId === 3 && r.member.roleIds.length)).member.roleIds, ["admin"]);
+  assert.equal((await ben.ask({ op: "key.redeem", key: spare.key })).error, "invalid_key");
+  assert.equal((await phone.ask({ op: "member.admin", userId: 3, admin: false })).ok, true);
+  await back.next(r => r.event === "me" && !r.me.admin);
+
+  // Someone new is announced; leaving takes their roles and devices and ends their sessions.
+  const gil = await connect(9, "gil");
+  assert.deepEqual((await phone.next(r => r.event === "member.known" && r.member.userId === 9)).member, { userId: 9, name: "gil", roleIds: [], lastSeen: null });
+  assert.equal((await phone.ask({ op: "member.roles", userId: 9, roleIds: [mods.id] })).ok, true);
+  await gil.next(r => r.event === "me" && r.me.roles.length);
+  assert.equal((await gil.ask({ op: "member.leave" })).ok, true);
+  assert.equal((await gil.next(r => r.event === "left")).reason, "");
+  assert.equal((await phone.next(r => r.event === "member.forgotten")).userId, 9);
+  await phone.next(r => r.event === "devices" && !r.devices.some(d => d.userId === 9));
+  await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
+  assert.equal((await phone.ask({ op: "member.list" })).members.some(m => m.userId === 9), false);
+  // Signing in again starts them as a new member, with nothing they held before.
+  const fresh = await connect(9, "gil", gil.device);
+  const rejoined = (await phone.next(r => r.event === "member.known" && r.member.userId === 9 && r.member.lastSeen)).member;
+  assert(rejoined.roleIds.length === 0 && rejoined.lastSeen > 0, JSON.stringify(rejoined));
+  assert.deepEqual(fresh.me.me.roles, []);
+  fresh.process.kill();
+  await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
+
   // Moderation needs the permission and a higher role than the target.
   const refused = await ben.ask({ op: "member.kick", userId: 3 });
   assert.deepEqual([refused.ok, refused.error], [false, "forbidden"]);
@@ -391,6 +454,7 @@ try {
   // A server mute closes the microphone at the relay, whatever the client says.
   assert.equal((await phone.ask({ op: "member.mute", userId: 2, muted: true })).ok, true);
   await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.serverMuted === true);
+  await ben.next(r => r.event === "me" && r.me.serverMuted === true);
   assert.equal((await ben.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
   const quiet = await negotiate(lobby.id, [ben, phone]);
   assert.deepEqual(quiet.grants.map(g => g.microphone), [false, true]);

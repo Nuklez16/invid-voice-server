@@ -79,7 +79,12 @@ fn visible(text: &str) -> String {
 }
 
 /// Free text: trimmed, up to `max` UTF-16 units as the applications count.
-fn text(value: Option<&str>, max: usize, what: &str, required: bool) -> Result<String, Refused> {
+pub(super) fn text(
+    value: Option<&str>,
+    max: usize,
+    what: &str,
+    required: bool,
+) -> Result<String, Refused> {
     let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
     let clean: String = (value.unwrap_or("").chars())
         .filter(|c| !matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}'))
@@ -130,7 +135,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn whole(value: &Value, min: i64, max: i64, what: &str) -> Result<i64, Refused> {
+pub(super) fn whole(value: &Value, min: i64, max: i64, what: &str) -> Result<i64, Refused> {
     let found = value.as_i64().or_else(|| {
         (value.as_f64())
             .filter(|n| n.fract() == 0.0 && n.abs() < 9e15)

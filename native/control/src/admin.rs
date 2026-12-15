@@ -6,6 +6,7 @@ use crate::{
     device::{Refused, Snapshot, snapshot},
     permissions::{Permission, read_access},
 };
+use aws_lc_rs::digest::{SHA256, digest};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -35,13 +36,25 @@ pub(super) struct Applied {
     pub deleted: Option<String>,
     /// Stored files that went with what was deleted.
     pub remove: Vec<String>,
+    /// A poke: who sent it, who it is for and the record they get.
+    pub poke: Option<(u64, u64, Value)>,
+    /// Someone who left the server, whose sessions end after the reply.
+    pub left: Option<u64>,
 }
 
 /// The requests this module answers.
 pub(super) fn handles(op: &str) -> bool {
     matches!(
         op,
-        "member.roles" | "member.admin" | "member.unban" | "bans.list" | "channel.permissions"
+        "member.roles"
+            | "member.admin"
+            | "member.unban"
+            | "bans.list"
+            | "channel.permissions"
+            | "member.list"
+            | "member.leave"
+            | "member.poke"
+            | "key.redeem"
     ) || crate::structure::handles(op)
 }
 
@@ -120,6 +133,72 @@ pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+const MEMBER_PAGE: usize = 1000;
+
+/// The roles someone holds, not counting everyone.
+fn held(tx: &Transaction<'_>, id: i64) -> Result<Vec<String>, Refused> {
+    tx.prepare_cached("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone'")
+        .and_then(|mut s| s.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+        .map_err(failed)
+}
+
+/// A sealed poke's outside, as far as the server can check it: from and to
+/// whom, by a device of the sender's, wrapped only for the recipient's devices.
+fn check_poke(
+    tx: &Transaction<'_>,
+    sealed: &Value,
+    from: i64,
+    to: i64,
+    at: i64,
+) -> Result<Value, Refused> {
+    let invalid = |message: &str| ("invalid", message.to_owned());
+    if !sealed.is_object() {
+        return Err(invalid("A poke's note is sealed."));
+    }
+    if sealed.to_string().len() > 32_768 {
+        return Err(("too_large", "That poke is too long.".into()));
+    }
+    let owns = |device: &Value, user: i64| -> Result<bool, Refused> {
+        let Some(device) = device.as_str() else {
+            return Ok(false);
+        };
+        tx.prepare_cached("SELECT 1 FROM devices WHERE device_id=?1 AND user_id=?2")
+            .and_then(|mut s| s.exists(params![device, user]))
+            .map_err(failed)
+    };
+    if sealed["v"].as_f64() != Some(1.0)
+        || sealed["from"].as_i64() != Some(from)
+        || sealed["to"].as_i64() != Some(to)
+    {
+        return Err(invalid("That poke is addressed wrongly."));
+    }
+    if !owns(&sealed["device"], from)? {
+        return Err(invalid(
+            "That poke was sealed by a device that isn't yours.",
+        ));
+    }
+    if !sealed["sentAt"]
+        .as_i64()
+        .is_some_and(|sent| (at - sent).abs() <= 5 * 60_000)
+    {
+        return Err(invalid("That poke's time is off; check your clock."));
+    }
+    if !sealed["iv"].is_string() || !sealed["ct"].is_string() {
+        return Err(invalid("A poke's note is sealed."));
+    }
+    let wraps = (sealed["wraps"].as_array())
+        .filter(|wraps| !wraps.is_empty() && wraps.len() <= 10)
+        .ok_or_else(|| invalid("A poke is sealed for the person's devices."))?;
+    for wrap in wraps {
+        if !wrap.is_object() || !owns(&wrap["device"], to)? {
+            return Err(invalid(
+                "A poke is sealed only for the person's own devices.",
+            ));
+        }
+    }
+    Ok(sealed.clone())
 }
 
 /// One person as `member.list` gives them; none once banned or gone.
@@ -398,6 +477,122 @@ pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, 
         "bans.list" => {
             actor.require(Permission::Ban)?;
             out.reply.insert("bans".into(), bans(tx)?);
+            return Ok(out);
+        }
+        // A page of everyone the server knows, by user id, banned people left out.
+        "member.list" => {
+            let after = match &record["after"] {
+                Value::Null => -1,
+                value => crate::structure::whole(value, 0, (1 << 53) - 1, "`after`")?,
+            };
+            let mut page = tx
+                .prepare(
+                    "SELECT id,username,left_at FROM members WHERE id>?1 AND left_server_at IS NULL
+                    AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?2",
+                )
+                .and_then(|mut s| {
+                    s.query_map(params![after, MEMBER_PAGE as i64 + 1], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<(i64, String, Option<i64>)>>>()
+                })
+                .map_err(failed)?;
+            let more = page.len() > MEMBER_PAGE;
+            page.truncate(MEMBER_PAGE);
+            let mut members = Vec::new();
+            for (member, name, last_seen) in page {
+                members.push(json!({"userId":member,"name":name,
+                    "roleIds":held(tx, member)?,"lastSeen":last_seen}));
+            }
+            out.reply.insert("members".into(), members.into());
+            out.reply.insert("more".into(), more.into());
+            return Ok(out);
+        }
+        "member.poke" => {
+            actor.require(Permission::Poke)?;
+            let (target, name) = member(tx, &record["userId"])?;
+            if target == id {
+                return Err(("invalid", "You can't poke yourself.".into()));
+            }
+            if !request.online.contains(&(target as u64)) {
+                return Err(("not_found", format!("{name} isn't connected.")));
+            }
+            let at = now();
+            let until: Option<i64> = tx
+                .query_row("SELECT timeout_until FROM members WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(failed)?;
+            if until.is_some_and(|until| until > at) {
+                return Err((
+                    "timed_out",
+                    "You are timed out and can't post for now.".into(),
+                ));
+            }
+            let sealed = match &record["sealed"] {
+                Value::Null => Value::Null,
+                sealed => check_poke(tx, sealed, id, target, at)?,
+            };
+            out.poke = Some((
+                request.actor,
+                target as u64,
+                json!({"event":"poke","from":id,"at":at,"sealed":sealed}),
+            ));
+            return Ok(out);
+        }
+        // A privilege key makes whoever redeems it an Admin, once.
+        "key.redeem" => {
+            let key = crate::structure::text(record["key"].as_str(), 64, "A privilege key", true)?;
+            let hash: String = (digest(&SHA256, key.as_bytes()).as_ref().iter())
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let used = tx
+                .execute(
+                    "UPDATE privilege_keys SET used_by=?1, used_at=?2 WHERE key_hash=?3 AND used_at IS NULL",
+                    params![actor.name, now(), hash],
+                )
+                .map_err(failed)?;
+            if used == 0 {
+                return Err((
+                    "invalid_key",
+                    "That privilege key is wrong or was already used.".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (?1,'admin',?2,'privilege key')",
+                params![id, now()],
+            )
+            .map_err(failed)?;
+            // The first-start key was kept readable for the panel; once any key is spent it goes.
+            tx.execute(
+                "DELETE FROM settings WHERE key='secret.initialPrivilegeKey'",
+                [],
+            )
+            .map_err(failed)?;
+            audit(tx, &actor, "key.redeem", "became admin")?;
+            out.everyone.extend(known(tx, id)?);
+        }
+        // Out of the member list until they sign in again: roles and devices go.
+        "member.leave" => {
+            for sql in [
+                "DELETE FROM member_roles WHERE member_id=?1",
+                "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+                "DELETE FROM devices WHERE user_id=?1",
+            ] {
+                tx.execute(sql, [id]).map_err(failed)?;
+            }
+            tx.execute(
+                "UPDATE members SET left_server_at=?1, left_at=?1 WHERE id=?2",
+                params![now(), id],
+            )
+            .map_err(failed)?;
+            audit(tx, &actor, "member.leave", actor.name)?;
+            let devices = crate::device::bundles(tx).map_err(failed)?;
+            out.everyone
+                .push(json!({"event":"member.forgotten","userId":id}));
+            out.everyone
+                .push(json!({"event":"devices","devices":devices}));
+            out.left = Some(request.actor);
         }
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }

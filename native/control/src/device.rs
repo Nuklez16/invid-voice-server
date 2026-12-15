@@ -102,6 +102,8 @@ pub(super) struct Registered {
     pub frame_ms: u32,
     /// Every device a client may be asked to trust in a roster.
     pub devices: Vec<Value>,
+    /// `member.known`, when this sign-in changes the member list.
+    pub known: Option<Value>,
 }
 
 pub(super) struct Registration {
@@ -165,6 +167,16 @@ impl Registration {
             return Err("device limit".into());
         }
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        // Someone new, renamed or back after leaving is announced to everyone.
+        let before = tx
+            .prepare_cached("SELECT username,left_server_at IS NOT NULL FROM members WHERE id=?1")?
+            .query_row([user], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
+            .optional()?;
+        let announce = before
+            .as_ref()
+            .is_none_or(|(name, left)| *left || *name != self.name);
         tx.prepare_cached("INSERT INTO members (id,username,avatar,first_seen,last_seen)
             VALUES (?1,?2,?3,?4,?4) ON CONFLICT(id) DO UPDATE SET
             username=excluded.username, avatar=excluded.avatar, last_seen=excluded.last_seen,left_server_at=NULL")?
@@ -193,6 +205,10 @@ impl Registration {
             .optional()?
             .map_or(10, |value| if value == "5" { 5 } else { 10 });
         let devices = bundles(&tx)?;
+        let known = match announce {
+            true => crate::admin::known(&tx, user).map_err(|(_, message)| message)?,
+            false => None,
+        };
         if self.deadline <= Instant::now() {
             return Err("expired challenge".into());
         }
@@ -206,6 +222,7 @@ impl Registration {
             overseer,
             frame_ms,
             devices,
+            known,
         })
     }
 }
@@ -485,6 +502,8 @@ enum Work {
     Policy(oneshot::Sender<bool>),
     Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
+    /// Someone's last session ended: they were last seen now.
+    Left(u64),
     Administer(
         Box<crate::admin::Request>,
         oneshot::Sender<Result<crate::admin::Applied, Refused>>,
@@ -515,6 +534,15 @@ impl Worker {
                         Work::Moderate(request, done) => {
                             let _ = done.send(request.apply(&mut db, version));
                         }
+                        Work::Left(user) => {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or(0, |d| d.as_millis() as i64);
+                            let _ = db.execute(
+                                "UPDATE members SET left_at=?1 WHERE id=?2",
+                                params![now, user as i64],
+                            );
+                        }
                         Work::Administer(request, done) => {
                             let _ = done.send(administer(&mut db, version, &request));
                         }
@@ -543,6 +571,10 @@ impl Worker {
             .try_send(Work::Moderate(Box::new(request), done))
             .ok()?;
         Some(rx)
+    }
+    /// Best effort: a full queue only leaves an older time in the list.
+    pub fn left(&self, user: u64) {
+        let _ = self.0.try_send(Work::Left(user));
     }
     pub fn administer(
         &self,
