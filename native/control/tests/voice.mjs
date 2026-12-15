@@ -7,7 +7,7 @@ import { sign, X509Certificate } from "node:crypto";
 import { request } from "node:https";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -37,6 +37,11 @@ try {
   store.touchMember(1, "ana", null);
   store.grantRole(1, ADMIN_ROLE, "fixture");
   const mods = store.createRole({ name: "Mods", colour: null, permissions: ["member.kick"], mentionable: false, hoist: false });
+  // A text channel with a stored file, which goes when the channel does.
+  const scrap = store.createChannel({ name: "Scrap", kind: "text" });
+  store.addFile({ id: "file_scrap1", channelId: scrap.id, name: "notes", meta: null, size: 5, uploader: { id: 1, username: "ana" }, createdAt: Date.now() });
+  mkdirSync(join(dir, "files"));
+  writeFileSync(join(dir, "files/file_scrap1"), "notes");
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -103,7 +108,7 @@ try {
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     // What registration tells a device about itself, taken so later checks see only changes.
-    for (const event of ["channels", "categories", "permissions", "me"]) client[event] = await client.next(r => r.event === event);
+    for (const event of ["channels", "categories", "permissions", "me", "roles"]) client[event] = await client.next(r => r.event === event);
     client.devices = (await client.next(r => r.event === "devices")).devices;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
@@ -277,6 +282,101 @@ try {
   assert.equal((await ben.ask({ op: "channel.join", channelId: studio.id })).error, "not_found");
   assert.equal((await override([], studio.id)).ok, true);
   assert((await ben.next(r => r.event === "channels")).channels.some(c => c.id === studio.id));
+
+  // Roles: made just above everyone, with a clean name, and told to everybody.
+  for (const request of [{ op: "role.create", name: "X" }, { op: "role.update", roleId: mods.id, hoist: true }, { op: "role.delete", roleId: mods.id },
+    { op: "role.reorder", roleIds: [mods.id] }, { op: "channel.create", name: "X" }, { op: "channel.update", channelId: lobby.id, name: "X" },
+    { op: "channel.delete", channelId: studio.id }, { op: "channel.reorder", ids: [] }, { op: "category.create", name: "X", icon: "star" }]) {
+    assert.equal((await ben.ask(request)).error, "forbidden", request.op);
+  }
+  assert.deepEqual(ben.roles.roles.map(role => [role.id, role.position]), [["everyone", 0], [mods.id, 1], ["admin", 2]]);
+  const helpers = (await phone.ask({ op: "role.create", name: " Help\u200bers\n", colour: "#00ff00", permissions: ["member.mute", "role.manage"], hoist: 1 })).role;
+  assert.deepEqual([helpers.name, helpers.position, helpers.colour, helpers.permissions, helpers.hoist, helpers.mentionable],
+    ["Helpers", 1, "#00ff00", ["member.mute", "role.manage"], true, false]);
+  const order = async (client, ids) => (await client.next(r => r.event === "roles" && r.roles.map(role => role.id).join() === ["everyone", ...ids, "admin"].join())).roles;
+  await order(ben, [helpers.id, mods.id]);
+  for (const [request, error] of [[{ op: "role.create", name: "" }, "invalid"], [{ op: "role.create", name: "X", colour: "green" }, "invalid"],
+    [{ op: "role.create", name: "X", permissions: ["nope"] }, "invalid"], [{ op: "role.create", name: "X", permissions: ["*"] }, "invalid"],
+    [{ op: "role.update", roleId: "everyone", name: "all" }, "invalid"], [{ op: "role.update", roleId: "admin", permissions: [] }, "invalid"],
+    [{ op: "role.delete", roleId: "everyone" }, "invalid"], [{ op: "role.delete", roleId: "admin" }, "invalid"], [{ op: "role.delete", roleId: "nope" }, "not_found"],
+    [{ op: "role.reorder", roleIds: [mods.id] }, "invalid"]]) {
+    assert.equal((await phone.ask(request)).error, error, JSON.stringify(request));
+  }
+  // Someone who manages roles gives only what they hold, to roles below their own.
+  assert.equal((await phone.ask({ op: "member.roles", userId: 2, roleIds: [helpers.id] })).ok, true);
+  await ben.next(r => r.event === "me" && r.me.permissions.includes("role.manage"));
+  assert.match((await ben.ask({ op: "role.create", name: "X", permissions: ["member.ban"] })).message, /you hold yourself \(member.ban\)/);
+  const juniors = (await ben.ask({ op: "role.create", name: "Juniors", permissions: ["member.mute"] })).role;
+  await order(phone, [juniors.id, helpers.id, mods.id]);
+  assert.equal((await ben.ask({ op: "role.update", roleId: mods.id, hoist: true })).error, "forbidden");
+  assert.match((await ben.ask({ op: "role.update", roleId: helpers.id, hoist: false })).message, /Helpers is as high as your highest role/);
+  assert.equal((await ben.ask({ op: "role.update", roleId: juniors.id, permissions: ["member.mute", "member.kick"] })).error, "forbidden");
+  assert.deepEqual((await ben.ask({ op: "role.update", roleId: juniors.id, colour: "#112233", mentionable: true, name: "Rookies" })).role,
+    { id: juniors.id, name: "Rookies", colour: "#112233", position: 1, permissions: ["member.mute"], mentionable: true, hoist: false });
+  assert.equal((await ben.ask({ op: "role.reorder", roleIds: [helpers.id, juniors.id, mods.id] })).error, "forbidden");
+  assert.equal((await ben.ask({ op: "role.reorder", roleIds: [juniors.id, helpers.id, mods.id] })).ok, true);
+  assert.equal((await phone.ask({ op: "role.reorder", roleIds: [mods.id, helpers.id, juniors.id] })).ok, true);
+  assert.deepEqual((await order(ben, [mods.id, helpers.id, juniors.id])).map(role => role.position), [0, 1, 2, 3, 4]);
+  // A deleted role leaves those who held it and the channels it had overrides in.
+  assert.equal((await phone.ask({ op: "channel.permissions", channelId: studio.id, target: helpers.id, deny: ["voice.speak"] })).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "overrides" && r.overrides[0]?.target === helpers.id)).overrides[0].deny, ["voice.speak"]);
+  // Earlier records of that channel's overrides are of no interest from here.
+  phone.seen.splice(0, phone.seen.length, ...phone.seen.filter(r => r.event !== "overrides"));
+  assert.equal((await phone.ask({ op: "role.delete", roleId: helpers.id })).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "overrides" && r.channelId === studio.id)).overrides, []);
+  assert.deepEqual((await phone.next(r => r.event === "member.known" && r.member.userId === 2 && !r.member.roleIds.length)).member.name, "ben");
+  assert.deepEqual((await ben.next(r => r.event === "me" && !r.me.roles.length)).me.permissions.includes("role.manage"), false);
+  assert.equal((await ben.ask({ op: "role.delete", roleId: juniors.id })).error, "forbidden");
+  assert.equal((await phone.ask({ op: "role.delete", roleId: juniors.id })).ok, true);
+  await order(ben, [mods.id]);
+
+  // Channels and categories: made, changed, ordered and deleted for everyone at once.
+  for (const [request, error] of [[{ op: "channel.create", name: "Ops", kind: "text", userLimit: 2 }, "invalid"], [{ op: "channel.create", name: "Ops", kind: "video" }, "invalid"],
+    [{ op: "channel.create", name: " " }, "invalid"], [{ op: "channel.create", name: "Ops", bitrate: 5 }, "invalid"], [{ op: "channel.create", name: "Ops", categoryId: "nope" }, "not_found"],
+    [{ op: "channel.create", name: "Ops", slowmode: -1 }, "invalid"], [{ op: "category.create", name: "Games", icon: "nope" }, "invalid"],
+    [{ op: "channel.update", channelId: lobby.id, userLimit: 3 }, "invalid"], [{ op: "channel.update", channelId: studio.id, kind: "text" }, "invalid"],
+    [{ op: "channel.update", channelId: scrap.id, isDefault: true }, "invalid"], [{ op: "channel.update", channelId: small.id, isDefault: true }, "invalid"],
+    [{ op: "channel.delete", channelId: lobby.id }, "invalid"], [{ op: "channel.delete", channelId: "nope" }, "not_found"], [{ op: "category.delete", categoryId: "nope" }, "not_found"]]) {
+    assert.equal((await phone.ask(request)).error, error, JSON.stringify(request));
+  }
+  const games = (await phone.ask({ op: "category.create", name: "Games", icon: "star" })).category;
+  assert.deepEqual(games, { id: games.id, name: "Games", icon: "star", position: 0, image: null });
+  // Someone who manages channels sees an empty category; others see it once a channel of theirs is in it.
+  assert.deepEqual((await phone.next(r => r.event === "categories" && r.categories.length)).categories, [games]);
+  assert(await ben.quiet(r => r.event === "categories"));
+  const raid = (await phone.ask({ op: "channel.create", name: "Raid", userLimit: 2, bitrate: 96000, categoryId: games.id, slowmode: 5, topic: "Tonight" })).channel;
+  assert.deepEqual([raid.kind, raid.userLimit, raid.bitrate, raid.categoryId, raid.slowmode, raid.topic, raid.isDefault, raid.screenshare, raid.description],
+    ["voice", 2, 96000, games.id, 5, "Tonight", false, true, ""]);
+  assert.deepEqual((await ben.next(r => r.event === "channels" && r.channels.some(c => c.id === raid.id))).channels.at(-1), raid);
+  assert.deepEqual((await ben.next(r => r.event === "categories")).categories, [games]);
+  assert((await ben.next(r => r.event === "permissions" && r.permissions[raid.id])).permissions[raid.id].includes("voice.connect"));
+  // A change reaches the people inside: the bitrate their grant allows follows the channel's.
+  assert.equal((await ben.ask({ op: "channel.join", channelId: raid.id })).ok, true);
+  const raiding = await negotiate(raid.id, [ben]);
+  const renamed = (await phone.ask({ op: "channel.update", channelId: raid.id, name: "Raid night", bitrate: 32000, screenshare: false, description: "Bring snacks" })).channel;
+  assert.deepEqual([renamed.name, renamed.bitrate, renamed.screenshare, renamed.description, renamed.userLimit], ["Raid night", 32000, false, "Bring snacks", 2]);
+  assert.equal((await ben.next(r => r.event === "voice.grant" && r.room === raiding.generation && r.bitrate === 32000)).screenshare, false);
+  assert.equal((await ben.next(r => r.event === "channels" && r.channels.some(c => c.name === "Raid night"))).channels.length, phone.channels.channels.length);
+  // The default can be moved to a channel without a limit, and the order changed.
+  assert.equal((await phone.ask({ op: "channel.update", channelId: studio.id, isDefault: true })).channel.isDefault, true);
+  assert.deepEqual((await ben.next(r => r.event === "channels" && r.channels.find(c => c.id === studio.id).isDefault)).channels.filter(c => c.isDefault).length, 1);
+  assert.equal((await phone.ask({ op: "channel.update", channelId: lobby.id, isDefault: true })).ok, true);
+  assert.equal((await phone.ask({ op: "channel.reorder", ids: [raid.id, "nope", lobby.id] })).ok, true);
+  assert.deepEqual((await ben.next(r => r.event === "channels" && r.channels[0].id === raid.id)).channels.slice(0, 2).map(c => [c.id, c.position]), [[raid.id, 0], [lobby.id, 1]]);
+  // Deleting a channel puts out whoever was in it and removes what it stored.
+  assert.equal((await phone.ask({ op: "channel.delete", channelId: raid.id })).ok, true);
+  assert.equal((await ben.next(r => r.event === "moved")).reason, "The channel was deleted.");
+  assert.equal((await ben.next(r => r.event === "voice.grant" && r.epoch === 0)).expired, raiding.generation);
+  assert.equal((await ben.next(r => r.event === "channels" && !r.channels.some(c => c.id === raid.id))).channels.some(c => c.id === scrap.id), true);
+  assert.deepEqual((await ben.next(r => r.event === "categories")).categories, []);
+  assert.equal(existsSync(join(dir, "files/file_scrap1")), true);
+  assert.equal((await phone.ask({ op: "channel.delete", channelId: scrap.id })).ok, true);
+  await ben.next(r => r.event === "channels" && !r.channels.some(c => c.id === scrap.id));
+  for (let tries = 0; existsSync(join(dir, "files/file_scrap1")); tries += 1) { assert(tries < 40, "The stored file stayed."); await sleep(50); }
+  assert.equal((await phone.ask({ op: "category.update", categoryId: games.id, name: "Events", icon: "bolt" })).category.name, "Events");
+  assert.equal((await phone.next(r => r.event === "categories" && r.categories[0]?.name === "Events")).categories[0].icon, "bolt");
+  assert.equal((await phone.ask({ op: "category.delete", categoryId: games.id })).ok, true);
+  assert.deepEqual((await phone.next(r => r.event === "categories" && !r.categories.length)).categories, []);
 
   // Moderation needs the permission and a higher role than the target.
   const refused = await ben.ask({ op: "member.kick", userId: 3 });

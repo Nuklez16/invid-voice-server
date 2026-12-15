@@ -45,6 +45,7 @@ mod rooms;
 mod schema;
 mod sessions;
 mod status;
+mod structure;
 pub mod update;
 
 /// Check the administrator-owned installation and a stopped database copy

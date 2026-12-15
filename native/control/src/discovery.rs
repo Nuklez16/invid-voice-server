@@ -99,6 +99,7 @@ fn snapshot(
 
             password,
             banned: std::sync::RwLock::new(std::sync::Arc::new(banned)),
+            files: path.parent().map(|dir| dir.join("files")),
             keys,
         })
     } else {

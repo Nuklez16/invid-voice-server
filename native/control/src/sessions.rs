@@ -34,6 +34,8 @@ pub(super) struct Security {
     pub password: Option<Zeroizing<String>>,
     /// Replaced whole when someone is banned here; a login reads one copy.
     pub banned: std::sync::RwLock<Arc<HashSet<u64>>>,
+    /// Where uploads and icons are kept, beside the database.
+    pub files: Option<std::path::PathBuf>,
 }
 
 struct Entry {
@@ -400,22 +402,47 @@ impl Sessions {
             let gone = (entry.channel.as_ref())
                 .filter(|channel| !state.voice.get(*channel).is_some_and(|v| v.connect))
                 .and_then(|channel| entry.voice.get(channel))
-                .map(|old| old.name.clone());
+                .map(|old| match &change.deleted {
+                    Some(deleted) if Some(deleted) == entry.channel.as_ref() => {
+                        "The channel was deleted.".to_owned()
+                    }
+                    _ => format!("You can no longer be in {}.", old.name),
+                });
             entry.voice = state.voice.clone();
-            if let Some(name) = gone {
+            if let Some(reason) = gone {
                 entry.channel = None;
                 left.push(entry.user);
-                let reason = format!("You can no longer be in {name}.");
                 out.push((
                     id.clone(),
                     json!({"event":"moved","channelId":null,"reason":reason}),
                 ));
             }
         }
-        if !left.is_empty() {
+        if !left.is_empty() || change.deleted.is_some() {
             let mut voice = self.voice.lock().expect("voice");
             for user in left {
                 voice.seats.remove(&user);
+            }
+            // Nobody waits to come back to a channel that is gone.
+            (voice.seats).retain(|_, (channel, _)| Some(&*channel) != change.deleted.as_ref());
+        }
+        // Ids this server made; anything else is left where it is.
+        let plain = |name: &String| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if let Some(dir) = &self.security.files {
+            let stored: Vec<_> = (change.remove.iter().filter(|name| plain(name)))
+                .map(|name| dir.join(name))
+                .collect();
+            if !stored.is_empty() {
+                tokio::task::spawn_blocking(move || {
+                    for path in stored {
+                        let _ = std::fs::remove_file(path);
+                    }
+                });
             }
         }
         let registered = |keep: &dyn Fn(&Entry) -> bool| -> Vec<String> {

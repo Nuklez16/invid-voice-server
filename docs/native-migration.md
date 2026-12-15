@@ -208,7 +208,15 @@ A kick or ban queues `kicked` or `banned` with the reason, then releases every s
 
 Sessions are then brought into line at once. Each gets only the records that differ from what it was last sent: `channels`, `categories`, `permissions` and `me` (which registration now also sends, with server permissions, roles, Admin and time-out). A device in a voice channel its member can no longer see or connect to is put out of voice with `moved` and its kept place released; a lost right to speak or share closes that at the relay by a grant update in the same group. `member.known` goes to everyone when someone's roles change, `overrides` to those who can see the channel, `bans` to those who may ban, and an unban restores the person to the sign-in check and the device list.
 
-Still outstanding: role, channel and category create, update, delete and reorder; `member.leave`; privilege keys; `member.list` and `member.info`. An external database change still revokes every session, by design, until this service is the only writer.
+### Roles, channels and categories
+
+`role.create`, `role.update`, `role.delete`, `role.reorder`, `channel.create`, `channel.update`, `channel.delete`, `channel.reorder`, `category.create`, `category.update` and `category.delete` are handled (`control/src/structure.rs`), through the same transaction and live update as above. Limits, messages and rank rules follow the 1.0.0 server: 250 roles, 200 channels, 50 categories; a new role sits just above everyone; a person who is not an Admin gives only permissions they hold and changes only roles below their highest; names lose control and invisible characters, keeping the joiners inside an emoji (the Extended_Pictographic table is generated from the 1.0.0 server's own expression, Unicode 17.0). A new channel's slow mode is now checked before the channel is made, so a refused request no longer leaves a channel behind.
+
+Registration and every change send `roles` to all sessions, compared like the other sidebar records. Deleting a role also sends `overrides` for the channels it had overrides in and `member.known` for those who held it (`member.refresh` above 20 people). Deleting a channel puts its occupants out of voice with "The channel was deleted.", drops places kept in it, and removes its stored files and attachments from `files/` beside the database after the commit; deleting a category removes its icon file.
+
+Evidence: `control/tests/voice.mjs` (refusals for each request without the permission, rank and held-permission rules, ordering, a live bitrate and screen share change inside a channel, default channel moves, deletion with a person inside and a stored file) and unit tests for names, numbers and colours.
+
+Still outstanding: deleting a thread through `channel.delete` (refused as unavailable until text is ported); a text re-key when a channel's viewers change, which belongs with the text port and must land before this server carries text; category icon upload (panel); `member.leave`; privilege keys; `member.list` and `member.info`. An external database change still revokes every session, by design, until this service is the only writer.
 
 ### Staged service measurement
 

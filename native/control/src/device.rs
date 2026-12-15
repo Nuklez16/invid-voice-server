@@ -243,6 +243,7 @@ pub(super) fn snapshot(
         "admin":access.admin(),"serverMuted":server_muted,"permissions":access.keys(),
         "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)}}),
     );
+    events.push(json!({"event":"roles","roles":crate::structure::roles(tx)?}));
     Ok(Snapshot {
         overseer: access
             .server()

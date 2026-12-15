@@ -31,6 +31,10 @@ pub(super) struct Applied {
     pub viewers: Vec<(String, Value)>,
     /// Someone who may sign in again.
     pub unbanned: Option<u64>,
+    /// A channel that is gone; whoever was in it is told so.
+    pub deleted: Option<String>,
+    /// Stored files that went with what was deleted.
+    pub remove: Vec<String>,
 }
 
 /// The requests this module answers.
@@ -38,18 +42,18 @@ pub(super) fn handles(op: &str) -> bool {
     matches!(
         op,
         "member.roles" | "member.admin" | "member.unban" | "bans.list" | "channel.permissions"
-    )
+    ) || crate::structure::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
 const UNKNOWN: &str = "That person has not connected to this server.";
 
-fn failed<E>(_: E) -> Refused {
+pub(super) fn failed<E>(_: E) -> Refused {
     ("unavailable", "The server could not save that.".to_owned())
 }
 
 /// A list of distinct strings, as the 1.0.0 server reads one.
-fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused> {
+pub(super) fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused> {
     let invalid = || ("invalid", format!("{what} must be a list."));
     let list = value
         .as_array()
@@ -65,16 +69,16 @@ fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused
     Ok(found)
 }
 
-struct Actor<'a> {
-    name: &'a str,
-    admin: bool,
+pub(super) struct Actor<'a> {
+    pub name: &'a str,
+    pub admin: bool,
     /// The position of their highest role; above every role for an Admin.
-    highest: u32,
-    server: crate::permissions::Grants,
+    pub highest: u32,
+    pub server: crate::permissions::Grants,
 }
 
 impl Actor<'_> {
-    fn require(&self, permission: Permission) -> Result<(), Refused> {
+    pub fn require(&self, permission: Permission) -> Result<(), Refused> {
         if self.server.contains(permission) {
             Ok(())
         } else {
@@ -98,7 +102,7 @@ fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
     Ok((id, name))
 }
 
-fn audit(
+pub(super) fn audit(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
     action: &str,
@@ -112,14 +116,14 @@ fn audit(
     Ok(())
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// One person as `member.list` gives them; none once banned or gone.
-fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
+pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
     let row = tx
         .query_row(
             "SELECT username,left_at FROM members WHERE id=?1 AND left_server_at IS NULL
@@ -302,6 +306,13 @@ fn overrides(
     }
     .map_err(failed)?;
     audit(tx, actor, "channel.permissions", &format!("{name}: {role}"))?;
+    out.viewers
+        .push((channel.to_owned(), overrides_of(tx, channel)?));
+    Ok(())
+}
+
+/// The `overrides` record of one channel.
+pub(super) fn overrides_of(tx: &Transaction<'_>, channel: &str) -> Result<Value, Refused> {
     let rows = tx
         .prepare(
             "SELECT target,allow,deny FROM channel_overrides WHERE channel_id=?1 ORDER BY target",
@@ -325,11 +336,7 @@ fn overrides(
         );
         list.push(json!({"channelId":channel,"target":target,"allow":allow,"deny":deny}));
     }
-    out.viewers.push((
-        channel.to_owned(),
-        json!({"event":"overrides","channelId":channel,"overrides":list}),
-    ));
-    Ok(())
+    Ok(json!({"event":"overrides","channelId":channel,"overrides":list}))
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, Refused> {
@@ -392,12 +399,7 @@ pub(super) fn apply(tx: &Transaction<'_>, request: &Request) -> Result<Applied, 
             actor.require(Permission::Ban)?;
             out.reply.insert("bans".into(), bans(tx)?);
         }
-        _ => {
-            return Err((
-                "unknown_op",
-                "This server does not understand that request.".into(),
-            ));
-        }
+        op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     for &user in &request.online {
         let id = i64::try_from(user).map_err(failed)?;
