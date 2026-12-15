@@ -127,7 +127,9 @@ try {
         assert.equal(check({}), "Unavailable");
         await restart();
       }
-      assert.equal(check({protected: [], account: 9}), "Credential");
+      // With no device for that account a new one is made; the pass is
+      // another account's, so the account check refuses it.
+      assert.equal(check({protected: [], account: 9}), "Identity");
       assert.equal(check({protected: []}), "Registration");
     }
   }
