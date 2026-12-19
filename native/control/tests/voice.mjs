@@ -166,6 +166,7 @@ try {
   assert.deepEqual(await ana.ask({ op: "channel.join", channelId: lobby.id }), { re: 4, ok: true, channelId: lobby.id });
   const alone = await negotiate(lobby.id, [ana]);
   assert.equal(alone.grants[0].microphone, true);
+  assert.equal(alone.grants[0].audioMode, "voice");
 
   const ben = await connect(2, "ben");
   assert.deepEqual(ben.overrides, [{ channelId: locked.id, target: "everyone", allow: [], deny: ["voice.connect"] }]);
@@ -343,6 +344,8 @@ try {
   // Channels and categories: made, changed, ordered and deleted for everyone at once.
   for (const [request, error] of [[{ op: "channel.create", name: "Ops", kind: "text", userLimit: 2 }, "invalid"], [{ op: "channel.create", name: "Ops", kind: "video" }, "invalid"],
     [{ op: "channel.create", name: " " }, "invalid"], [{ op: "channel.create", name: "Ops", bitrate: 5 }, "invalid"], [{ op: "channel.create", name: "Ops", categoryId: "nope" }, "not_found"],
+    [{ op: "channel.create", name: "Ops", kind: "text", audioMode: "music" }, "invalid"],
+    [{ op: "channel.create", name: "Ops", audioMode: "unknown" }, "invalid"],
     [{ op: "channel.create", name: "Ops", slowmode: -1 }, "invalid"], [{ op: "category.create", name: "Games", icon: "nope" }, "invalid"],
     [{ op: "channel.update", channelId: lobby.id, userLimit: 3 }, "invalid"], [{ op: "channel.update", channelId: studio.id, kind: "text" }, "invalid"],
     [{ op: "channel.update", channelId: scrap.id, isDefault: true }, "invalid"], [{ op: "channel.update", channelId: small.id, isDefault: true }, "invalid"],
@@ -354,18 +357,23 @@ try {
   // Someone who manages channels sees an empty category; others see it once a channel of theirs is in it.
   assert.deepEqual((await phone.next(r => r.event === "categories" && r.categories.length)).categories, [games]);
   assert(await ben.quiet(r => r.event === "categories"));
-  const raid = (await phone.ask({ op: "channel.create", name: "Raid", userLimit: 2, bitrate: 96000, categoryId: games.id, slowmode: 5, topic: "Tonight" })).channel;
+  const raid = (await phone.ask({ op: "channel.create", name: "Raid", userLimit: 2, bitrate: 96000, categoryId: games.id, slowmode: 5, topic: "Tonight", audioMode: "music" })).channel;
   assert.deepEqual([raid.kind, raid.userLimit, raid.bitrate, raid.categoryId, raid.slowmode, raid.topic, raid.isDefault, raid.screenshare, raid.description],
     ["voice", 2, 96000, games.id, 5, "Tonight", false, true, ""]);
   assert.deepEqual((await ben.next(r => r.event === "channels" && r.channels.some(c => c.id === raid.id))).channels.at(-1), raid);
   assert.deepEqual((await ben.next(r => r.event === "categories")).categories, [games]);
   assert((await ben.next(r => r.event === "permissions" && r.permissions[raid.id])).permissions[raid.id].includes("voice.connect"));
+  assert.equal(raid.audioMode, "music");
   // A change reaches the people inside: the bitrate their grant allows follows the channel's.
   assert.equal((await ben.ask({ op: "channel.join", channelId: raid.id })).ok, true);
   const raiding = await negotiate(raid.id, [ben]);
-  const renamed = (await phone.ask({ op: "channel.update", channelId: raid.id, name: "Raid night", bitrate: 32000, screenshare: false, description: "Bring snacks" })).channel;
+  assert.equal(raiding.grants[0].audioMode, "music");
+  const renamed = (await phone.ask({ op: "channel.update", channelId: raid.id, name: "Raid night", bitrate: 32000, screenshare: false, description: "Bring snacks", audioMode: "voice" })).channel;
   assert.deepEqual([renamed.name, renamed.bitrate, renamed.screenshare, renamed.description, renamed.userLimit], ["Raid night", 32000, false, "Bring snacks", 2]);
-  assert.equal((await ben.next(r => r.event === "voice.grant" && r.room === raiding.generation && r.bitrate === 32000)).screenshare, false);
+  const updatedGrant = await ben.next(r => r.event === "voice.grant" && r.room === raiding.generation && r.bitrate === 32000);
+  assert.equal(updatedGrant.screenshare, false);
+  assert.equal(updatedGrant.audioMode, "voice");
+  assert.equal(renamed.audioMode, "voice");
   assert.equal((await ben.next(r => r.event === "channels" && r.channels.some(c => c.name === "Raid night"))).channels.length, phone.channels.channels.length);
   // The default can be moved to a channel without a limit, and the order changed.
   assert.equal((await phone.ask({ op: "channel.update", channelId: studio.id, isDefault: true })).channel.isDefault, true);

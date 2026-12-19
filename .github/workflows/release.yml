@@ -238,7 +238,7 @@ jobs:
           fixture=()
           if [[ -f candidate/fixture.json ]]; then fixture+=(candidate/fixture.json); fi
           sudo bash test/systemd-native.sh "$guest" bridge/invid-voice-server-1.0.0-linux-x64.tar.gz \
-            candidate/invid-voice-server-1.1.0-linux-x64.tar.gz "${fixture[@]}"
+            candidate/invid-voice-server-1.1.1-linux-x64.tar.gz "${fixture[@]}"
       - name: Upgrade the disposable Windows guest
         if: runner.os == 'Windows'
         shell: powershell
@@ -246,5 +246,5 @@ jobs:
           $options = @{}
           if (Test-Path -LiteralPath candidate\fixture.json) { $options.Feed = 'candidate\fixture.json' }
           .\test\windows-native.ps1 -BridgeZip bridge\invid-voice-server-1.0.0-win-x64.zip `
-            -CandidateZip candidate\invid-voice-server-1.1.0-win-x64.zip `
-            -Setup candidate\invid-voice-server-1.1.0-win-x64-setup.exe -Mode '${{ matrix.mode }}' @options
+            -CandidateZip candidate\invid-voice-server-1.1.1-win-x64.zip `
+            -Setup candidate\invid-voice-server-1.1.1-win-x64-setup.exe -Mode '${{ matrix.mode }}' @options

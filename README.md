@@ -39,6 +39,12 @@ Open these ports to the internet:
 
 See the [operating guide](docs/operating.md) for domains and certificates, updates, backups and troubleshooting.
 
+## Channel audio
+
+Channel managers can choose **Voice** (mono speech) or **Music** (stereo) and the Opus bitrate for each voice channel in the desktop channel editor or server panel. The mode applies when each person next joins; bitrate changes apply immediately. People already connected should rejoin after a mode change. Existing channels start in Voice mode.
+
+The server announces the mode but cannot enforce it on end-to-end encrypted audio. Older desktop apps may keep their own audio profile and may not follow the channel mode. A new desktop connected to an older server uses mono Voice. Microphone processing and devices remain individual settings.
+
 ## Development
 
 Development requires Node.js 24 or newer, a Rust toolchain with Cargo, CMake and a C compiler.

@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { makeDevice } from "../../../test/helpers.ts";
 
-export async function exerciseStatus(peer, cert, login, sidebar) {
+export async function exerciseStatus(peer, cert, login, sidebar, native = false) {
   const device = makeDevice(7);
   const grant = await login({ deviceId: device.deviceId });
   assert.equal(grant.status, 200);
@@ -29,7 +29,8 @@ export async function exerciseStatus(peer, cert, login, sidebar) {
     const input = Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge]));
     const proof = sign(null, input, device.privateKey).toString("base64url");
     send({ id: 1, op: "device.register", proof, bundle: device.bundle });
-    assert.deepEqual((await next(r => r.event === "channels")).channels, sidebar.channels);
+    const expectedChannels = native ? sidebar.channels.map(c => ({ ...c, audioMode: "voice" })) : sidebar.channels;
+    assert.deepEqual((await next(r => r.event === "channels")).channels, expectedChannels);
     assert.deepEqual((await next(r => r.event === "categories")).categories, sidebar.categories);
     assert.deepEqual((await next(r => r.event === "permissions")).permissions, sidebar.channelPermissions);
     assert.equal((await next(r => r.re === 1)).ok, true);
