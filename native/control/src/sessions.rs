@@ -390,6 +390,7 @@ impl Sessions {
                     screenshare: false,
                     bitrate: 0,
                     frame_ms: e.frame_ms,
+                    audio_mode: "voice".into(),
                     signing_key: e.signing_key.clone(),
                 };
                 (e.order, reader)
@@ -489,6 +490,7 @@ impl Sessions {
                         screenshare: rights.share && !member.server_muted,
                         bitrate: rights.bitrate,
                         frame_ms: e.frame_ms,
+                        audio_mode: rights.audio_mode.clone(),
                         signing_key: e.signing_key.clone(),
                     },
                 ))

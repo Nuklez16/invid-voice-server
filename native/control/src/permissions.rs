@@ -390,7 +390,7 @@ pub(crate) fn voice(
     let manage = access.server().contains(ManageChannels);
     let mut rights = HashMap::new();
     let mut stmt = tx.prepare_cached(
-        "SELECT id,bitrate,screenshare,user_limit,name FROM channels WHERE kind='voice'",
+        "SELECT id,bitrate,screenshare,user_limit,name,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice') FROM channels WHERE kind='voice'",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -406,6 +406,7 @@ pub(crate) fn voice(
                 speak: grants.contains(Speak),
                 share: grants.contains(Share) && r.get::<_, bool>(2)?,
                 bitrate: u32::try_from(r.get::<_, i64>(1)?)?.clamp(6000, 510_000),
+                audio_mode: r.get(5)?,
                 limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
                 name: r.get(4)?,
             },
@@ -424,7 +425,7 @@ pub(crate) fn sidebar(
     let mut channels = Vec::new();
     let mut permissions = serde_json::Map::new();
     let mut used = HashSet::new();
-    let mut stmt = tx.prepare_cached("SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit FROM channels WHERE kind != 'thread' ORDER BY position,created_at")?;
+    let mut stmt = tx.prepare_cached("SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice') FROM channels WHERE kind != 'thread' ORDER BY position,created_at")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
@@ -459,7 +460,7 @@ pub(crate) fn sidebar(
             "parentId":r.get::<_,Option<String>>(5)?,"codec":"opus","bitrate":r.get::<_,i64>(6)?,
             "screenshare":r.get::<_,bool>(7)?,"isDefault":r.get::<_,bool>(8)?,
             "slowmode":r.get::<_,i64>(9)?,"categoryId":category,
-            "description":r.get::<_,String>(11)?,"userLimit":r.get::<_,i64>(12)?
+            "description":r.get::<_,String>(11)?,"userLimit":r.get::<_,i64>(12)?,"audioMode":r.get::<_,String>(13)?
         }));
     }
     let mut categories = Vec::new();
@@ -508,7 +509,8 @@ fn sidebar_matches_store_and_rechecks_role_changes() {
       const store=new Store(join(dir,'fixture.db'));
       store.touchMember(7,'Sam',null);
       const expected=seedSidebar(store);
-      const all=store.channels();
+      expected.channels=expected.channels.map(c => ({...c, audioMode:"voice"}));
+      const all=store.channels().map(c => ({...c, audioMode:"voice"}));
       const categories=store.categories();
       store.close();
       console.log(JSON.stringify({dir,expected,all,categories}));

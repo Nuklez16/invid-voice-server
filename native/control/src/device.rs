@@ -85,6 +85,8 @@ pub(crate) struct Voice {
     /// Screen sharing, when the channel allows it at all.
     pub share: bool,
     pub bitrate: u32,
+    /// Channel audio mode, frozen by supporting clients until they rejoin.
+    pub audio_mode: String,
     /// How many people the channel holds; 0 for no limit.
     pub limit: u32,
     /// For the reason given when someone can no longer be in it.

@@ -515,7 +515,7 @@ fn role_op(
 
 fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
     tx.query_row(
-        "SELECT name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit FROM channels WHERE id=?1",
+        "SELECT name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice') FROM channels WHERE id=?1",
         [id],
         |r| {
             Ok(json!({"id":id,"name":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
@@ -523,10 +523,35 @@ fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
                 "parentId":r.get::<_,Option<String>>(4)?,"codec":"opus","bitrate":r.get::<_,i64>(5)?,
                 "screenshare":r.get::<_,bool>(6)?,"isDefault":r.get::<_,bool>(7)?,
                 "slowmode":r.get::<_,i64>(8)?,"categoryId":r.get::<_,Option<String>>(9)?,
-                "description":r.get::<_,String>(10)?,"userLimit":r.get::<_,i64>(11)?}))
+                "description":r.get::<_,String>(10)?,"userLimit":r.get::<_,i64>(11)?,"audioMode":r.get::<_,String>(12)?}))
         },
     )
     .map_err(failed)
+}
+
+/// Store the optional setting outside the shared legacy schema so the older
+/// server can still open an upgraded database. Absence means ordinary voice.
+fn set_audio_mode(
+    tx: &Transaction<'_>,
+    id: &str,
+    kind: &str,
+    value: &Value,
+) -> Result<(), Refused> {
+    let mode = value
+        .as_str()
+        .filter(|v| *v == "voice" || *v == "music")
+        .ok_or(("invalid", "Choose Voice or Music for channel audio.".into()))?;
+    if kind != "voice" {
+        return Err(("invalid", "Only voice channels have an audio mode.".into()));
+    }
+    let key = format!("channelAudioMode.{id}");
+    if mode == "voice" {
+        tx.execute("DELETE FROM settings WHERE key=?1", [key])
+            .map_err(failed)?;
+    } else {
+        tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, mode]).map_err(failed)?;
+    }
+    Ok(())
 }
 
 pub(super) fn category_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
@@ -666,6 +691,9 @@ fn channel_op(
                 params![id, name, kind, topic, rate, share, first, now(), category, description, limit, slowmode],
             )
             .map_err(failed)?;
+            if let Some(mode) = record.get("audioMode") {
+                set_audio_mode(tx, &id, kind, mode)?;
+            }
             audit(tx, actor, "channel.create", &name)?;
             out.reply.insert("channel".into(), channel_json(tx, &id)?);
         }
@@ -727,6 +755,9 @@ fn channel_op(
             if let Some(value) = record.get("bitrate") {
                 set(tx, "bitrate", &bitrate(value)?, id)?;
             }
+            if let Some(value) = record.get("audioMode") {
+                set_audio_mode(tx, id, &current.kind, value)?;
+            }
             if let Some(value) = record.get("screenshare") {
                 set(tx, "screenshare", &truthy(value), id)?;
             }
@@ -776,6 +807,11 @@ fn channel_op(
             tx.execute(
                 "DELETE FROM channels WHERE id=?1 AND is_default=0",
                 [&gone.id],
+            )
+            .map_err(failed)?;
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("channelAudioMode.{}", gone.id)],
             )
             .map_err(failed)?;
             audit(tx, actor, "channel.delete", &gone.name)?;

@@ -27,6 +27,7 @@ pub(super) struct Participant {
     pub screenshare: bool,
     pub bitrate: u32,
     pub frame_ms: u32,
+    pub audio_mode: String,
     pub signing_key: String,
 }
 
@@ -52,6 +53,7 @@ pub(super) struct Media {
     pub screenshare: bool,
     pub bitrate: u32,
     pub frame_ms: u32,
+    pub audio_mode: String,
 }
 
 impl Media {
@@ -60,7 +62,7 @@ impl Media {
         let mut event = json!({"event":"voice.grant","device":self.device,"user":self.user,
             "sender":self.sender,"room":self.room,"epoch":u8::from(open),
             "microphone":self.microphone,"screenshare":self.screenshare,
-            "bitrate":self.bitrate,"frameMs":self.frame_ms});
+            "bitrate":self.bitrate,"frameMs":self.frame_ms,"audioMode":self.audio_mode});
         if let Some(expired) = expired {
             event["expired"] = expired.into();
         }
@@ -183,6 +185,7 @@ impl Rooms {
             screenshare: false,
             bitrate: member.bitrate,
             frame_ms: member.frame_ms,
+            audio_mode: member.audio_mode.clone(),
         }
     }
 
@@ -428,6 +431,7 @@ impl Rooms {
             screenshare: member.screenshare,
             bitrate: member.bitrate,
             frame_ms: member.frame_ms,
+            audio_mode: member.audio_mode.clone(),
             ..current.clone()
         };
         if next != current {
@@ -588,6 +592,7 @@ mod tests {
             screenshare: false,
             bitrate: 64000,
             frame_ms: 10,
+            audio_mode: "voice".into(),
             signing_key: format!("k{n}"),
         }
     }

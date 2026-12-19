@@ -240,6 +240,7 @@ mod tests {
             screenshare: false,
             bitrate: 0,
             frame_ms: 10,
+            audio_mode: "voice".into(),
             signing_key: format!("k{n}"),
         }
     }
