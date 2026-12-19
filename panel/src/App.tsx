@@ -302,7 +302,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<ChannelsData>("/channels"), onSignedOut);
   const [categoryData, , refreshCategories] = usePolled(() => api<CategoriesData>("/categories"), onSignedOut);
   const [act, error, busy] = useAction(() => { refresh(); refreshCategories(); });
-  const blank = { name: "", kind: "voice" as Channel["kind"], categoryId: "", userLimit: 0, description: "" };
+  const blank = { name: "", kind: "voice" as Channel["kind"], audioMode: "voice" as Channel["audioMode"], categoryId: "", userLimit: 0, description: "" };
   const [form, setForm] = useState(blank);
   const [editing, setEditing] = useState<Channel | null>(null);
   if (!data) return <Notice>{loadError}</Notice>;
@@ -322,6 +322,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
       kind: form.kind,
       categoryId: form.categoryId || null,
       description: form.description,
+      ...(form.kind === "voice" && { audioMode: form.audioMode }),
       ...(form.kind === "voice" && hasDefault && { userLimit: form.userLimit }),
     },
   });
@@ -339,7 +340,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
                 <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}</td>
                 <td class={channel.categoryId ? undefined : "muted"}>{categoryName(channel.categoryId)}</td>
                 <td class="muted">{channel.topic || "None"}</td>
-                <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.bitrate / 1000} kbps Opus`}</td>
+                <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.audioMode === "music" ? "Music" : "Voice"} · ${channel.bitrate / 1000} kbps Opus`}</td>
                 <td class={channel.userLimit ? undefined : "muted"}>{channel.userLimit ? `${channel.userLimit} people` : "None"}</td>
                 <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "None" : channel.screenshare ? "Allowed, up to 1080p" : "Off"}</td>
                 <td class="table__actions">
@@ -364,6 +365,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
             <label class="check"><input type="radio" name="kind" checked={form.kind === "text"} onChange={() => setForm({ ...form, kind: "text" })} /> <KindIcon kind="text" />Text</label>
           </div>
           <div class="grid">
+            {form.kind === "voice" && <Field label="Audio mode"><select class="input" value={form.audioMode} onChange={(event) => setForm({ ...form, audioMode: event.currentTarget.value as Channel["audioMode"] })}><option value="voice">Voice (mono)</option><option value="music">Music (stereo)</option></select></Field>}
             <Field label="Category">
               <CategorySelect categories={categories} value={form.categoryId} onChange={(categoryId) => setForm({ ...form, categoryId })} />
             </Field>
@@ -511,13 +513,13 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
 }) {
   const [form, setForm] = useState({
     name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault, slowmode: channel.slowmode,
-    categoryId: channel.categoryId ?? "", description: channel.description, userLimit: channel.userLimit,
+    categoryId: channel.categoryId ?? "", description: channel.description, userLimit: channel.userLimit, audioMode: channel.audioMode ?? "voice",
   });
   // Bitrate, screen sharing and being the default only mean something where people talk.
   const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, audioMode: form.audioMode, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
         <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
@@ -534,6 +536,7 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
         </Field>
         {voice && (
           <>
+            <Field label="Audio mode" hint="Changes apply the next time each person joins. Older apps may not follow this setting."><select class="input" value={form.audioMode} onChange={(event) => setForm({ ...form, audioMode: event.currentTarget.value as Channel["audioMode"] })}><option value="voice">Voice (mono)</option><option value="music">Music (stereo)</option></select></Field>
             {/* Everyone lands in the default channel, so it never has a limit. */}
             {!form.isDefault && (
               <Field label="User limit" hint="The most people in it at once. 0 is no limit. People who can manage channels, and people moved in, still get in. Lowering it below how many are in now removes nobody; it only keeps newcomers out.">

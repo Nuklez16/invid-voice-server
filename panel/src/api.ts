@@ -55,6 +55,7 @@ export interface Channel {
   kind: "voice" | "text";
   topic: string;
   bitrate: number;
+  audioMode: "voice" | "music";
   screenshare: boolean;
   isDefault: boolean;
   /** Seconds between one person's messages; 0 is off. */

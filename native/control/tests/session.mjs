@@ -168,7 +168,7 @@ try {
       assert.deepEqual(saved.prepare("PRAGMA foreign_key_check").all(), []);
       saved.close();
     }
-    if (process.argv[5]) await exerciseStatus(process.argv[5], pair.cert, login, sidebar);
+    if (process.argv[5]) await exerciseStatus(process.argv[5], pair.cert, login, sidebar, !legacy);
     const external = new DatabaseSync(db);
     external.exec("PRAGMA busy_timeout=5000");
     external.prepare("UPDATE settings SET value=? WHERE key='serverPassword'").run(hashPassword("changed"));
