@@ -515,7 +515,7 @@ fn role_op(
 
 fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
     tx.query_row(
-        "SELECT name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice') FROM channels WHERE id=?1",
+        "SELECT name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),EXISTS(SELECT 1 FROM settings WHERE key='channelPassword.' || channels.id AND value<>'') FROM channels WHERE id=?1",
         [id],
         |r| {
             Ok(json!({"id":id,"name":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
@@ -523,7 +523,7 @@ fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
                 "parentId":r.get::<_,Option<String>>(4)?,"codec":"opus","bitrate":r.get::<_,i64>(5)?,
                 "screenshare":r.get::<_,bool>(6)?,"isDefault":r.get::<_,bool>(7)?,
                 "slowmode":r.get::<_,i64>(8)?,"categoryId":r.get::<_,Option<String>>(9)?,
-                "description":r.get::<_,String>(10)?,"userLimit":r.get::<_,i64>(11)?,"audioMode":r.get::<_,String>(12)?}))
+                "description":r.get::<_,String>(10)?,"userLimit":r.get::<_,i64>(11)?,"audioMode":r.get::<_,String>(12)?,"hasPassword":r.get::<_,bool>(13)?}))
         },
     )
     .map_err(failed)
@@ -552,6 +552,61 @@ fn set_audio_mode(
         tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, mode]).map_err(failed)?;
     }
     Ok(())
+}
+
+/// The most a channel password may be, in UTF-16 units as apps count it.
+const PASSWORD_MAX: usize = 128;
+
+/// Set or clear a channel's password, kept as a scrypt record beside the
+/// shared legacy schema like the audio mode. `null` or "" clears it.
+/// Returns whether the channel has a password afterwards.
+fn set_password(
+    tx: &Transaction<'_>,
+    id: &str,
+    kind: &str,
+    default: bool,
+    value: &Value,
+) -> Result<bool, Refused> {
+    let password = match value {
+        Value::Null => "",
+        Value::String(text) => text.as_str(),
+        _ => return Err(("invalid", "A channel password is text.".into())),
+    };
+    let key = format!("channelPassword.{id}");
+    if password.is_empty() {
+        tx.execute("DELETE FROM settings WHERE key=?1", [key])
+            .map_err(failed)?;
+        return Ok(false);
+    }
+    if kind != "voice" {
+        return Err(("invalid", "Text channels can't have a password.".into()));
+    }
+    if password.encode_utf16().count() > PASSWORD_MAX {
+        return Err((
+            "invalid",
+            format!("A channel password can be up to {PASSWORD_MAX} characters."),
+        ));
+    }
+    if default {
+        return Err((
+            "invalid",
+            "The default channel can't have a password; everyone lands there when they connect."
+                .into(),
+        ));
+    }
+    let record = crate::password::hash(password, false)
+        .map_err(|_| ("unavailable", "The password could not be saved.".to_owned()))?;
+    tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, record]).map_err(failed)?;
+    Ok(true)
+}
+
+fn has_password(tx: &Transaction<'_>, id: &str) -> Result<bool, Refused> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND value<>'')",
+        [format!("channelPassword.{id}")],
+        |r| r.get(0),
+    )
+    .map_err(failed)
 }
 
 pub(super) fn category_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
@@ -694,6 +749,9 @@ fn channel_op(
             if let Some(mode) = record.get("audioMode") {
                 set_audio_mode(tx, &id, kind, mode)?;
             }
+            if let Some(password) = record.get("password") {
+                set_password(tx, &id, kind, first, password)?;
+            }
             audit(tx, actor, "channel.create", &name)?;
             out.reply.insert("channel".into(), channel_json(tx, &id)?);
         }
@@ -758,6 +816,18 @@ fn channel_op(
             if let Some(value) = record.get("audioMode") {
                 set_audio_mode(tx, id, &current.kind, value)?;
             }
+            // People already inside stay when a password is added or changed.
+            let locked = match record.get("password") {
+                Some(value) => set_password(tx, id, &current.kind, current.default, value)?,
+                None => has_password(tx, id)?,
+            };
+            if locked && default {
+                return Err((
+                    "invalid",
+                    "A channel with a password can't be the default. Remove its password first."
+                        .into(),
+                ));
+            }
             if let Some(value) = record.get("screenshare") {
                 set(tx, "screenshare", &truthy(value), id)?;
             }
@@ -812,6 +882,11 @@ fn channel_op(
             tx.execute(
                 "DELETE FROM settings WHERE key=?1",
                 [format!("channelAudioMode.{}", gone.id)],
+            )
+            .map_err(failed)?;
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("channelPassword.{}", gone.id)],
             )
             .map_err(failed)?;
             audit(tx, actor, "channel.delete", &gone.name)?;
@@ -985,5 +1060,48 @@ mod tests {
         assert_eq!(colour(&json!("")).unwrap(), None);
         assert!(colour(&json!("#12345")).is_err() && colour(&json!("#12345g")).is_err());
         assert!(truthy(&json!("no")) && !truthy(&json!(0)) && !truthy(&json!("")));
+    }
+
+    #[test]
+    fn channel_passwords_are_kept_hashed_and_only_on_voice_channels() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        let stored = |tx: &Transaction<'_>| -> Option<String> {
+            tx.query_row(
+                "SELECT value FROM settings WHERE key='channelPassword.ch_1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        let refused = |kind, default, value: Value| {
+            set_password(&tx, "ch_1", kind, default, &value).unwrap_err()
+        };
+        assert_eq!(
+            refused("text", false, json!("secret")).1,
+            "Text channels can't have a password."
+        );
+        assert_eq!(refused("voice", true, json!("secret")).0, "invalid");
+        assert_eq!(refused("voice", false, json!(5)).0, "invalid");
+        assert_eq!(refused("voice", false, json!("x".repeat(129))).0, "invalid");
+        // Counted as the applications count: 64 emoji are 128 units.
+        assert!(set_password(&tx, "ch_1", "voice", false, &json!("\u{1f600}".repeat(64))).unwrap());
+        assert_eq!(
+            refused("voice", false, json!("\u{1f600}".repeat(65))).0,
+            "invalid"
+        );
+        assert!(set_password(&tx, "ch_1", "voice", false, &json!("open sesame")).unwrap());
+        let record = stored(&tx).unwrap();
+        assert!(record.starts_with("scrypt$") && !record.contains("open sesame"));
+        assert!(has_password(&tx, "ch_1").unwrap());
+        // Clearing is allowed anywhere, the default and text channels included.
+        assert!(!set_password(&tx, "ch_1", "text", true, &json!("")).unwrap());
+        assert_eq!(stored(&tx), None);
+        assert!(set_password(&tx, "ch_1", "voice", false, &json!("again")).unwrap());
+        assert!(!set_password(&tx, "ch_1", "voice", false, &Value::Null).unwrap());
+        assert!(!has_password(&tx, "ch_1").unwrap());
     }
 }

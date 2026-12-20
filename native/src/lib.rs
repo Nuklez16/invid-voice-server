@@ -370,16 +370,29 @@ impl Rooms {
             {
                 continue;
             }
-            // Leave room for speech when a large keyframe is queued.
-            let reserve = match kind {
-                3 => 65536,
-                2 => 16384,
-                _ => 0,
-            };
-            if peer.conn.datagram_send_buffer_space() >= data.len() + reserve {
+            if peer.conn.datagram_send_buffer_space() >= data.len() + reserve(kind) {
                 let _ = peer.conn.send_datagram(data.clone());
             }
         }
+    }
+}
+
+/// Each receiver's queue of datagrams waiting to be sent, in bytes.
+const SEND_BUFFER: usize = 1024 * 1024;
+/// The most screen-share video may fill of a receiver's queue. Speech waits
+/// behind whatever is queued, so this bounds how late it can be.
+const VIDEO_QUEUED: usize = 256 * 1024;
+/// Screen-share audio may go a little further than video, so a share's
+/// sound does not stop whenever its picture fills the queue.
+const SHARE_AUDIO_QUEUED: usize = VIDEO_QUEUED + 64 * 1024;
+
+/// Room a receiver's queue must still have, beyond the datagram itself, for
+/// a datagram of `kind` to be queued. Speech is never held back.
+fn reserve(kind: u8) -> usize {
+    match kind {
+        3 => SEND_BUFFER - VIDEO_QUEUED,
+        2 => SEND_BUFFER - SHARE_AUDIO_QUEUED,
+        _ => 0,
     }
 }
 
@@ -439,7 +452,7 @@ fn server_config(cert: &str, key: &str) -> Result<quinn::ServerConfig> {
         .max_concurrent_bidi_streams(2u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .datagram_receive_buffer_size(Some(256 * 1024))
-        .datagram_send_buffer_size(1024 * 1024);
+        .datagram_send_buffer_size(SEND_BUFFER);
     server.transport_config(Arc::new(transport));
     Ok(server)
 }
@@ -738,6 +751,16 @@ impl Drop for Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_never_fills_more_than_a_quarter_of_a_receivers_queue() {
+        // Queued when the space left after it is at least the reserve.
+        let queued_after = |kind| SEND_BUFFER - reserve(kind);
+        assert_eq!(reserve(1), 0);
+        assert_eq!(queued_after(3), 256 * 1024);
+        assert!(queued_after(2) > queued_after(3) && queued_after(2) <= 320 * 1024);
+        assert!(reserve(3) >= 3 * SEND_BUFFER / 4);
+    }
 
     #[test]
     fn pending_ticket_cannot_change_identity() {

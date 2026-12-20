@@ -29,7 +29,7 @@ export async function exerciseStatus(peer, cert, login, sidebar, native = false)
     const input = Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge]));
     const proof = sign(null, input, device.privateKey).toString("base64url");
     send({ id: 1, op: "device.register", proof, bundle: device.bundle });
-    const expectedChannels = native ? sidebar.channels.map(c => ({ ...c, audioMode: "voice" })) : sidebar.channels;
+    const expectedChannels = native ? sidebar.channels.map(c => ({ ...c, audioMode: "voice", hasPassword: false })) : sidebar.channels;
     assert.deepEqual((await next(r => r.event === "channels")).channels, expectedChannels);
     assert.deepEqual((await next(r => r.event === "categories")).categories, sidebar.categories);
     assert.deepEqual((await next(r => r.event === "permissions")).permissions, sidebar.channelPermissions);
