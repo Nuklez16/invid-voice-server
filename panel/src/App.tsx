@@ -337,7 +337,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
           <tbody>
             {channels.map((channel, index) => (
               <tr key={channel.id}>
-                <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}</td>
+                <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}{channel.hasPassword && <span class="badge">Password</span>}</td>
                 <td class={channel.categoryId ? undefined : "muted"}>{categoryName(channel.categoryId)}</td>
                 <td class="muted">{channel.topic || "None"}</td>
                 <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.audioMode === "music" ? "Music" : "Voice"} · ${channel.bitrate / 1000} kbps Opus`}</td>
@@ -514,12 +514,17 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
   const [form, setForm] = useState({
     name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare, isDefault: channel.isDefault, slowmode: channel.slowmode,
     categoryId: channel.categoryId ?? "", description: channel.description, userLimit: channel.userLimit, audioMode: channel.audioMode ?? "voice",
+    password: "", removePassword: false,
   });
+  // Sent only when changed: a new password, or null to remove it. The
+  // default channel has none, as it has no user limit.
+  const password = form.removePassword || (form.isDefault && channel.hasPassword) ? { password: null }
+    : form.password && !form.isDefault ? { password: form.password } : {};
   // Bitrate, screen sharing and being the default only mean something where people talk.
   const voice = channel.kind === "voice";
   return (
     <div class="dialog-back" role="dialog" aria-modal="true" aria-label={`Edit ${channel.name}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
-      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, audioMode: form.audioMode, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
+      <form class="dialog dialog--wide stack" onSubmit={(event) => { event.preventDefault(); onSave({ name: form.name, topic: form.topic, slowmode: form.slowmode, categoryId: form.categoryId || null, description: form.description, ...(voice && { bitrate: form.kbps * 1000, audioMode: form.audioMode, screenshare: form.screenshare, userLimit: form.isDefault ? 0 : form.userLimit, ...password }), ...(form.isDefault && !channel.isDefault && { isDefault: true }) }); }}>
         <h2>Edit {voice ? "voice" : "text"} channel</h2>
         <Field label="Name"><input class="input" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} /></Field>
         <Field label="Topic"><input class="input" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} /></Field>
@@ -543,11 +548,20 @@ function ChannelEditor({ channel, bitrates, limits, categories, onClose, onSave 
                 <input class="input" type="number" min={0} max={limits.userLimit} step={1} required value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: Number(event.currentTarget.value) })} />
               </Field>
             )}
+            {/* Everyone lands in the default channel, so it never has a password either. */}
+            {!form.isDefault && (
+              <Field label="Password" hint={channel.hasPassword
+                ? "Password set. Type a new one to change it. People who can manage channels, people already inside and people moved in don't need it."
+                : "Leave empty for none. People who can manage channels and people moved in don't need it. Adding one removes nobody already inside."}>
+                <input class="input" type="password" autoComplete="new-password" maxLength={128} disabled={form.removePassword} placeholder={channel.hasPassword ? "Password set" : "No password"} value={form.password} onInput={(event) => setForm({ ...form, password: event.currentTarget.value })} />
+              </Field>
+            )}
+            {!form.isDefault && channel.hasPassword && <label class="check"><input type="checkbox" checked={form.removePassword} onChange={(event) => setForm({ ...form, removePassword: event.currentTarget.checked, password: "" })} /> Remove the password</label>}
             <Field label={`Voice quality: ${form.kbps} kbps`} hint="Opus. 64 kbps suits speech; higher uses more bandwidth per person.">
               <input type="range" min={bitrates.min / 1000} max={bitrates.max / 1000} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
             </Field>
             <label class="check"><input type="checkbox" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} /> Allow screen sharing (up to 1080p)</label>
-            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel{!channel.isDefault && form.userLimit > 0 && " (removes its user limit)"}</label>
+            <label class="check"><input type="checkbox" checked={form.isDefault} disabled={channel.isDefault} onChange={(event) => setForm({ ...form, isDefault: event.currentTarget.checked })} /> Default channel{!channel.isDefault && form.userLimit > 0 && " (removes its user limit)"}{!channel.isDefault && channel.hasPassword && " (removes its password)"}</label>
           </>
         )}
         <div class="row row--end">
