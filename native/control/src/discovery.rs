@@ -37,6 +37,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "category.image",
     "share.viewers",
     "channel.password",
+    "poll.create",
 ];
 
 #[derive(Serialize, Clone)]
@@ -73,7 +74,7 @@ fn snapshot(
         conn.execute_batch("PRAGMA query_only=ON;")?;
     }
     let tx = conn.transaction()?;
-    crate::validate_snapshot(&tx)?;
+    crate::validate_snapshot(&tx, crate::store::SCHEMA_VERSION)?;
     let setting = |key: &str| {
         tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
             row.get::<_, String>(0)

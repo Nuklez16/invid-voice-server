@@ -530,6 +530,32 @@ export const SCHEMA = [
    UPDATE members SET left_at = last_seen;`,
   // member.leave: someone who left the server is out of member.list until they connect again.
   `ALTER TABLE members ADD COLUMN left_server_at INTEGER;`,
+  // Polls (native server only): one per message, its answers and who voted
+  // for which. Everyone may create polls unless a role or channel says not.
+  `CREATE TABLE polls (
+     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+     question TEXT NOT NULL,
+     multi INTEGER NOT NULL,
+     ends_at INTEGER NOT NULL,
+     ended_at INTEGER
+   ) STRICT;
+   CREATE INDEX polls_open ON polls (ends_at) WHERE ended_at IS NULL;
+   CREATE TABLE poll_answers (
+     message_id INTEGER NOT NULL REFERENCES polls(message_id) ON DELETE CASCADE,
+     position INTEGER NOT NULL,
+     text TEXT NOT NULL,
+     PRIMARY KEY (message_id, position)
+   ) STRICT;
+   CREATE TABLE poll_votes (
+     message_id INTEGER NOT NULL,
+     position INTEGER NOT NULL,
+     member_id INTEGER NOT NULL,
+     voted_at INTEGER NOT NULL,
+     PRIMARY KEY (message_id, position, member_id),
+     FOREIGN KEY (message_id, position) REFERENCES poll_answers (message_id, position) ON DELETE CASCADE
+   ) STRICT;
+   UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'poll.create')
+   WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'poll.create');`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

@@ -70,7 +70,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -525,7 +525,7 @@ mod tests {
     fn a_new_database_is_the_one_the_running_service_expects() {
         let (dir, mut db) = fresh();
         let tx = db.transaction().unwrap();
-        crate::validate_snapshot(&tx).unwrap();
+        crate::validate_snapshot(&tx, SCHEMA_VERSION).unwrap();
         let channels: Vec<(String, bool, i64)> = tx
             .prepare("SELECT name,is_default,position FROM channels ORDER BY position")
             .unwrap()
@@ -556,6 +556,58 @@ mod tests {
             .query_row("SELECT count(*) FROM channels", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+        drop(again);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn everyone_may_create_polls_on_new_and_older_servers() {
+        let everyone = |db: &Connection| -> Vec<String> {
+            let stored: String = db
+                .query_row(
+                    "SELECT permissions FROM roles WHERE id='everyone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&stored).unwrap()
+        };
+        let (dir, db) = fresh();
+        assert_eq!(
+            everyone(&db)
+                .iter()
+                .filter(|key| *key == "poll.create")
+                .count(),
+            1
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        // A schema-11 server whose everyone role was changed keeps its
+        // changes and gains poll.create once.
+        let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("voice.db");
+        let old = Connection::open(&path).unwrap();
+        for sql in &steps()[..11] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "UPDATE roles SET permissions='[\"channel.view\",\"text.send\"]' WHERE id='everyone'; PRAGMA user_version=11;",
+        )
+        .unwrap();
+        drop(old);
+        let db = open(&path).unwrap();
+        assert_eq!(everyone(&db), ["channel.view", "text.send", "poll.create"]);
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        let again = open(&path).unwrap();
+        assert_eq!(
+            everyone(&again),
+            ["channel.view", "text.send", "poll.create"]
+        );
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();
     }

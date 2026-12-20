@@ -1,0 +1,20 @@
+{
+  "poll_answers": [
+    ["message_id","INTEGER",1,1],
+    ["position","INTEGER",1,2],
+    ["text","TEXT",1,0]
+  ],
+  "poll_votes": [
+    ["message_id","INTEGER",1,1],
+    ["position","INTEGER",1,2],
+    ["member_id","INTEGER",1,3],
+    ["voted_at","INTEGER",1,0]
+  ],
+  "polls": [
+    ["message_id","INTEGER",0,1],
+    ["question","TEXT",1,0],
+    ["multi","INTEGER",1,0],
+    ["ends_at","INTEGER",1,0],
+    ["ended_at","INTEGER",0,0]
+  ]
+}

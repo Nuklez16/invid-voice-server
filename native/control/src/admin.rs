@@ -523,6 +523,12 @@ pub(super) fn apply(
     // The server's own housekeeping has nobody behind it.
     if op == "sweep" {
         crate::files::apply(tx, request, &mut out)?;
+        crate::messages::expire_polls(tx, &mut out)?;
+        return Ok(out);
+    }
+    // Polls that ran out are told of as they end, not only at the next sweep.
+    if op == "poll.expire" {
+        crate::messages::expire_polls(tx, &mut out)?;
         return Ok(out);
     }
     let id = i64::try_from(request.actor).map_err(failed)?;

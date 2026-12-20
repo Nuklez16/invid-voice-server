@@ -15,6 +15,7 @@ export const CHANNEL_KEYS = [
   "text.manage",
   "text.bypassSlowmode",
   "thread.create",
+  "poll.create",
 ] as const;
 
 /** Keys that only mean something server-wide. */
@@ -40,7 +41,7 @@ export const ALL = "*";
 export const EVERYONE_ROLE = "everyone";
 export const ADMIN_ROLE = "admin";
 
-/** What the everyone role holds on a new server. */
+/** What the everyone role held when roles came in (schema step 7). Later steps add to it: poll.create. */
 export const EVERYONE_DEFAULTS: PermissionKey[] = [
   "member.poke", "channel.view", "voice.connect", "voice.speak", "voice.screenshare", "text.send", "text.attach", "text.react", "thread.create",
 ];

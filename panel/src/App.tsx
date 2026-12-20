@@ -601,9 +601,10 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "text.attach": ["Attach files", "Send attachments and use channel files"],
   "text.react": ["Add reactions", "React to messages"],
   "text.mentionEveryone": ["Mention @everyone", "Use @everyone, @here and roles that aren't mentionable"],
-  "text.manage": ["Manage messages", "Delete others' messages and files, pin, and manage threads"],
+  "text.manage": ["Manage messages", "Delete others' messages and files, pin, end others' polls, and manage threads"],
   "text.bypassSlowmode": ["Bypass slow mode", "Not limited by a channel's slow mode"],
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
+  "poll.create": ["Create polls", "Post polls people can vote in"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;

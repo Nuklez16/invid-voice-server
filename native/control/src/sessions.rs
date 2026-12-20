@@ -100,6 +100,8 @@ const SEAT: Duration = Duration::from_secs(120);
 const CHANGES: f64 = 10.0;
 const QUALITY: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(10 * 60);
+/// How often polls that ran out are looked for.
+const POLL_CHECK: Duration = Duration::from_secs(15);
 
 /// How often housekeeping runs. A build for testing may shorten it.
 fn sweep_every() -> Duration {
@@ -1892,6 +1894,7 @@ impl Sessions {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // A change seen but not yet read (a write landed in between).
         let mut owed = false;
+        let mut polls_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
@@ -1917,6 +1920,10 @@ impl Sessions {
             };
             if sweep {
                 let _ = self.internal(None, json!({"op":"sweep"})).await;
+                polls_checked = Instant::now();
+            } else if polls_checked.elapsed() >= POLL_CHECK {
+                polls_checked = Instant::now();
+                let _ = self.internal(None, json!({"op":"poll.expire"})).await;
             }
             // A device asked for a text epoch that stayed silent is passed over.
             let due = {
