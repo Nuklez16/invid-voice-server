@@ -128,6 +128,7 @@ try {
   const quietViewers = client => client.quiet(r => r.event === "share.viewers");
 
   const ana = await connect(1, "ana");
+  assert(ana.hello.features.includes("share.viewers") && ana.hello.features.includes("channel.password"), JSON.stringify(ana.hello.features));
   assert.deepEqual(ana.channels.map(c => c.hasPassword), ana.channels.map(() => false));
   const ben = await connect(2, "ben");
   const cal = await connect(3, "cal");
