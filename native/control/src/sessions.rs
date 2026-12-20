@@ -79,6 +79,18 @@ struct Entry {
     /// Registration order. The earliest member of a channel leads its group.
     order: u64,
     lease: Lease,
+    /// When this session gave wrong channel passwords in the last minute.
+    wrong: Vec<Instant>,
+    /// Whether a channel password it gave is being checked.
+    verifying: bool,
+}
+
+impl Entry {
+    /// Count a wrong channel password, forgetting those past the window.
+    fn wrong(&mut self, now: Instant) {
+        (self.wrong).retain(|at| now.saturating_duration_since(*at) < WRONG_WINDOW);
+        self.wrong.push(now);
+    }
 }
 
 /// How long a dropped connection's place in a full channel is kept for it.
@@ -100,9 +112,29 @@ fn sweep_every() -> Duration {
 }
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// Wrong channel passwords one session may give in a window.
+const WRONG_BURST: usize = 5;
+const WRONG_WINDOW: Duration = Duration::from_secs(60);
 /// How long a device has to answer a request for a text epoch, and how
 /// often holders are asked to share one.
 const TEXT_ASK: Duration = Duration::from_secs(30);
+
+/// Who is watching one person's screen share.
+struct Watch {
+    /// The channel the sharer was in when the first viewer came.
+    channel: String,
+    /// Watching sessions and whose they are.
+    sessions: HashMap<String, u64>,
+    /// The viewers last told to the channel: distinct users, sorted.
+    told: Vec<u64>,
+}
+
+/// A channel password to check before someone joins: the record it must
+/// match, and what they gave.
+pub(super) struct Verify {
+    record: String,
+    password: Zeroizing<String>,
+}
 
 /// A text epoch a channel is owed.
 #[derive(Default)]
@@ -146,6 +178,10 @@ struct Voice {
     /// People kicked and not yet back: new text keys are withheld from them.
     kicked: HashSet<u64>,
     registered: u64,
+    /// Who watches each person's screen share, by the sharer's user id.
+    watches: HashMap<u64, Watch>,
+    /// The channel each session was last told viewers for.
+    watch_seen: HashMap<String, String>,
 }
 
 impl Voice {
@@ -352,6 +388,92 @@ impl Sessions {
         let mut out = Vec::new();
         (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
         self.text_tells(out);
+        self.viewers(entries, &mut voice);
+    }
+
+    /// Bring who watches each screen share in line with who is where, and
+    /// tell each channel what changed. A newcomer to a channel is told every
+    /// share there that has viewers. Call with the sessions lock held.
+    fn viewers(&self, entries: &HashMap<String, Entry>, voice: &mut Voice) {
+        let inside = |user: u64, channel: &str| {
+            (entries.values()).any(|e| {
+                e.user == user && e.member.is_some() && e.channel.as_deref() == Some(channel)
+            })
+        };
+        let in_channel = |channel: &str| -> Vec<String> {
+            (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && e.channel.as_deref() == Some(channel))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut told = HashSet::new();
+        for (&sharer, watch) in &mut voice.watches {
+            let present = inside(sharer, &watch.channel);
+            if present {
+                (watch.sessions).retain(|session, _| {
+                    entries.get(session).is_some_and(|e| {
+                        e.member.is_some() && e.channel.as_deref() == Some(watch.channel.as_str())
+                    })
+                });
+            } else {
+                // The sharer left, moved or dropped: nobody watches them now.
+                watch.sessions.clear();
+            }
+            let mut users: Vec<u64> = watch.sessions.values().copied().collect();
+            users.sort_unstable();
+            users.dedup();
+            if users == watch.told {
+                continue;
+            }
+            let mut sessions = in_channel(&watch.channel);
+            if !present {
+                // The sharer's own devices hear that the list was cleared.
+                sessions.extend(
+                    (entries.iter())
+                        .filter(|(id, e)| {
+                            e.user == sharer && e.member.is_some() && !sessions.contains(*id)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            for session in &sessions {
+                told.insert((session.clone(), sharer));
+            }
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record: json!({"event":"share.viewers","userId":sharer,"viewers":users}),
+                    text: false,
+                });
+            }
+            watch.told = users;
+        }
+        (voice.watches).retain(|_, w| !w.sessions.is_empty() || !w.told.is_empty());
+        // Whoever arrived in a channel since last time learns its viewers.
+        voice.watch_seen.retain(|id, _| entries.contains_key(id));
+        for (id, entry) in entries.iter().filter(|(_, e)| e.member.is_some()) {
+            let Some(channel) = &entry.channel else {
+                voice.watch_seen.remove(id);
+                continue;
+            };
+            if voice.watch_seen.get(id) == Some(channel) {
+                continue;
+            }
+            voice.watch_seen.insert(id.clone(), channel.clone());
+            for (&sharer, watch) in &voice.watches {
+                if watch.channel == *channel
+                    && !watch.told.is_empty()
+                    && !told.contains(&(id.clone(), sharer))
+                {
+                    self.tell(
+                        id,
+                        json!({"event":"share.viewers","userId":sharer,"viewers":watch.told}),
+                    );
+                }
+            }
+        }
     }
 
     fn tell_text(&self, session: &str, record: Value) -> bool {
@@ -589,6 +711,7 @@ impl Sessions {
             {
                 let mut voice = self.voice.lock().expect("voice");
                 voice.redispatch = true;
+                voice.watch_seen.remove(id);
                 // The text groups it was reading go on without it.
                 voice.texts.forget(id);
                 let mut out = Vec::new();
@@ -1497,69 +1620,21 @@ impl Sessions {
         }
     }
 
-    /// A registered device's voice request. Returns the reply to send.
-    fn voice_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+    /// A registered device's voice request. Returns the reply to send, or
+    /// a channel password to check first, away from the sessions lock.
+    fn voice_op(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Result<Value, Verify> {
         let re = &record["id"];
         let refuse =
             |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
         let now = Instant::now();
-        match record["op"].as_str() {
-            Some("channel.join") => {
-                let entry = entries.get(id).expect("current session");
-                let Some((channel, rights)) = record["channelId"]
-                    .as_str()
-                    .and_then(|channel| entry.voice.get_key_value(channel))
-                else {
-                    return refuse("not_found", "That channel no longer exists.");
-                };
-                if !rights.connect {
-                    return refuse("forbidden", "You can't join that channel.");
-                }
-                let (channel, limit, user, manage) = (
-                    channel.clone(),
-                    rights.limit as usize,
-                    entry.user,
-                    entry.manage,
-                );
-                let mut voice = self.voice.lock().expect("voice");
-                if limit != 0 && !manage {
-                    let mut inside: HashSet<u64> = entries
-                        .values()
-                        .filter(|e| e.channel.as_deref() == Some(channel.as_str()))
-                        .map(|e| e.user)
-                        .collect();
-                    inside.extend(
-                        voice
-                            .seats
-                            .iter()
-                            .filter(|(_, (seat, until))| *seat == channel && *until >= now)
-                            .map(|(user, _)| *user),
-                    );
-                    if !inside.contains(&user) && inside.len() >= limit {
-                        return refuse("full", "This channel is full.");
-                    }
-                }
-                let wait = voice.cooldown(&entry.device, now);
-                if wait != 0 {
-                    return json!({"re":re,"ok":false,"error":"busy","retryAfter":wait,"message":
-                        format!("Voice encryption recently failed on this device. Try again in {wait} s.")});
-                }
-                voice.seats.remove(&user);
-                drop(voice);
-                // A person is in voice on one device at a time.
-                for (other, e) in entries.iter_mut() {
-                    if other != id && e.user == user && e.channel.take().is_some() {
-                        self.tell(
-                            other,
-                            json!({"event":"voice.elsewhere","channelId":channel}),
-                        );
-                    }
-                }
-                entries.get_mut(id).expect("current session").channel = Some(channel.clone());
-                self.changed.notify_one();
-                self.refresh(entries);
-                json!({"re":re,"ok":true,"channelId":channel})
-            }
+        Ok(match record["op"].as_str() {
+            Some("channel.join") => return self.join(entries, id, record, None),
+            Some("share.watch") => self.watch(entries, id, record),
             Some("channel.leave") => {
                 let entry = entries.get_mut(id).expect("current session");
                 entry.channel = None;
@@ -1582,7 +1657,234 @@ impl Sessions {
                     Err(crate::rooms::Refusal(code, message)) => refuse(code, message),
                 }
             }
+        })
+    }
+
+    /// Put a device in a voice channel, if it may go there now. A channel
+    /// password is checked away from the lock and the join tried again with
+    /// `verified`, the record it matched; everything else is checked again then.
+    fn join(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+        verified: Option<&str>,
+    ) -> Result<Value, Verify> {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let now = Instant::now();
+        let entry = entries.get(id).expect("current session");
+        let Some((channel, rights)) = record["channelId"]
+            .as_str()
+            .and_then(|channel| entry.voice.get_key_value(channel))
+        else {
+            return Ok(refuse("not_found", "That channel no longer exists."));
+        };
+        if !rights.connect {
+            return Ok(refuse("forbidden", "You can't join that channel."));
         }
+        let (channel, limit, user, manage, lock) = (
+            channel.clone(),
+            rights.limit as usize,
+            entry.user,
+            entry.manage,
+            rights.password.clone(),
+        );
+        let mut voice = self.voice.lock().expect("voice");
+        if limit != 0 && !manage {
+            let mut inside: HashSet<u64> = entries
+                .values()
+                .filter(|e| e.channel.as_deref() == Some(channel.as_str()))
+                .map(|e| e.user)
+                .collect();
+            inside.extend(
+                voice
+                    .seats
+                    .iter()
+                    .filter(|(_, (seat, until))| *seat == channel && *until >= now)
+                    .map(|(user, _)| *user),
+            );
+            if !inside.contains(&user) && inside.len() >= limit {
+                return Ok(refuse("full", "This channel is full."));
+            }
+        }
+        let wait = voice.cooldown(&entry.device, now);
+        if wait != 0 {
+            return Ok(
+                json!({"re":re,"ok":false,"error":"busy","retryAfter":wait,"message":
+                format!("Voice encryption recently failed on this device. Try again in {wait} s.")}),
+            );
+        }
+        // A password keeps out newcomers. Whoever manages channels, is
+        // already inside or is coming back to a kept seat goes in.
+        if let Some(lock) = lock
+            && verified != Some(lock.as_str())
+            && !manage
+            && !(entries.values())
+                .any(|e| e.user == user && e.channel.as_deref() == Some(channel.as_str()))
+            && !(voice.seats.get(&user))
+                .is_some_and(|(seat, until)| *seat == channel && *until >= now)
+        {
+            let recent: Vec<&Instant> = (entry.wrong.iter())
+                .filter(|at| now.saturating_duration_since(**at) < WRONG_WINDOW)
+                .collect();
+            if recent.len() >= WRONG_BURST {
+                let wait = recent.iter().map(|at| **at + WRONG_WINDOW).min();
+                let wait = wait.map_or(60, |at| at.saturating_duration_since(now).as_secs().max(1));
+                return Ok(json!({"re":re,"ok":false,"error":"busy","retryAfter":wait,
+                    "message":"Too many attempts. Try again in a minute."}));
+            }
+            if entry.verifying {
+                return Ok(refuse("busy", "A password is still being checked."));
+            }
+            let given = record["password"].as_str().unwrap_or("");
+            if given.is_empty() {
+                return Ok(refuse(
+                    "password_required",
+                    "This channel needs a password.",
+                ));
+            }
+            // Longer than any password can be: wrong, without the work of checking.
+            if given.encode_utf16().count() > 128 {
+                drop(voice);
+                entries.get_mut(id).expect("current session").wrong(now);
+                return Ok(refuse("wrong_password", "That password isn't right."));
+            }
+            return Err(Verify {
+                record: lock,
+                password: Zeroizing::new(given.to_owned()),
+            });
+        }
+        voice.seats.remove(&user);
+        drop(voice);
+        // A person is in voice on one device at a time.
+        for (other, e) in entries.iter_mut() {
+            if other != id && e.user == user && e.channel.take().is_some() {
+                self.tell(
+                    other,
+                    json!({"event":"voice.elsewhere","channelId":channel}),
+                );
+            }
+        }
+        entries.get_mut(id).expect("current session").channel = Some(channel.clone());
+        self.changed.notify_one();
+        self.refresh(entries);
+        Ok(json!({"re":re,"ok":true,"channelId":channel}))
+    }
+
+    /// Check a channel password on a worker, then try the join again.
+    fn check_password(self: &Arc<Self>, id: &str, record: Value, verify: Verify) {
+        if let Some(entry) = self.entries.lock().expect("sessions").get_mut(id) {
+            entry.verifying = true;
+        }
+        let owner = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let Verify {
+                record: stored,
+                password,
+            } = verify;
+            let result = crate::password::verify(password, &stored).await;
+            owner.checked(&id, &record, &stored, result);
+        });
+    }
+
+    /// The answer to a channel password, and the join it was for.
+    fn checked(
+        self: &Arc<Self>,
+        id: &str,
+        record: &Value,
+        stored: &str,
+        result: Result<bool, crate::password::Error>,
+    ) {
+        let mut entries = self.entries.lock().expect("sessions");
+        let Some(entry) = entries.get_mut(id).filter(|e| e.member.is_some()) else {
+            return;
+        };
+        entry.verifying = false;
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        // Whether the channel still has the password that was checked.
+        let same = (record["channelId"].as_str())
+            .and_then(|channel| entry.voice.get(channel))
+            .is_some_and(|rights| rights.password.as_deref() == Some(stored));
+        let outcome = match result {
+            Ok(true) => self.join(&mut entries, id, record, Some(stored)),
+            Ok(false) if same => {
+                entry.wrong(Instant::now());
+                Ok(refuse("wrong_password", "That password isn't right."))
+            }
+            // The password changed or went while it was checked: try again.
+            Ok(false) => self.join(&mut entries, id, record, None),
+            Err(crate::password::Error::Busy) => Ok(refuse(
+                "busy",
+                "The server is busy checking passwords. Try again in a moment.",
+            )),
+            Err(_) => Ok(refuse(
+                "unavailable",
+                "The server could not check that password.",
+            )),
+        };
+        match outcome {
+            Ok(reply) => {
+                if !self.tell(id, reply) {
+                    self.drop_entry(&mut entries, id, true);
+                }
+            }
+            Err(verify) => {
+                drop(entries);
+                self.check_password(id, record.clone(), verify);
+            }
+        }
+    }
+
+    /// Someone starts or stops watching a screen share in their channel.
+    fn watch(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let (Some(sharer), Some(watching)) =
+            (record["userId"].as_u64(), record["watching"].as_bool())
+        else {
+            return refuse(
+                "invalid",
+                "Say whose screen share, and whether you watch it.",
+            );
+        };
+        let entry = entries.get(id).expect("current session");
+        if sharer == entry.user {
+            return refuse("invalid", "You can't watch your own screen share.");
+        }
+        let (user, channel) = (entry.user, entry.channel.clone());
+        let Some(channel) = channel.filter(|channel| {
+            (entries.values()).any(|e| {
+                e.user == sharer && e.member.is_some() && e.channel.as_ref() == Some(channel)
+            })
+        }) else {
+            return refuse("not_found", "That person isn't in your channel.");
+        };
+        let mut voice = self.voice.lock().expect("voice");
+        if watching {
+            let watch = voice.watches.entry(sharer).or_insert_with(|| Watch {
+                channel: channel.clone(),
+                sessions: HashMap::new(),
+                told: Vec::new(),
+            });
+            if watch.channel != channel {
+                // Left over from a channel the sharer has since left.
+                watch.channel = channel;
+                watch.sessions.clear();
+            }
+            watch.sessions.insert(id.to_owned(), user);
+        } else if let Some(watch) = voice.watches.get_mut(&sharer)
+            && watch.channel == channel
+        {
+            watch.sessions.remove(id);
+        }
+        self.viewers(entries, &mut voice);
+        json!({"re":re,"ok":true})
     }
 
     pub(super) async fn monitor(&self) {
@@ -1871,6 +2173,8 @@ impl Sessions {
                 frame_ms: 10,
                 order: 0,
                 lease,
+                wrong: Vec::new(),
+                verifying: false,
             },
         );
         Ok(Bytes::from_owner(payload))
@@ -2110,6 +2414,7 @@ impl Sessions {
                 Some(
                     "channel.join"
                         | "channel.leave"
+                        | "share.watch"
                         | "voice.package"
                         | "voice.welcome"
                         | "voice.confirm"
@@ -2118,8 +2423,13 @@ impl Sessions {
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
-            let reply = match admitted {
-                Ok(()) => self.voice_op(&mut entries, id, &event["record"]),
+            let reply = match admitted.map(|()| self.voice_op(&mut entries, id, &event["record"])) {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(verify)) => {
+                    drop(entries);
+                    self.check_password(id, event["record"].clone(), verify);
+                    return;
+                }
                 Err(busy) => busy,
             };
             if self.tell(id, reply) {
@@ -2291,7 +2601,7 @@ impl Sessions {
                 // The 1.0 client enumerates these protocol 2 lists before proof.
                 // Only registration may populate them.
                 let hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
-                    "server":*self.server.read().expect("server"),"features":[],
+                    "server":*self.server.read().expect("server"),"features":crate::discovery::FEATURES,
                     "channels":[],"members":[],"devices":[],
                     "me":{"id":entry.user,"username":entry.name,"avatar":entry.avatar}});
                 if self

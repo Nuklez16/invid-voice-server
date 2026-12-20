@@ -26,6 +26,19 @@ use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
+/// The optional parts of the protocol this server carries out, as apps
+/// check for them in `hello` and `/api/info`.
+pub(crate) const FEATURES: &[&str] = &[
+    "categories",
+    "channel.description",
+    "channel.limit",
+    "members.list",
+    "member.leave",
+    "category.image",
+    "share.viewers",
+    "channel.password",
+];
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Info {
@@ -82,7 +95,7 @@ fn snapshot(
         online: 0,
         max_users,
         version: env!("CARGO_PKG_VERSION"),
-        features: &[],
+        features: FEATURES,
     };
     let encoded = serde_json::to_vec(&info)?;
     if encoded.len() > 65536 || info.server_id.trim().is_empty() || max_users == 0 {

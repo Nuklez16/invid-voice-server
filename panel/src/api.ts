@@ -66,6 +66,8 @@ export interface Channel {
   description: string;
   /** The most people in a voice channel at once; 0 is no limit. */
   userLimit: number;
+  /** Whether joining needs a password. The password itself is never sent. */
+  hasPassword: boolean;
 }
 
 /** A heading channels are grouped under in the app. */

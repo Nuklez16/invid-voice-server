@@ -133,8 +133,12 @@ try {
   // Channels and categories, as the panel's pages make them.
   const made = (await good("POST", "/categories", { name: "Games", icon: "sports_esports" })).category;
   assert.deepEqual([made.name, made.icon, made.image], ["Games", "sports_esports", null]);
-  const room = (await good("POST", "/channels", { name: "Strategy", kind: "voice", categoryId: made.id, userLimit: 4, audioMode: "music" })).channel;
-  assert.deepEqual([room.name, room.kind, room.categoryId, room.userLimit, room.audioMode], ["Strategy", "voice", made.id, 4, "music"]);
+  const room = (await good("POST", "/channels", { name: "Strategy", kind: "voice", categoryId: made.id, userLimit: 4, audioMode: "music", password: "tactics" })).channel;
+  assert.deepEqual([room.name, room.kind, room.categoryId, room.userLimit, room.audioMode, room.hasPassword], ["Strategy", "voice", made.id, 4, "music", true]);
+  assert(!JSON.stringify(room).includes("scrypt") && !("password" in room));
+  // A password is set and removed from the panel without being shown.
+  refused(await api("POST", "/channels", { name: "memo", kind: "text", password: "x" }), 400, "invalid", "Text channels can't have a password.");
+  refused(await api("PATCH", `/channels/${lobby}`, { password: "x" }), 400, "invalid", "The default channel can't have a password; everyone lands there when they connect.");
   await ana.next(r => r.event === "channels" && r.channels.some(c => c.id === room.id));
   const notes = (await good("POST", "/channels", { name: "notes", kind: "text" })).channel;
   assert.equal((await good("PATCH", `/channels/${room.id}`, { name: "Tactics", description: "Plans." })).channel.name, "Tactics");
@@ -187,7 +191,11 @@ try {
   const panelChannels = (await good("GET", "/channels")).channels;
   assert.equal(panelChannels.find(c => c.id === room.id).audioMode, "music");
   assert(panelChannels.filter(c => c.id !== room.id).every(c => c.audioMode === "voice"));
-  assert.deepEqual(panelChannels.map(({audioMode, ...channel}) => channel), store.channels());
+  assert.equal(panelChannels.find(c => c.id === room.id).hasPassword, true);
+  assert(panelChannels.filter(c => c.id !== room.id).every(c => c.hasPassword === false));
+  assert(!JSON.stringify(panelChannels).includes("scrypt"));
+  assert.deepEqual(panelChannels.map(({audioMode, hasPassword, ...channel}) => channel), store.channels());
+  assert.equal((await good("PATCH", `/channels/${room.id}`, { password: null })).channel.hasPassword, false);
   assert.deepEqual((await good("GET", "/channels")).limits, { description: 2000, userLimit: 99 });
   const categories = await good("GET", "/categories");
   assert.deepEqual([categories.categories, categories.icons], [store.categories(), [...CATEGORY_ICONS]]);

@@ -197,7 +197,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         online: 0,
         max_users: setting("maxUsers")?.parse()?,
         version: VERSION,
-        features: &[],
+        features: discovery::FEATURES,
     };
     let tls = tls_settings(&db)?;
     let panel_host = setting("panelHost")?;

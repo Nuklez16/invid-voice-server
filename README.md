@@ -45,6 +45,10 @@ Channel managers can choose **Voice** (mono speech) or **Music** (stereo) and th
 
 The server announces the mode but cannot enforce it on end-to-end encrypted audio. Older desktop apps may keep their own audio profile and may not follow the channel mode. A new desktop connected to an older server uses mono Voice. Microphone processing and devices remain individual settings.
 
+## Channel passwords
+
+A voice channel other than the default can have a password, set or removed in the desktop channel editor or the server panel. Joining it then needs the password, except for people who can manage channels, people already inside, people returning to the place kept for a dropped connection, and people moved in by someone allowed to move them. Adding or changing a password removes nobody. The server keeps only a scrypt hash and never sends it out. Desktop apps that predate 1.4.0 can't enter a password, so their users can only be moved in.
+
 ## Development
 
 Development requires Node.js 24 or newer, a Rust toolchain with Cargo, CMake and a C compiler.

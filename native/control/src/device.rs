@@ -89,6 +89,8 @@ pub(crate) struct Voice {
     pub audio_mode: String,
     /// How many people the channel holds; 0 for no limit.
     pub limit: u32,
+    /// The scrypt record of the channel's password, when it has one.
+    pub password: Option<String>,
     /// For the reason given when someone can no longer be in it.
     pub name: String,
 }

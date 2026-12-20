@@ -32,7 +32,8 @@ pub(super) const SERVER_KEYS: [&str; 8] = [
 /// Every channel that is not a thread, in order.
 pub(super) fn channels(db: &Connection) -> Read {
     let mut rows = db.prepare(
-        "SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice')
+        "SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),
+            EXISTS(SELECT 1 FROM settings WHERE key='channelPassword.' || channels.id AND value<>'')
         FROM channels WHERE kind!='thread' ORDER BY position,created_at",
     )?;
     let list = rows.query_map([], |r| {
@@ -42,7 +43,7 @@ pub(super) fn channels(db: &Connection) -> Read {
             "topic":r.get::<_,String>(3)?,"position":r.get::<_,i64>(4)?,"parentId":r.get::<_,Option<String>>(5)?,
             "codec":"opus","bitrate":r.get::<_,i64>(6)?,"screenshare":r.get::<_,bool>(7)?,"isDefault":r.get::<_,bool>(8)?,
             "slowmode":r.get::<_,i64>(9)?,"categoryId":r.get::<_,Option<String>>(10)?,
-            "description":r.get::<_,Option<String>>(11)?.unwrap_or_default(),"userLimit":r.get::<_,Option<i64>>(12)?.unwrap_or(0),"audioMode":r.get::<_,String>(13)?}))
+            "description":r.get::<_,Option<String>>(11)?.unwrap_or_default(),"userLimit":r.get::<_,Option<i64>>(12)?.unwrap_or(0),"audioMode":r.get::<_,String>(13)?,"hasPassword":r.get::<_,bool>(14)?}))
     })?;
     Ok(list.collect::<rusqlite::Result<_>>()?)
 }
