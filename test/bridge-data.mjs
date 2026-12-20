@@ -58,8 +58,11 @@ const db = new DatabaseSync(path, { readOnly: true });
 const hash = createHash('sha256');
 db.exec('BEGIN');
 for (const table of ['channels', 'members', 'roles', 'member_roles', 'channel_overrides', 'messages', 'attachments', 'files']) {
-  const rows = db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all();
+  let rows = db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all();
   if (!rows.length) throw Error('Empty fixture table ' + table);
+  // Schema step 12 (1.3.0) gives every role's holders the new Create polls
+  // permission by adding it to the everyone role; nothing else may change.
+  if (table === 'roles') rows = rows.map(row => ({ ...row, permissions: JSON.stringify(JSON.parse(row.permissions).filter(key => key !== 'poll.create')) }));
   hash.update(JSON.stringify(rows));
 }
 const id = db.prepare("SELECT value FROM settings WHERE key='serverId'").get().value;
