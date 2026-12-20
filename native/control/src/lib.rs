@@ -9,17 +9,22 @@ pub fn check_database(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let tx = db.transaction()?;
-    validate_snapshot(&tx)?;
+    validate_snapshot(&tx, 11)?;
     tx.commit()?;
     Ok(())
 }
 
-fn validate_snapshot(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::error::Error>> {
+/// A database at schema 11 (what the 1.0.0 bridge leaves) up to `newest`.
+/// The bridge check takes only 11; the running server takes its own schema too.
+fn validate_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    newest: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 11 {
-        return Err("expected voice database schema 11".into());
+    if !(11..=newest).contains(&version) {
+        return Err("unexpected voice database schema".into());
     }
-    schema::check(tx)?;
+    schema::check(tx, version)?;
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" || tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());

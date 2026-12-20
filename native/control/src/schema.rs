@@ -1,5 +1,6 @@
-//! Shape of a clean schema-11 Store created by the 1.0.0 bridge.
-//! Additional operator tables are outside the application contract.
+//! Shape of a clean schema-11 Store created by the 1.0.0 bridge, and of the
+//! tables later steps add. Additional operator tables are outside the
+//! application contract.
 use rusqlite::Transaction;
 use std::collections::BTreeMap;
 
@@ -8,9 +9,14 @@ type Column = (String, String, i64, i64);
 /// A schema number and SQLite integrity check alone cannot detect a dropped
 /// archive table or renamed permission column. Use the same snapshot for all
 /// checks, without reading any message contents or attempting repairs.
-pub(crate) fn check(tx: &Transaction<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    let tables: BTreeMap<String, Vec<Column>> =
+pub(crate) fn check(tx: &Transaction<'_>, version: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let mut tables: BTreeMap<String, Vec<Column>> =
         serde_json::from_str(include_str!("schema-11.json"))?;
+    if version >= 12 {
+        let polls: BTreeMap<String, Vec<Column>> =
+            serde_json::from_str(include_str!("schema-12.json"))?;
+        tables.extend(polls);
+    }
     let mut table = tx.prepare(
         "SELECT ncol FROM pragma_table_list WHERE schema='main' AND name=?1
          AND type='table' AND strict=1 AND wr=0",

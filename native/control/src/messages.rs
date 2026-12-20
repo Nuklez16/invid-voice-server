@@ -32,6 +32,11 @@ const REPLY_PREVIEW: usize = 160;
 const TYPING: i64 = 2_000;
 const THREAD_IDLE: i64 = 7 * 24 * 60 * 60_000;
 const MAX_SAFE: i64 = (1 << 53) - 1;
+/// How long a poll can run, in hours.
+const POLL_HOURS: [i64; 7] = [1, 4, 8, 24, 72, 168, 336];
+const POLL_QUESTION: usize = 300;
+const POLL_ANSWER: usize = 55;
+const POLL_ANSWERS: std::ops::RangeInclusive<usize> = 2..=10;
 
 #[derive(Default)]
 struct Spam {
@@ -87,6 +92,9 @@ pub(super) fn handles(op: &str) -> bool {
             | "thread.create"
             | "thread.update"
             | "threads.list"
+            | "poll.create"
+            | "poll.vote"
+            | "poll.end"
     )
 }
 
@@ -329,6 +337,10 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
                 }
             }
         }
+        let poll = match message.deleted {
+            true => None,
+            false => poll(tx, message.id)?,
+        };
         let summary = (thread(tx, "c.origin_id=?1", &message.id)?
             .into_iter()
             .next())
@@ -347,7 +359,13 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
                     let (body, sealed, count) = if original.deleted {
                         (String::new(), Value::Null, 0)
                     } else {
-                        let preview: String = original.body.chars().take(REPLY_PREVIEW).collect();
+                        // A poll is previewed by its question.
+                        let question: Option<String> = tx
+                            .prepare_cached("SELECT question FROM polls WHERE message_id=?1")
+                            .and_then(|mut s| s.query_row([id], |r| r.get(0)).optional())
+                            .map_err(failed)?;
+                        let text = question.as_deref().unwrap_or(&original.body);
+                        let preview: String = text.chars().take(REPLY_PREVIEW).collect();
                         (preview, stored(original.sealed.as_deref())?, count)
                     };
                     json!({"id":id,"author":{"id":original.author,"username":original.username},
@@ -367,13 +385,83 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
         let reactions: Vec<Value> = (reactions.into_iter())
             .map(|(emoji, users)| json!({"emoji":emoji,"userIds":users}))
             .collect();
-        out.push(json!({"id":message.id,"channelId":message.channel,
+        let mut json = json!({"id":message.id,"channelId":message.channel,
             "author":{"id":message.author,"username":message.username,"avatar":message.avatar},
             "body":body,"sealed":sealed,"createdAt":message.created_at,"editedAt":message.edited_at,
             "deleted":message.deleted,"attachments":attachments,"replyTo":reply,"reactions":reactions,
-            "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary}));
+            "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary});
+        if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
+            fields.insert("poll".into(), poll);
+        }
+        out.push(json);
     }
     Ok(out)
+}
+
+/// A poll as the applications are told of it: who voted for each answer,
+/// in the order they voted. It has ended once ended early or past its end.
+fn poll(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
+    let found: Option<(String, bool, i64, Option<i64>)> = tx
+        .prepare_cached("SELECT question,multi,ends_at,ended_at FROM polls WHERE message_id=?1")
+        .and_then(|mut s| {
+            s.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
+        })
+        .map_err(failed)?;
+    let Some((question, multi, ends_at, ended_at)) = found else {
+        return Ok(None);
+    };
+    let mut answers: Vec<(String, Vec<i64>)> = tx
+        .prepare_cached("SELECT text FROM poll_answers WHERE message_id=?1 ORDER BY position")
+        .and_then(|mut s| {
+            s.query_map([id], |r| Ok((r.get(0)?, Vec::new())))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let votes: Vec<(i64, i64)> = tx
+        .prepare_cached(
+            "SELECT position,member_id FROM poll_votes WHERE message_id=?1 ORDER BY voted_at,rowid",
+        )
+        .and_then(|mut s| s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(failed)?;
+    for (position, member) in votes {
+        if let Some((_, voters)) = usize::try_from(position)
+            .ok()
+            .and_then(|position| answers.get_mut(position))
+        {
+            voters.push(member);
+        }
+    }
+    let answers: Vec<Value> = (answers.into_iter())
+        .map(|(text, voters)| json!({"text":text,"voters":voters}))
+        .collect();
+    let ended = ended_at.is_some() || now() >= ends_at;
+    Ok(Some(
+        json!({"question":question,"multi":multi,"endsAt":ends_at,"ended":ended,"answers":answers}),
+    ))
+}
+
+/// Polls whose time ran out are marked ended, and their channels told once.
+pub(super) fn expire_polls(tx: &Transaction<'_>, out: &mut Applied) -> Result<(), Refused> {
+    let due: Vec<i64> = tx
+        .prepare_cached(
+            "UPDATE polls SET ended_at=ends_at WHERE ended_at IS NULL AND ends_at<=?1 RETURNING message_id",
+        )
+        .and_then(|mut s| s.query_map([now()], |r| r.get(0))?.collect())
+        .map_err(failed)?;
+    for id in due {
+        if let Some(found) = rows(tx, "WHERE g.id=?1", &[&id])?.into_iter().next()
+            && !found.deleted
+        {
+            let channel = found.channel.clone();
+            let updated = messages(tx, vec![found])?.remove(0);
+            (out.viewers).push((
+                channel,
+                json!({"event":"message.updated","message":updated}),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn message(tx: &Transaction<'_>, id: i64) -> Result<Value, Refused> {
@@ -749,10 +837,10 @@ impl Work<'_, '_> {
         }
     }
 
-    fn send(&mut self) -> Result<(), Stop> {
+    /// Whether this person may post in `channel` at all: allowed to send,
+    /// not in a locked thread, not timed out and not too new.
+    fn may_post(&mut self, channel: &Channel) -> Result<(), Stop> {
         let (tx, at) = (self.tx, self.at);
-        let record = &self.request.record;
-        let channel = self.me.visible(tx, &record["channelId"])?;
         let name = &channel.name;
         self.me.require(
             &channel.id,
@@ -782,6 +870,86 @@ impl Work<'_, '_> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Slow mode and the message window, before anything is posted.
+    fn pace(&mut self, channel: &Channel) -> Result<(), Stop> {
+        let (tx, at) = (self.tx, self.at);
+        let slot = (self.me.id, channel.id.clone());
+        if channel.slowmode > 0 && !self.me.can(&channel.id, Permission::BypassSlowmode) {
+            let ready =
+                self.state.posted.get(&slot).copied().unwrap_or(0) + channel.slowmode * 1000;
+            if at < ready {
+                return Err(Stop::Extra(
+                    "slow_mode",
+                    format!(
+                        "Slow mode is on: one message every {} seconds.",
+                        channel.slowmode
+                    ),
+                    json!({"retryAfter":ready - at}),
+                ));
+            }
+        }
+        let spam = self.state.spam.entry(self.me.id).or_default();
+        spam.messages.retain(|then| at - then < TEXT_WINDOW);
+        spam.attachments.retain(|then| at - then < ATTACH_WINDOW);
+        let (sent, first) = (spam.messages.len(), spam.messages.first().copied());
+        let window = setting(tx, "spamMessages", 8.0)?;
+        if window > 0.0 && sent as f64 >= window {
+            let wait = first.unwrap_or(at) + TEXT_WINDOW - at;
+            return Err(self.spam(
+                "slow_down",
+                "You're sending messages too quickly.".into(),
+                Some(wait),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Counts a message just posted towards slow mode and the windows.
+    fn posted(&mut self, channel: &str, attachments: usize) {
+        let at = self.at;
+        let spam = self.state.spam.entry(self.me.id).or_default();
+        spam.messages.push(at);
+        spam.attachments.extend((0..attachments).map(|_| at));
+        self.state
+            .posted
+            .insert((self.me.id, channel.to_owned()), at);
+        self.state.typed.remove(&self.request.device);
+        // Slow mode never lasts longer than its maximum, so older entries can go.
+        if self.state.posted.len() > 10_000 {
+            self.state
+                .posted
+                .retain(|_, then| at - *then <= SLOWMODE_MAX * 1000);
+        }
+    }
+
+    /// Posting in a thread keeps it active and brings an archived one back;
+    /// a locked one stays put.
+    fn thread_posted(&mut self, channel: &Channel) -> Result<(), Refused> {
+        if channel.kind != "thread" {
+            return Ok(());
+        }
+        let reopen = channel.archived && !channel.locked;
+        self.tx
+            .execute(
+                "UPDATE channels SET active_at=?1, archived=CASE WHEN ?2 THEN 0 ELSE archived END WHERE id=?3",
+                params![self.at, reopen, channel.id],
+            )
+            .map_err(failed)?;
+        if reopen {
+            self.thread_changed(&channel.id)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self) -> Result<(), Stop> {
+        let (tx, at) = (self.tx, self.at);
+        let record = &self.request.record;
+        let channel = self.me.visible(tx, &record["channelId"])?;
+        let name = &channel.name;
+        self.may_post(&channel)?;
         let mut attachments: Vec<String> = Vec::new();
         if !record["attachmentIds"].is_null() {
             let missing = || stop("invalid", "An attachment is missing. Attach it again.");
@@ -820,35 +988,14 @@ impl Work<'_, '_> {
         let sealed = self.sealed(&channel.id)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&channel.id, mentions.as_ref())?;
-        let slot = (self.me.id, channel.id.clone());
-        if channel.slowmode > 0 && !self.me.can(&channel.id, Permission::BypassSlowmode) {
-            let ready =
-                self.state.posted.get(&slot).copied().unwrap_or(0) + channel.slowmode * 1000;
-            if at < ready {
-                return Err(Stop::Extra(
-                    "slow_mode",
-                    format!(
-                        "Slow mode is on: one message every {} seconds.",
-                        channel.slowmode
-                    ),
-                    json!({"retryAfter":ready - at}),
-                ));
-            }
-        }
-        let spam = self.state.spam.entry(self.me.id).or_default();
-        spam.messages.retain(|then| at - then < TEXT_WINDOW);
-        spam.attachments.retain(|then| at - then < ATTACH_WINDOW);
-        let (sent, first) = (spam.messages.len(), spam.messages.first().copied());
-        let attached = spam.attachments.clone();
-        let window = setting(tx, "spamMessages", 8.0)?;
-        if window > 0.0 && sent as f64 >= window {
-            let wait = first.unwrap_or(at) + TEXT_WINDOW - at;
-            return Err(self.spam(
-                "slow_down",
-                "You're sending messages too quickly.".into(),
-                Some(wait),
-            ));
-        }
+        self.pace(&channel)?;
+        let attached = self
+            .state
+            .spam
+            .entry(self.me.id)
+            .or_default()
+            .attachments
+            .clone();
         let limit = setting(tx, "spamAttachments", 10.0)?;
         if !attachments.is_empty()
             && limit > 0.0
@@ -866,17 +1013,7 @@ impl Work<'_, '_> {
                 _ => return stop("not_found", "The message you replied to no longer exists."),
             }
         }
-        let spam = self.state.spam.entry(self.me.id).or_default();
-        spam.messages.push(at);
-        spam.attachments.extend(attachments.iter().map(|_| at));
-        self.state.posted.insert(slot, at);
-        self.state.typed.remove(&self.request.device);
-        // Slow mode never lasts longer than its maximum, so older entries can go.
-        if self.state.posted.len() > 10_000 {
-            self.state
-                .posted
-                .retain(|_, then| at - *then <= SLOWMODE_MAX * 1000);
-        }
+        self.posted(&channel.id, attachments.len());
         let stored = mentions
             .as_ref()
             .map(|mentions| mentions.json().to_string());
@@ -893,18 +1030,7 @@ impl Work<'_, '_> {
             )
             .map_err(failed)?;
         }
-        if channel.kind == "thread" {
-            // Posting brings an archived thread back; a locked one stays put.
-            let reopen = channel.archived && !channel.locked;
-            tx.execute(
-                "UPDATE channels SET active_at=?1, archived=CASE WHEN ?2 THEN 0 ELSE archived END WHERE id=?3",
-                params![at, reopen, channel.id],
-            )
-            .map_err(failed)?;
-            if reopen {
-                self.thread_changed(&channel.id)?;
-            }
-        }
+        self.thread_posted(&channel)?;
         let sent = message(tx, id)?;
         self.tell(&channel.id, json!({"event":"message","message":sent}));
         self.notify(id, &channel.id, mentions.as_ref())?;
@@ -923,6 +1049,13 @@ impl Work<'_, '_> {
         let current = self.current(&record["messageId"])?;
         if current.author != self.me.id {
             return stop("forbidden", "You can only edit your own messages.");
+        }
+        let poll = tx
+            .prepare_cached("SELECT 1 FROM polls WHERE message_id=?1")
+            .and_then(|mut s| s.exists([current.id]))
+            .map_err(failed)?;
+        if poll {
+            return stop("invalid", "A poll can't be edited.");
         }
         self.me.not_timed_out(tx, at)?;
         let sealed = self.sealed(&current.channel)?;
@@ -947,7 +1080,7 @@ impl Work<'_, '_> {
     }
 
     /// The row stays so the conversation still reads in order; the text,
-    /// reactions, pin, mentions and attachments go.
+    /// reactions, pin, mentions, attachments and any poll go.
     fn delete(&mut self) -> Result<(), Stop> {
         let (tx, at) = (self.tx, self.at);
         let current = self.current(&self.request.record["messageId"])?;
@@ -982,6 +1115,7 @@ impl Work<'_, '_> {
             "DELETE FROM message_mentions WHERE message_id=?1",
             "DELETE FROM reactions WHERE message_id=?1",
             "DELETE FROM attachments WHERE message_id=?1",
+            "DELETE FROM polls WHERE message_id=?1",
         ] {
             tx.execute(sql, [current.id]).map_err(failed)?;
         }
@@ -1039,25 +1173,7 @@ impl Work<'_, '_> {
                 .require(&current.channel, Permission::React, message)?;
             self.me.not_timed_out(tx, at)?;
         }
-        let recent = self
-            .state
-            .reacted
-            .entry(self.request.device.clone())
-            .or_default();
-        recent.retain(|then| at - then < TEXT_WINDOW);
-        if recent.len() >= REACT_BURST {
-            return Err(Stop::Extra(
-                "slow_down",
-                "You're reacting too quickly.".into(),
-                json!({"retryAfter":recent[0] + TEXT_WINDOW - at}),
-            ));
-        }
-        recent.push(at);
-        if self.state.reacted.len() > 10_000 {
-            self.state
-                .reacted
-                .retain(|_, times| times.last().is_some_and(|then| at - then < TEXT_WINDOW));
-        }
+        self.burst("You're reacting too quickly.")?;
         if on {
             let (used, distinct): (bool, i64) = tx
                 .query_row(
@@ -1085,6 +1201,206 @@ impl Work<'_, '_> {
             &current.channel,
             json!({"event":"message.updated","message":message(tx, current.id)?}),
         );
+        Ok(())
+    }
+
+    /// Reactions and votes: up to REACT_BURST from one device in the window.
+    fn burst(&mut self, message: &str) -> Result<(), Stop> {
+        let at = self.at;
+        let recent = self
+            .state
+            .reacted
+            .entry(self.request.device.clone())
+            .or_default();
+        recent.retain(|then| at - then < TEXT_WINDOW);
+        if recent.len() >= REACT_BURST {
+            return Err(Stop::Extra(
+                "slow_down",
+                message.into(),
+                json!({"retryAfter":recent[0] + TEXT_WINDOW - at}),
+            ));
+        }
+        recent.push(at);
+        if self.state.reacted.len() > 10_000 {
+            self.state
+                .reacted
+                .retain(|_, times| times.last().is_some_and(|then| at - then < TEXT_WINDOW));
+        }
+        Ok(())
+    }
+
+    /// A poll: a plain message (older apps show its body) with a question,
+    /// answers and an end. Needs text.send and poll.create, and is paced
+    /// as a message is.
+    fn create_poll(&mut self) -> Result<(), Stop> {
+        let (tx, at) = (self.tx, self.at);
+        let record = &self.request.record;
+        let channel = self.me.visible(tx, &record["channelId"])?;
+        self.may_post(&channel)?;
+        let name = &channel.name;
+        self.me.require(
+            &channel.id,
+            Permission::CreatePoll,
+            format!("You can't create polls in {name}."),
+        )?;
+        let question = name_text(&record["question"], POLL_QUESTION, "A poll question")?;
+        let Some(given) = record["answers"]
+            .as_array()
+            .filter(|list| POLL_ANSWERS.contains(&list.len()))
+        else {
+            return stop(
+                "invalid",
+                format!(
+                    "A poll has {} to {} answers.",
+                    POLL_ANSWERS.start(),
+                    POLL_ANSWERS.end()
+                ),
+            );
+        };
+        let mut answers = Vec::new();
+        for answer in given {
+            answers.push(name_text(answer, POLL_ANSWER, "An answer")?);
+        }
+        let multi = match &record["multi"] {
+            Value::Null => false,
+            Value::Bool(multi) => *multi,
+            _ => return stop("invalid", "`multi` is true or false."),
+        };
+        let hours = record["hours"]
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && POLL_HOURS.contains(&(*n as i64)));
+        let Some(hours) = hours.map(|n| n as i64) else {
+            return stop(
+                "invalid",
+                "A poll runs for 1, 4, 8, 24, 72, 168 or 336 hours.",
+            );
+        };
+        self.pace(&channel)?;
+        self.posted(&channel.id, 0);
+        let body = format!("\u{1f4ca} Poll: {question} (update Invid Desktop to vote)");
+        tx.execute(
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,?2,?3,NULL,?4)",
+            params![channel.id, self.me.id, body, at],
+        )
+        .map_err(failed)?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO polls (message_id,question,multi,ends_at) VALUES (?1,?2,?3,?4)",
+            params![id, question, multi, at + hours * 3_600_000],
+        )
+        .map_err(failed)?;
+        for (position, text) in answers.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO poll_answers (message_id,position,text) VALUES (?1,?2,?3)",
+                params![id, position as i64, text],
+            )
+            .map_err(failed)?;
+        }
+        self.thread_posted(&channel)?;
+        let sent = message(tx, id)?;
+        self.tell(&channel.id, json!({"event":"message","message":sent}));
+        if channel.kind == "thread" {
+            self.origin_changed(&channel)?;
+        }
+        self.out.reply.insert("message".into(), sent);
+        Ok(())
+    }
+
+    /// The poll on a message this person can see: (multi, answers, ended).
+    fn poll_of(&mut self, current: &Row) -> Result<(bool, i64, bool), Stop> {
+        let found: Option<(bool, i64, Option<i64>, i64)> = (self.tx)
+            .query_row(
+                "SELECT multi,ends_at,ended_at,(SELECT COUNT(*) FROM poll_answers a WHERE a.message_id=p.message_id)
+                FROM polls p WHERE message_id=?1",
+                [current.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(failed)?;
+        match found {
+            Some((multi, ends_at, ended_at, count)) => {
+                Ok((multi, count, ended_at.is_some() || self.at >= ends_at))
+            }
+            None => stop("invalid", "That message is not a poll."),
+        }
+    }
+
+    /// Replaces this person's votes on a poll; none takes their vote back.
+    fn vote(&mut self) -> Result<(), Stop> {
+        let (tx, at) = (self.tx, self.at);
+        let record = &self.request.record;
+        let current = self.current(&record["messageId"])?;
+        let (multi, count, ended) = self.poll_of(&current)?;
+        let Some(given) = record["answers"].as_array() else {
+            return stop("invalid", "`answers` is a list of answer numbers.");
+        };
+        let mut chosen: Vec<i64> = Vec::new();
+        for answer in given {
+            let answer = whole(answer, 0, count - 1, "An answer")?;
+            if chosen.contains(&answer) {
+                return stop("invalid", "Each answer can be chosen once.");
+            }
+            chosen.push(answer);
+        }
+        if chosen.len() > 1 && !multi {
+            return stop("invalid", "This poll takes one answer.");
+        }
+        if ended {
+            return stop("invalid", "This poll has ended.");
+        }
+        self.me.not_timed_out(tx, at)?;
+        self.burst("You're voting too quickly.")?;
+        tx.execute(
+            "DELETE FROM poll_votes WHERE message_id=?1 AND member_id=?2
+            AND position NOT IN (SELECT value FROM json_each(?3))",
+            params![current.id, self.me.id, json!(chosen).to_string()],
+        )
+        .map_err(failed)?;
+        for answer in &chosen {
+            tx.execute(
+                "INSERT OR IGNORE INTO poll_votes (message_id,position,member_id,voted_at) VALUES (?1,?2,?3,?4)",
+                params![current.id, answer, self.me.id, at],
+            )
+            .map_err(failed)?;
+        }
+        let updated = message(tx, current.id)?;
+        self.tell(
+            &current.channel,
+            json!({"event":"message.updated","message":updated}),
+        );
+        self.out.reply.insert("message".into(), updated);
+        Ok(())
+    }
+
+    /// Its author, or whoever may delete others' messages, ends a poll early.
+    fn end_poll(&mut self) -> Result<(), Stop> {
+        let tx = self.tx;
+        let current = self.current(&self.request.record["messageId"])?;
+        let (_, _, ended) = self.poll_of(&current)?;
+        if current.author != self.me.id {
+            let message = "You can only end your own polls.".into();
+            self.me
+                .require(&current.channel, Permission::ManageText, message)?;
+        }
+        if !ended {
+            tx.execute(
+                "UPDATE polls SET ended_at=?1 WHERE message_id=?2 AND ended_at IS NULL",
+                params![self.at, current.id],
+            )
+            .map_err(failed)?;
+            if current.author != self.me.id {
+                let detail = format!("{} in {}", current.username, current.channel);
+                self.log(self.me.name, "poll.end", &detail)?;
+            }
+        }
+        let updated = message(tx, current.id)?;
+        if !ended {
+            self.tell(
+                &current.channel,
+                json!({"event":"message.updated","message":updated.clone()}),
+            );
+        }
+        self.out.reply.insert("message".into(), updated);
         Ok(())
     }
 
@@ -1400,6 +1716,9 @@ impl Work<'_, '_> {
             }
             "thread.create" => self.create_thread(),
             "thread.update" => self.update_thread(),
+            "poll.create" => self.create_poll(),
+            "poll.vote" => self.vote(),
+            "poll.end" => self.end_poll(),
             _ => {
                 let channel = self.me.visible(tx, &record["channelId"])?;
                 if channel.kind == "thread" {
@@ -1566,6 +1885,454 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+
+    /// A new store with ana (1), ben (2) and cy (3), and its Lobby.
+    fn server() -> (std::path::PathBuf, Connection, String) {
+        let dir =
+            std::env::temp_dir().join(format!("invid-polls-{}", crate::store::token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = crate::store::open(&dir.join("voice.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO members (id,username,first_seen,last_seen) VALUES (1,'ana',0,0),(2,'ben',0,0),(3,'cy',0,0)",
+        )
+        .unwrap();
+        let lobby = db
+            .query_row("SELECT id FROM channels WHERE name='Lobby'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (dir, db, lobby)
+    }
+
+    /// What a request answered, and what it told each channel's viewers.
+    #[derive(Debug)]
+    struct Done {
+        reply: Map<String, Value>,
+        viewers: Vec<(String, Value)>,
+    }
+
+    /// One request from `actor`, committed unless refused.
+    fn ask(
+        db: &mut Connection,
+        state: &mut State,
+        actor: u64,
+        record: Value,
+    ) -> Result<Done, (&'static str, String)> {
+        let tx = db.transaction().unwrap();
+        let request = Request {
+            actor,
+            actor_name: format!("member{actor}"),
+            panel: false,
+            record,
+            online: vec![1, 2, 3],
+            device: format!("device{actor}"),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: HashMap::new(),
+        };
+        let mut out = Applied::default();
+        apply(&tx, state, &request, &mut out)?;
+        if let Some((code, message, _)) = out.refusal.take() {
+            return Err((code, message));
+        }
+        tx.commit().unwrap();
+        Ok(Done {
+            reply: out.reply,
+            viewers: out.viewers,
+        })
+    }
+
+    fn create(lobby: &str, multi: bool) -> Value {
+        json!({"op":"poll.create","channelId":lobby,"question":"  Lunch? ","answers":["Pizza"," Tacos ","Soup"],"multi":multi,"hours":24})
+    }
+
+    fn voters(message: &Value) -> Vec<Vec<i64>> {
+        (message["poll"]["answers"].as_array().unwrap().iter())
+            .map(|answer| {
+                (answer["voters"].as_array().unwrap().iter())
+                    .map(|v| v.as_i64().unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_poll_is_a_message_with_a_question_answers_and_an_end() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        let made = ask(&mut db, &mut state, 1, create(&lobby, false)).unwrap();
+        let sent = &made.reply["message"];
+        assert_eq!(made.viewers.len(), 1);
+        assert_eq!(
+            made.viewers[0],
+            (lobby.clone(), json!({"event":"message","message":sent}))
+        );
+        assert_eq!(
+            sent["body"],
+            "\u{1f4ca} Poll: Lunch? (update Invid Desktop to vote)"
+        );
+        assert_eq!(sent["sealed"], Value::Null);
+        let created = sent["createdAt"].as_i64().unwrap();
+        assert_eq!(
+            sent["poll"],
+            json!({"question":"Lunch?","multi":false,"endsAt":created + 24 * 3_600_000,"ended":false,
+                "answers":[{"text":"Pizza","voters":[]},{"text":"Tacos","voters":[]},{"text":"Soup","voters":[]}]})
+        );
+        // History, and a reply's preview, carry it too.
+        let history = ask(
+            &mut db,
+            &mut state,
+            2,
+            json!({"op":"text.history","channelId":lobby}),
+        )
+        .unwrap();
+        assert_eq!(history.reply["messages"][0]["poll"], sent["poll"]);
+        let id = sent["id"].as_i64().unwrap();
+        db.execute(
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at,reply_to) VALUES (?1,2,'',NULL,1,?2)",
+            params![lobby, id],
+        )
+        .unwrap();
+        let history = ask(
+            &mut db,
+            &mut state,
+            2,
+            json!({"op":"text.history","channelId":lobby}),
+        )
+        .unwrap();
+        let reply = &history.reply["messages"][1];
+        assert_eq!(reply["replyTo"]["body"], "Lunch?");
+        assert!(reply.get("poll").is_none());
+        // A poll can't be edited.
+        let edit = json!({"op":"text.edit","messageId":id,"sealed":{}});
+        assert_eq!(
+            ask(&mut db, &mut state, 1, edit).unwrap_err().1,
+            "A poll can't be edited."
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn polls_are_checked_before_they_are_made() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        let with = |change: Value| {
+            let mut record = create(&lobby, false);
+            for (key, value) in change.as_object().unwrap() {
+                record[key] = value.clone();
+            }
+            record
+        };
+        for change in [
+            json!({"question":"   "}),
+            json!({"question":"q".repeat(301)}),
+            json!({"answers":["Only one"]}),
+            json!({"answers":(0..11).map(|n| n.to_string()).collect::<Vec<_>>()}),
+            json!({"answers":["Fine", " "]}),
+            json!({"answers":["Fine", "a".repeat(56)]}),
+            json!({"answers":"Pizza"}),
+            json!({"hours":2}),
+            json!({"hours":24.5}),
+            json!({"hours":null}),
+            json!({"multi":"yes"}),
+        ] {
+            let refused = ask(&mut db, &mut state, 1, with(change.clone()));
+            assert_eq!(refused.unwrap_err().0, "invalid", "{change}");
+        }
+        // The longest of each is fine.
+        let longest = with(
+            json!({"question":"q".repeat(300),"answers":(0..10).map(|_| "a".repeat(55)).collect::<Vec<_>>(),"hours":336}),
+        );
+        assert!(ask(&mut db, &mut state, 1, longest).is_ok());
+        let unknown = with(json!({"channelId":"ch_nowhere"}));
+        assert_eq!(
+            ask(&mut db, &mut state, 1, unknown).unwrap_err().0,
+            "not_found"
+        );
+        // A role without poll.create, or a channel that takes it away, can't.
+        db.execute_batch(
+            "UPDATE roles SET permissions='[\"channel.view\",\"text.send\"]' WHERE id='everyone'",
+        )
+        .unwrap();
+        let refused = ask(&mut db, &mut state, 2, create(&lobby, false)).unwrap_err();
+        assert_eq!(
+            refused,
+            ("forbidden", "You can't create polls in Lobby.".into())
+        );
+        db.execute_batch(
+            "INSERT INTO roles (id,name,permissions,position) VALUES ('pollsters','Pollsters','[\"poll.create\"]',1);
+            INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (2,'pollsters',0,'test');",
+        )
+        .unwrap();
+        assert!(ask(&mut db, &mut state, 2, create(&lobby, false)).is_ok());
+        db.execute(
+            "INSERT INTO channel_overrides (channel_id,target,allow,deny) VALUES (?1,'pollsters','[]','[\"poll.create\"]')",
+            [&lobby],
+        )
+        .unwrap();
+        assert_eq!(
+            ask(&mut db, &mut state, 2, create(&lobby, false))
+                .unwrap_err()
+                .0,
+            "forbidden"
+        );
+        // poll.create alone isn't enough: it needs text.send.
+        db.execute_batch(
+            "DELETE FROM channel_overrides;
+            UPDATE roles SET permissions='[\"channel.view\",\"poll.create\"]' WHERE id='everyone'",
+        )
+        .unwrap();
+        let refused = ask(&mut db, &mut state, 3, create(&lobby, false)).unwrap_err();
+        assert_eq!(
+            refused,
+            ("forbidden", "You can't send messages in Lobby.".into())
+        );
+        // Someone timed out can't, and slow mode holds.
+        db.execute_batch(
+            "UPDATE roles SET permissions='[\"channel.view\",\"text.send\",\"poll.create\"]' WHERE id='everyone';
+            UPDATE members SET timeout_until=9e15 WHERE id=3",
+        )
+        .unwrap();
+        assert_eq!(
+            ask(&mut db, &mut state, 3, create(&lobby, false))
+                .unwrap_err()
+                .0,
+            "timed_out"
+        );
+        db.execute("UPDATE channels SET slowmode=60 WHERE id=?1", [&lobby])
+            .unwrap();
+        db.execute("UPDATE members SET timeout_until=NULL", [])
+            .unwrap();
+        assert!(ask(&mut db, &mut state, 3, create(&lobby, false)).is_ok());
+        assert_eq!(
+            ask(&mut db, &mut state, 3, create(&lobby, false))
+                .unwrap_err()
+                .0,
+            "slow_mode"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn votes_change_come_back_and_stop_when_the_poll_ends() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        let single = ask(&mut db, &mut state, 1, create(&lobby, false))
+            .unwrap()
+            .reply["message"]["id"]
+            .clone();
+        let multi = ask(&mut db, &mut state, 1, create(&lobby, true))
+            .unwrap()
+            .reply["message"]["id"]
+            .clone();
+        let mut vote = |who: u64, id: &Value, answers: Value| {
+            ask(
+                &mut db,
+                &mut state,
+                who,
+                json!({"op":"poll.vote","messageId":id,"answers":answers}),
+            )
+        };
+        // One vote each, in the order they came.
+        let voted = vote(2, &single, json!([1])).unwrap();
+        assert_eq!(voters(&voted.reply["message"]), [vec![], vec![2], vec![]]);
+        assert_eq!(voted.viewers[0].1["event"], "message.updated");
+        assert_eq!(voted.viewers[0].1["message"], voted.reply["message"]);
+        let voted = vote(3, &single, json!([1])).unwrap();
+        assert_eq!(
+            voters(&voted.reply["message"]),
+            [vec![], vec![2, 3], vec![]]
+        );
+        // A changed vote moves; an empty one takes it back.
+        let voted = vote(2, &single, json!([0])).unwrap();
+        assert_eq!(voters(&voted.reply["message"]), [vec![2], vec![3], vec![]]);
+        let voted = vote(3, &single, json!([])).unwrap();
+        assert_eq!(voters(&voted.reply["message"]), [vec![2], vec![], vec![]]);
+        // One answer only, each once, and only answers that exist.
+        for answers in [
+            json!([0, 1]),
+            json!([3]),
+            json!([-1]),
+            json!(["0"]),
+            json!(0),
+            json!([0.5]),
+        ] {
+            assert_eq!(
+                vote(2, &single, answers.clone()).unwrap_err().0,
+                "invalid",
+                "{answers}"
+            );
+        }
+        assert_eq!(vote(2, &multi, json!([1, 1])).unwrap_err().0, "invalid");
+        // Several when the poll takes several; keeping one keeps its place.
+        let voted = vote(2, &multi, json!([0, 2])).unwrap();
+        assert_eq!(voters(&voted.reply["message"]), [vec![2], vec![], vec![2]]);
+        vote(3, &multi, json!([0])).unwrap();
+        let voted = vote(2, &multi, json!([1, 0])).unwrap();
+        assert_eq!(
+            voters(&voted.reply["message"]),
+            [vec![2, 3], vec![2], vec![]]
+        );
+        // Not a poll, or not visible.
+        let other = json!(9999);
+        assert_eq!(vote(2, &other, json!([0])).unwrap_err().0, "not_found");
+        drop(vote);
+        db.execute(
+            "INSERT INTO messages (id,channel_id,author_id,body,created_at) VALUES (500,?1,1,'',1)",
+            [&lobby],
+        )
+        .unwrap();
+        let plain = json!({"op":"poll.vote","messageId":500,"answers":[0]});
+        assert_eq!(
+            ask(&mut db, &mut state, 2, plain).unwrap_err().1,
+            "That message is not a poll."
+        );
+        // Someone timed out can't vote.
+        db.execute("UPDATE members SET timeout_until=9e15 WHERE id=3", [])
+            .unwrap();
+        let timed = json!({"op":"poll.vote","messageId":single,"answers":[2]});
+        assert_eq!(
+            ask(&mut db, &mut state, 3, timed).unwrap_err().0,
+            "timed_out"
+        );
+        // Only its author, or someone who manages messages, ends a poll.
+        let end = json!({"op":"poll.end","messageId":single});
+        let refused = ask(&mut db, &mut state, 2, end.clone()).unwrap_err();
+        assert_eq!(
+            refused,
+            ("forbidden", "You can only end your own polls.".into())
+        );
+        let ended = ask(&mut db, &mut state, 1, end.clone()).unwrap();
+        assert_eq!(ended.reply["message"]["poll"]["ended"], true);
+        assert_eq!(ended.viewers[0].1["event"], "message.updated");
+        assert_eq!(voters(&ended.reply["message"]), [vec![2], vec![], vec![]]);
+        let late = json!({"op":"poll.vote","messageId":single,"answers":[1]});
+        assert_eq!(
+            ask(&mut db, &mut state, 2, late).unwrap_err().1,
+            "This poll has ended."
+        );
+        let take_back = json!({"op":"poll.vote","messageId":single,"answers":[]});
+        assert_eq!(
+            ask(&mut db, &mut state, 2, take_back).unwrap_err().1,
+            "This poll has ended."
+        );
+        // Ending it again changes nothing and tells nobody.
+        assert!(ask(&mut db, &mut state, 1, end).unwrap().viewers.is_empty());
+        db.execute_batch(
+            "INSERT INTO roles (id,name,permissions,position) VALUES ('mods','Mods','[\"text.manage\"]',1);
+            INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (2,'mods',0,'test');",
+        )
+        .unwrap();
+        let by_mod = json!({"op":"poll.end","messageId":multi});
+        assert_eq!(
+            ask(&mut db, &mut state, 2, by_mod).unwrap().reply["message"]["poll"]["ended"],
+            true
+        );
+        let logged: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action='poll.end'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(logged, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_poll_past_its_end_has_ended_and_its_channel_is_told_once() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        let id = ask(&mut db, &mut state, 1, create(&lobby, false))
+            .unwrap()
+            .reply["message"]["id"]
+            .clone();
+        ask(
+            &mut db,
+            &mut state,
+            2,
+            json!({"op":"poll.vote","messageId":id,"answers":[2]}),
+        )
+        .unwrap();
+        db.execute("UPDATE polls SET ends_at=?1", [now() - 1])
+            .unwrap();
+        // Read before anything marks it, it has already ended.
+        let history = ask(
+            &mut db,
+            &mut state,
+            2,
+            json!({"op":"text.history","channelId":lobby}),
+        )
+        .unwrap();
+        assert_eq!(history.reply["messages"][0]["poll"]["ended"], true);
+        let late = json!({"op":"poll.vote","messageId":id,"answers":[1]});
+        assert_eq!(
+            ask(&mut db, &mut state, 2, late).unwrap_err().1,
+            "This poll has ended."
+        );
+        let expire = |db: &mut Connection| {
+            let tx = db.transaction().unwrap();
+            let mut out = Applied::default();
+            expire_polls(&tx, &mut out).unwrap();
+            tx.commit().unwrap();
+            out.viewers
+        };
+        let told = expire(&mut db);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, lobby);
+        assert_eq!(told[0].1["event"], "message.updated");
+        assert_eq!(told[0].1["message"]["poll"]["ended"], true);
+        assert_eq!(voters(&told[0].1["message"]), [vec![], vec![], vec![2]]);
+        assert!(expire(&mut db).is_empty());
+        // A deleted poll is a deleted message with no poll left.
+        ask(
+            &mut db,
+            &mut state,
+            1,
+            json!({"op":"text.delete","messageId":id}),
+        )
+        .unwrap();
+        let history = ask(
+            &mut db,
+            &mut state,
+            2,
+            json!({"op":"text.history","channelId":lobby}),
+        )
+        .unwrap();
+        assert_eq!(history.reply["messages"][0]["deleted"], true);
+        assert!(history.reply["messages"][0].get("poll").is_none());
+        for table in ["polls", "poll_answers", "poll_votes"] {
+            let left: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{table}");
+        }
+        // Removing a channel takes its polls with it.
+        let other = ask(&mut db, &mut state, 1, create(&lobby, true))
+            .unwrap()
+            .reply["message"]["id"]
+            .clone();
+        ask(
+            &mut db,
+            &mut state,
+            3,
+            json!({"op":"poll.vote","messageId":other,"answers":[0,1]}),
+        )
+        .unwrap();
+        db.execute("DELETE FROM channels WHERE id=?1", [&lobby])
+            .unwrap();
+        let left: i64 = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM polls)+(SELECT COUNT(*) FROM poll_votes)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_reaction_is_one_emoji_with_its_modifiers() {

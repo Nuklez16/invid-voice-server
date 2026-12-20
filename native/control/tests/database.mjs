@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Store, SCHEMA } from "../../../src/store.ts";
+import { Store } from "../../../src/store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "invid-check-"));
 const path = join(dir, "voice.db");
@@ -33,6 +33,14 @@ try {
   assert(!existsSync(path));
   const store = new Store(path);
   store.close();
+  // What the 1.0.0 bridge leaves is schema 11: without the steps after it.
+  {
+    const db = new DatabaseSync(path);
+    db.exec(`DROP TABLE poll_votes; DROP TABLE poll_answers; DROP TABLE polls;
+      UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value <> 'poll.create') WHERE id = 'everyone';
+      PRAGMA user_version = 11; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;`);
+    db.close();
+  }
   const before = readFileSync(path);
   function bridge(status) {
     const child = spawnSync(process.argv[2], ["check-bridge", dir, path]);
@@ -82,7 +90,7 @@ try {
   check(1);
   edit("PRAGMA user_version=10");
   check(1);
-  edit("PRAGMA user_version=" + SCHEMA.length);
+  edit("PRAGMA user_version=11");
   edit("PRAGMA foreign_keys=OFF; INSERT INTO member_roles VALUES(404,'admin',1,'fixture')");
   check(1);
   edit("DELETE FROM member_roles");

@@ -27,6 +27,8 @@ pub enum Permission {
     BypassSlowmode,
     #[serde(rename = "thread.create")]
     CreateThread,
+    #[serde(rename = "poll.create")]
+    CreatePoll,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -218,6 +220,7 @@ impl Access {
             ManageText,
             BypassSlowmode,
             CreateThread,
+            CreatePoll,
             ManageChannels,
             Poke,
             Kick,
@@ -450,6 +453,7 @@ pub(crate) fn sidebar(
             ManageText,
             BypassSlowmode,
             CreateThread,
+            CreatePoll,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))
