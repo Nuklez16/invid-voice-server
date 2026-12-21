@@ -605,6 +605,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "text.bypassSlowmode": ["Bypass slow mode", "Not limited by a channel's slow mode"],
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
   "poll.create": ["Create polls", "Post polls people can vote in"],
+  "watch.start": ["Watch together", "Start a YouTube or SoundCloud session in a voice channel and control it while in charge"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;

@@ -70,7 +70,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -597,7 +597,10 @@ mod tests {
         .unwrap();
         drop(old);
         let db = open(&path).unwrap();
-        assert_eq!(everyone(&db), ["channel.view", "text.send", "poll.create"]);
+        assert_eq!(
+            everyone(&db),
+            ["channel.view", "text.send", "poll.create", "watch.start"]
+        );
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
@@ -606,7 +609,53 @@ mod tests {
         let again = open(&path).unwrap();
         assert_eq!(
             everyone(&again),
-            ["channel.view", "text.send", "poll.create"]
+            ["channel.view", "text.send", "poll.create", "watch.start"]
+        );
+        drop(again);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn everyone_may_start_watch_together_on_new_and_older_servers() {
+        let everyone = |db: &Connection| -> Vec<String> {
+            let stored: String = db
+                .query_row(
+                    "SELECT permissions FROM roles WHERE id='everyone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&stored).unwrap()
+        };
+        let (dir, db) = fresh();
+        let held = everyone(&db);
+        assert_eq!(held.iter().filter(|key| *key == "watch.start").count(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        // A schema-12 server whose everyone role was changed (here, polls
+        // taken away) keeps its changes and gains watch.start once.
+        let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("voice.db");
+        let old = Connection::open(&path).unwrap();
+        for sql in &steps()[..12] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "UPDATE roles SET permissions='[\"channel.view\",\"voice.connect\"]' WHERE id='everyone'; PRAGMA user_version=12;",
+        )
+        .unwrap();
+        drop(old);
+        let db = open(&path).unwrap();
+        assert_eq!(
+            everyone(&db),
+            ["channel.view", "voice.connect", "watch.start"]
+        );
+        drop(db);
+        let again = open(&path).unwrap();
+        assert_eq!(
+            everyone(&again),
+            ["channel.view", "voice.connect", "watch.start"]
         );
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();

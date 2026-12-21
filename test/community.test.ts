@@ -259,7 +259,7 @@ test("channel permissions: sending, attaching, reacting, deleting others' messag
   await refused(ben.ask({ op: "channel.permissions", channelId: lobby.id, target: "nobody", allow: [], deny: [] }), "not_found");
   await ben.ask({ op: "channel.permissions", channelId: lobby.id, target: "everyone", allow: [], deny: [] });
   assert.deepEqual(store.overrides(lobby.id).map((item) => item.target), [mod.id]);
-  assert.deepEqual(ana.events("permissions").at(-1)!.permissions[lobby.id], ["channel.view", "voice.connect", "voice.speak", "voice.screenshare", "text.send", "text.attach", "text.react", "thread.create", "poll.create"]);
+  assert.deepEqual(ana.events("permissions").at(-1)!.permissions[lobby.id], ["channel.view", "voice.connect", "voice.speak", "voice.screenshare", "text.send", "text.attach", "text.react", "thread.create", "poll.create", "watch.start"]);
   // An Admin's per-channel permissions are spelled out in full.
   store.grantRole(1, "admin", "test");
   assert.deepEqual(join(1, "ana").events("hello")[0].channelPermissions[lobby.id], [...CHANNEL_KEYS]);
@@ -521,7 +521,7 @@ test("servers made before pokes give everyone member.poke once", () => {
     db.exec(`UPDATE roles SET permissions = '["channel.view","text.send"]' WHERE id = 'everyone'; PRAGMA user_version = 7;`);
     db.close();
     const store = new Store(file);
-    assert.deepEqual(store.role("everyone")!.permissions, ["channel.view", "text.send", "member.poke", "poll.create"]);
+    assert.deepEqual(store.role("everyone")!.permissions, ["channel.view", "text.send", "member.poke", "poll.create", "watch.start"]);
     store.close();
     // A new server has it once, not twice.
     const fresh = new Store(":memory:");
