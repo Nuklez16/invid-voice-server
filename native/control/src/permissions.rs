@@ -65,6 +65,10 @@ impl Grants {
 }
 
 const CHANNEL_MASK: u32 = (1 << Permission::ManageChannels as u32) - 1;
+/// How many permissions there are, and how many of them a channel can set:
+/// the channel keys come first, up to `channel.manage`.
+pub const PERMISSIONS: usize = Permission::ManageServer as usize + 1;
+pub const CHANNEL_PERMISSIONS: usize = Permission::ManageChannels as usize;
 
 #[derive(Default, Clone, Copy)]
 struct Changes {

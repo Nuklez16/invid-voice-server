@@ -50,7 +50,8 @@ struct Spam {
 #[derive(Default)]
 pub(super) struct State {
     spam: HashMap<i64, Spam>,
-    /// When someone last posted in a channel, for slow mode.
+    /// When someone last posted in a channel, for slow mode; a thread
+    /// counts as its parent channel.
     posted: HashMap<(i64, String), i64>,
     /// When each device last reacted.
     reacted: HashMap<String, Vec<i64>>,
@@ -464,7 +465,7 @@ pub(super) fn expire_polls(tx: &Transaction<'_>, out: &mut Applied) -> Result<()
     Ok(())
 }
 
-fn message(tx: &Transaction<'_>, id: i64) -> Result<Value, Refused> {
+pub(super) fn message(tx: &Transaction<'_>, id: i64) -> Result<Value, Refused> {
     let found = rows(tx, "WHERE g.id=?1", &[&id])?;
     messages(tx, found)?
         .into_iter()
@@ -873,10 +874,17 @@ impl Work<'_, '_> {
         Ok(())
     }
 
+    /// Where slow mode is counted: a thread shares its parent's, so posting
+    /// across threads is no way around it.
+    fn slot(&self, channel: &Channel) -> (i64, String) {
+        let counted = channel.parent.as_ref().filter(|_| channel.kind == "thread");
+        (self.me.id, counted.unwrap_or(&channel.id).clone())
+    }
+
     /// Slow mode and the message window, before anything is posted.
     fn pace(&mut self, channel: &Channel) -> Result<(), Stop> {
-        let (tx, at) = (self.tx, self.at);
-        let slot = (self.me.id, channel.id.clone());
+        let at = self.at;
+        let slot = self.slot(channel);
         if channel.slowmode > 0 && !self.me.can(&channel.id, Permission::BypassSlowmode) {
             let ready =
                 self.state.posted.get(&slot).copied().unwrap_or(0) + channel.slowmode * 1000;
@@ -890,6 +898,22 @@ impl Work<'_, '_> {
                     json!({"retryAfter":ready - at}),
                 ));
             }
+        }
+        self.window()
+    }
+
+    /// The message window alone: so many messages (and edits) in a while.
+    fn window(&mut self) -> Result<(), Stop> {
+        let (tx, at) = (self.tx, self.at);
+        // Anyone quiet for longer than every window can be forgotten.
+        if self.state.spam.len() > 10_000 {
+            let recent =
+                |times: &[i64], window| times.last().is_some_and(|then| at - then < window);
+            self.state.spam.retain(|_, spam| {
+                recent(&spam.messages, TEXT_WINDOW)
+                    || recent(&spam.attachments, ATTACH_WINDOW)
+                    || recent(&spam.strikes, STRIKE_WINDOW)
+            });
         }
         let spam = self.state.spam.entry(self.me.id).or_default();
         spam.messages.retain(|then| at - then < TEXT_WINDOW);
@@ -908,14 +932,11 @@ impl Work<'_, '_> {
     }
 
     /// Counts a message just posted towards slow mode and the windows.
-    fn posted(&mut self, channel: &str, attachments: usize) {
+    fn posted(&mut self, channel: &Channel, attachments: usize) {
         let at = self.at;
-        let spam = self.state.spam.entry(self.me.id).or_default();
-        spam.messages.push(at);
-        spam.attachments.extend((0..attachments).map(|_| at));
-        self.state
-            .posted
-            .insert((self.me.id, channel.to_owned()), at);
+        self.counted(attachments);
+        let slot = self.slot(channel);
+        self.state.posted.insert(slot, at);
         self.state.typed.remove(&self.request.device);
         // Slow mode never lasts longer than its maximum, so older entries can go.
         if self.state.posted.len() > 10_000 {
@@ -923,6 +944,14 @@ impl Work<'_, '_> {
                 .posted
                 .retain(|_, then| at - *then <= SLOWMODE_MAX * 1000);
         }
+    }
+
+    /// Counts a message (or an edit) towards the windows.
+    fn counted(&mut self, attachments: usize) {
+        let at = self.at;
+        let spam = self.state.spam.entry(self.me.id).or_default();
+        spam.messages.push(at);
+        spam.attachments.extend((0..attachments).map(|_| at));
     }
 
     /// Posting in a thread keeps it active and brings an archived one back;
@@ -1013,7 +1042,7 @@ impl Work<'_, '_> {
                 _ => return stop("not_found", "The message you replied to no longer exists."),
             }
         }
-        self.posted(&channel.id, attachments.len());
+        self.posted(&channel, attachments.len());
         let stored = mentions
             .as_ref()
             .map(|mentions| mentions.json().to_string());
@@ -1042,9 +1071,10 @@ impl Work<'_, '_> {
     }
 
     /// The author replaces the sealed text; new mentions count, ones
-    /// already counted never do again.
+    /// already counted never do again. Only where they may still post,
+    /// and counted in the message window as posting is.
     fn edit(&mut self) -> Result<(), Stop> {
-        let (tx, at) = (self.tx, self.at);
+        let tx = self.tx;
         let record = &self.request.record;
         let current = self.current(&record["messageId"])?;
         if current.author != self.me.id {
@@ -1057,10 +1087,16 @@ impl Work<'_, '_> {
         if poll {
             return stop("invalid", "A poll can't be edited.");
         }
-        self.me.not_timed_out(tx, at)?;
+        let Some(channel) = channel(tx, &current.channel)? else {
+            return stop("not_found", "That message no longer exists.");
+        };
+        self.may_post(&channel)?;
+        self.window()?;
         let sealed = self.sealed(&current.channel)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&current.channel, mentions.as_ref())?;
+        self.counted(0);
+        let at = self.at;
         let stored = mentions
             .as_ref()
             .map(|mentions| mentions.json().to_string());
@@ -1157,7 +1193,10 @@ impl Work<'_, '_> {
             name.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         });
+        // Taking a reaction back needs no check: one whose emoji was
+        // deleted can still go.
         let known = match custom {
+            _ if !on => true,
             Some(name) => tx
                 .prepare_cached("SELECT 1 FROM emojis WHERE name=?1")
                 .and_then(|mut s| s.exists([name]))
@@ -1276,7 +1315,7 @@ impl Work<'_, '_> {
             );
         };
         self.pace(&channel)?;
-        self.posted(&channel.id, 0);
+        self.posted(&channel, 0);
         let body = format!("\u{1f4ca} Poll: {question} (update Invid Desktop to vote)");
         tx.execute(
             "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,?2,?3,NULL,?4)",
@@ -1347,6 +1386,10 @@ impl Work<'_, '_> {
         }
         if ended {
             return stop("invalid", "This poll has ended.");
+        }
+        let locked = channel(tx, &current.channel)?.is_some_and(|c| c.kind == "thread" && c.locked);
+        if locked && !self.me.can(&current.channel, Permission::ManageText) {
+            return stop("forbidden", "This thread is locked.");
         }
         self.me.not_timed_out(tx, at)?;
         self.burst("You're voting too quickly.")?;
@@ -1572,6 +1615,8 @@ impl Work<'_, '_> {
         )?;
         self.me.not_timed_out(tx, at)?;
         let title = name_text(&record["name"], 100, "A thread name")?;
+        // Paced as a message in the channel is, slow mode included.
+        self.pace(&channel)?;
         let mut origin = None;
         if !record["messageId"].is_null() {
             let found = row(tx, &record["messageId"])?
@@ -1584,6 +1629,7 @@ impl Work<'_, '_> {
             }
             origin = Some(found.id);
         }
+        self.posted(&channel, 0);
         let id = random_id("th_", 12)?;
         tx.execute(
             "INSERT INTO channels (id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,created_at,origin_id,creator_id,active_at)
@@ -2331,6 +2377,231 @@ mod tests {
             )
             .unwrap();
         assert_eq!(left, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A plain message from `author`, with no text to unseal.
+    fn post(db: &Connection, channel: &str, author: i64) -> i64 {
+        db.execute(
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,?2,'',NULL,1)",
+            params![channel, author],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    }
+
+    fn reactions(message: &Value) -> Value {
+        message["reactions"].clone()
+    }
+
+    #[test]
+    fn a_deleted_emoji_takes_its_reactions_and_can_still_be_taken_back() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        db.execute(
+            "INSERT INTO emojis (id,name,type,size,created_at) VALUES ('em_gg','gg','image/png',1,0),('em_ok','ok','image/png',1,0)",
+            [],
+        )
+        .unwrap();
+        let first = post(&db, &lobby, 1);
+        let second = post(&db, &lobby, 1);
+        let react = |db: &mut Connection, state: &mut State, who, message, emoji: &str, on| {
+            let op = if on {
+                "reaction.add"
+            } else {
+                "reaction.remove"
+            };
+            ask(
+                db,
+                state,
+                who,
+                json!({"op":op,"messageId":message,"emoji":emoji}),
+            )
+        };
+        for (who, message, emoji) in [
+            (1, first, ":gg:"),
+            (2, first, ":gg:"),
+            (2, first, ":ok:"),
+            (3, second, ":gg:"),
+        ] {
+            react(&mut db, &mut state, who, message, emoji, true).unwrap();
+        }
+        // Taken out of the server, the emoji can't be added again but can be taken back.
+        db.execute("DELETE FROM emojis WHERE id='em_ok'", [])
+            .unwrap();
+        assert_eq!(
+            react(&mut db, &mut state, 1, first, ":ok:", true)
+                .unwrap_err()
+                .1,
+            "That is not an emoji."
+        );
+        let back = react(&mut db, &mut state, 2, first, ":ok:", false).unwrap();
+        assert_eq!(back.viewers[0].1["event"], "message.updated");
+        assert!(
+            !reactions(&back.viewers[0].1["message"])
+                .to_string()
+                .contains(":ok:")
+        );
+        // Deleting one from the panel takes every reaction made with it,
+        // and each message's viewers are told.
+        let tx = db.transaction().unwrap();
+        let request = Request {
+            actor: 0,
+            actor_name: "panel".into(),
+            panel: true,
+            record: json!({"op":"emoji.delete","id":"em_gg"}),
+            online: vec![],
+            device: String::new(),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: HashMap::new(),
+        };
+        let done = crate::admin::apply(&tx, &mut state, &request).unwrap();
+        tx.commit().unwrap();
+        let told: Vec<(String, i64)> = (done.viewers.iter())
+            .map(|(channel, record)| {
+                assert_eq!(record["event"], "message.updated");
+                assert_eq!(reactions(&record["message"]), json!([]));
+                (channel.clone(), record["message"]["id"].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(told, [(lobby.clone(), first), (lobby.clone(), second)]);
+        let left: i64 = db
+            .query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A thread of `parent` made directly, as `creator`'s.
+    fn thread_in(db: &Connection, parent: &str, id: &str) {
+        db.execute(
+            "INSERT INTO channels (id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,created_at,creator_id,active_at)
+            VALUES (?1,?1,'thread','',0,?2,64000,0,0,0,1,0)",
+            params![id, parent],
+        )
+        .unwrap();
+    }
+
+    fn code(done: Result<Done, (&'static str, String)>) -> &'static str {
+        done.map(|_| "ok").unwrap_or_else(|(code, _)| code)
+    }
+
+    #[test]
+    fn a_channel_and_its_threads_share_one_slow_mode() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        db.execute("UPDATE channels SET slowmode=30 WHERE id=?1", [&lobby])
+            .unwrap();
+        thread_in(&db, &lobby, "th_a");
+        thread_in(&db, &lobby, "th_b");
+        assert_eq!(
+            code(ask(&mut db, &mut state, 2, create("th_a", false))),
+            "ok"
+        );
+        // Another thread of the same channel, or the channel itself, waits too.
+        for place in ["th_b", lobby.as_str()] {
+            let refused = ask(&mut db, &mut state, 2, create(place, false)).unwrap_err();
+            assert_eq!(refused.0, "slow_mode", "{place}");
+        }
+        // Starting a thread is posting in the channel.
+        let start = json!({"op":"thread.create","channelId":lobby,"name":"More"});
+        assert_eq!(
+            code(ask(&mut db, &mut state, 2, start.clone())),
+            "slow_mode"
+        );
+        assert_eq!(code(ask(&mut db, &mut state, 3, start.clone())), "ok");
+        assert_eq!(code(ask(&mut db, &mut state, 3, start)), "slow_mode");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starting_threads_is_paced_as_posting() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        for n in 0..8 {
+            let start = json!({"op":"thread.create","channelId":lobby,"name":format!("T{n}")});
+            assert_eq!(code(ask(&mut db, &mut state, 2, start)), "ok", "{n}");
+        }
+        let start = json!({"op":"thread.create","channelId":lobby,"name":"One more"});
+        let refused = ask(&mut db, &mut state, 2, start).unwrap_err();
+        assert_eq!(
+            refused,
+            ("slow_down", "You're sending messages too quickly.".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_needs_what_posting_does() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        thread_in(&db, &lobby, "th_a");
+        let (here, there) = (post(&db, &lobby, 2), post(&db, "th_a", 2));
+        let edit = |id: i64| json!({"op":"text.edit","messageId":id,"sealed":{}});
+        // Over the message rate.
+        state.spam.entry(2).or_default().messages = vec![now(); 8];
+        assert_eq!(code(ask(&mut db, &mut state, 2, edit(here))), "slow_down");
+        state.spam.clear();
+        // In a locked thread.
+        db.execute("UPDATE channels SET locked=1 WHERE id='th_a'", [])
+            .unwrap();
+        assert_eq!(
+            ask(&mut db, &mut state, 2, edit(there)).unwrap_err(),
+            ("forbidden", "This thread is locked.".into())
+        );
+        // Without text.send.
+        db.execute(
+            "INSERT INTO channel_overrides (channel_id,target,allow,deny) VALUES (?1,'everyone','[]','[\"text.send\"]')",
+            [&lobby],
+        )
+        .unwrap();
+        let refused = ask(&mut db, &mut state, 2, edit(here)).unwrap_err();
+        assert_eq!(refused.0, "forbidden");
+        assert!(
+            refused.1.starts_with("You can't send messages"),
+            "{}",
+            refused.1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nobody_votes_in_a_locked_thread() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        thread_in(&db, &lobby, "th_a");
+        let made = ask(&mut db, &mut state, 1, create("th_a", false)).unwrap();
+        let id = made.reply["message"]["id"].as_i64().unwrap();
+        let vote = json!({"op":"poll.vote","messageId":id,"answers":[0]});
+        db.execute("UPDATE channels SET locked=1 WHERE id='th_a'", [])
+            .unwrap();
+        assert_eq!(
+            ask(&mut db, &mut state, 2, vote.clone()).unwrap_err(),
+            ("forbidden", "This thread is locked.".into())
+        );
+        db.execute("UPDATE channels SET locked=0 WHERE id='th_a'", [])
+            .unwrap();
+        assert_eq!(code(ask(&mut db, &mut state, 2, vote)), "ok");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anti_spam_forgets_people_who_went_quiet() {
+        let (dir, mut db, lobby) = server();
+        let mut state = State::default();
+        for id in 100..10_101 {
+            let spam = state.spam.entry(id).or_default();
+            spam.messages.push(1);
+            spam.strikes.push(1);
+        }
+        assert_eq!(
+            code(ask(&mut db, &mut state, 2, create(&lobby, false))),
+            "ok"
+        );
+        assert_eq!(state.spam.len(), 1);
+        assert!(state.spam.contains_key(&2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

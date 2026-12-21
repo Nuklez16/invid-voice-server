@@ -215,13 +215,18 @@ pub fn run(options: Options) -> Result<bool, Failure> {
     let files = options.data.join("files");
     std::fs::create_dir_all(&files)?;
     let version = db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
-    // The bundled copy is filled in when a release is built; without it the
-    // first connection fetches the keys.
-    let keys = Keys::from_jwks(BUNDLED_KEYS).unwrap_or_else(|_| Keys::none());
+    // The keys last fetched, kept in the data folder, else the bundled copy
+    // (filled in when a release is built); without either the first
+    // connection fetches them.
+    let source =
+        fetch::Source::new(options.keys).cached_in(options.data.join("invid-voice-keys.json"));
+    let keys = (source.cached())
+        .or_else(|| Keys::from_jwks(BUNDLED_KEYS).ok())
+        .unwrap_or_else(Keys::none);
     let security = Security {
         database: crate::device::Worker::start(db, version)?,
         keys: std::sync::RwLock::new(Arc::new(keys)),
-        source: Some(fetch::Source::new(options.keys)),
+        source: Some(source),
         password: std::sync::RwLock::new(password.map(Zeroizing::new)),
         adopt: true,
         banned: std::sync::RwLock::new(Arc::new(banned)),

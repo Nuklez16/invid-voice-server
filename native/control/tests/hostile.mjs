@@ -168,9 +168,38 @@ try {
   console.log(`  ${sent} malformed requests: ${answered} answered, ${ended} sessions ended; accepted only ${[...accepted].join(", ") || "none"}`);
   assert.deepEqual(counts(), kept, "malformed requests changed the server's data");
 
-  // Broken frames end only the session that sent them.
   const hex = text => Buffer.from(text).toString("hex");
   const frame = text => { const body = Buffer.from(text); const head = Buffer.alloc(4); head.writeUInt32BE(body.length); return Buffer.concat([head, body]).toString("hex"); };
+
+  // A well-formed request the server doesn't handle, or one on the wrong
+  // stream, is answered with unknown_op and the session kept. It still
+  // spends the request budget, and a record with no usable id still ends it.
+  {
+    const curious = await connect(4, "curious");
+    const unknown = await curious.ask({ op: "no.such.op" });
+    assert.equal(unknown?.ok, false, JSON.stringify(unknown));
+    assert.equal(unknown.error, "unknown_op");
+    assert.equal(typeof unknown.message, "string");
+    curious.send({ raw: frame(JSON.stringify({ op: "member.list", id: "on-text" })), stream: "text" });
+    assert.equal((await curious.next(r => r.re === "on-text"))?.error, "unknown_op");
+    curious.send({ raw: frame(JSON.stringify({ op: "text.history", channelId: lobby, id: "on-control" })) });
+    assert.equal((await curious.next(r => r.re === "on-control"))?.error, "unknown_op");
+    assert(!curious.closed, "an unknown request closed the session");
+    for (let i = 0; i < 100; i++) curious.send({ op: "no.such.op", id: `flood${i}` });
+    const flood = [];
+    for (let i = 0; i < 100; i++) flood.push(await curious.next(r => r.re === `flood${i}`));
+    assert(flood.every(r => r && r.ok === false), "every unknown request is answered");
+    assert(flood.some(r => r.error === "busy" && r.retryAfter), "unknown requests are within the request budget");
+    assert(!curious.closed, "a flood of unknown requests closed the session");
+    await sleep(3100); // the budget refills
+    assert((await curious.ask({ op: "text.history", channelId: lobby }))?.ok, "the session is still served");
+    curious.send({ op: "no.such.op", id: null });
+    for (const end = Date.now() + 5000; !curious.closed && Date.now() < end;) await sleep(50);
+    assert(curious.closed, "a record with no usable id kept its session");
+    await check();
+  }
+
+  // Broken frames end only the session that sent them.
   const broken = [
     { name: "not JSON", raw: frame("{not json") },
     { name: "a JSON list", raw: frame("[1,2,3]") },

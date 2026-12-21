@@ -326,14 +326,21 @@ impl Together {
                 session.controller = caller.user;
                 changed
             }
+            // The controller may always end it, or pass it on, so a
+            // controller who lost watch.start doesn't leave it stuck.
             "watch.stop" => {
                 let session = self.sessions.get(channel).ok_or(no_session())?;
-                control(session, caller)?;
+                controller(session, caller)?;
                 self.sessions.remove(channel);
                 changed
             }
+            "watch.handover" => {
+                let session = self.sessions.get_mut(channel).ok_or(no_session())?;
+                controller(session, caller)?;
+                Self::command(session, op, record, now_ms)
+            }
             "watch.play" | "watch.pause" | "watch.seek" | "watch.skip" | "watch.remove"
-            | "watch.move" | "watch.handover" => {
+            | "watch.move" => {
                 let session = self.sessions.get_mut(channel).ok_or(no_session())?;
                 control(session, caller)?;
                 Self::command(session, op, record, now_ms)
@@ -569,8 +576,8 @@ fn no_session() -> Refusal {
     Refusal::new("not_found", NO_SESSION)
 }
 
-/// Only the controller, while they still hold `watch.start`.
-fn control(session: &Session, caller: Caller) -> Result<(), Refusal> {
+/// Only the controller, whatever they may do now.
+fn controller(session: &Session, caller: Caller) -> Result<(), Refusal> {
     if session.controller != caller.user {
         return Err(Refusal {
             code: "forbidden",
@@ -578,6 +585,12 @@ fn control(session: &Session, caller: Caller) -> Result<(), Refusal> {
             extra: json!({"controllerId":session.controller}),
         });
     }
+    Ok(())
+}
+
+/// Only the controller, while they still hold `watch.start`.
+fn control(session: &Session, caller: Caller) -> Result<(), Refusal> {
+    controller(session, caller)?;
     if !caller.watch {
         return Err(Refusal::new("forbidden", NO_PERMISSION));
     }
@@ -861,7 +874,7 @@ mod tests {
             json!({"controllerId":ANA})
         );
         assert_eq!(session(&t).current.as_ref().unwrap().id, "w1");
-        // A controller who lost watch.start can't steer either.
+        // A controller who lost watch.start can't steer either...
         let barred = Caller {
             watch: false,
             ..who(ANA)
@@ -872,6 +885,33 @@ mod tests {
                 .code,
             "forbidden"
         );
+        // ...but can still hand control on, or end the session.
+        let mut handed = started();
+        ask(
+            &mut handed,
+            barred,
+            json!({"op":"watch.handover","userId":BEN}),
+        )
+        .unwrap();
+        assert_eq!(session(&handed).controller, BEN);
+        let mut ended = started();
+        assert!(
+            ask(&mut ended, barred, json!({"op":"watch.stop"}))
+                .unwrap()
+                .changed
+        );
+        assert!(ended.session(ROOM).is_none());
+        // Nobody else may, permission or not.
+        let mut kept = started();
+        for record in [
+            json!({"op":"watch.stop"}),
+            json!({"op":"watch.handover","userId":BEN}),
+        ] {
+            assert_eq!(
+                ask(&mut kept, who(BEN), record).unwrap_err().code,
+                "forbidden"
+            );
+        }
     }
 
     #[test]

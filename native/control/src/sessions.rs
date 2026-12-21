@@ -83,6 +83,8 @@ struct Entry {
     wrong: Vec<Instant>,
     /// Whether a channel password it gave is being checked.
     verifying: bool,
+    /// Held once more by each of its hub requests waiting on the database.
+    flight: Arc<()>,
 }
 
 impl Entry {
@@ -112,6 +114,19 @@ fn sweep_every() -> Duration {
         .and_then(|ms| ms.parse().ok())
         .map_or(SWEEP, Duration::from_millis)
 }
+/// Hub requests one session may have waiting on the database at once.
+const IN_FLIGHT: usize = 16;
+
+/// A place for one more of a session's hub requests while it waits on the
+/// database, or None when all IN_FLIGHT are taken. Dropping it frees it.
+fn hold(flight: &Arc<()>) -> Option<Arc<()>> {
+    (Arc::strong_count(flight) <= IN_FLIGHT).then(|| flight.clone())
+}
+
+fn too_many(re: &Value) -> Value {
+    json!({"re":re,"ok":false,"error":"busy","message":"Too many requests at once. Wait for some answers.","retryAfter":1})
+}
+
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// Wrong channel passwords one session may give in a window.
@@ -856,6 +871,9 @@ impl Sessions {
             }
             *tokens -= 1.0;
         }
+        let Some(held) = hold(&entry.flight) else {
+            return Some(too_many(&re));
+        };
         let request = self.request(entries, Some(id), record.clone());
         let text = record["op"]
             .as_str()
@@ -868,6 +886,7 @@ impl Sessions {
         let (owner, id) = (self.clone(), id.to_owned());
         let record_id = re.clone();
         tokio::spawn(async move {
+            let _held = held;
             let mut left = None;
             let mut rekey = None;
             let reply = match done.await {
@@ -1542,6 +1561,9 @@ impl Sessions {
             Err((code, message)) => return refuse(code, message),
         };
         let entry = entries.get(id).expect("current session");
+        let Some(held) = hold(&entry.flight) else {
+            return Some(too_many(&re));
+        };
         let request = crate::device::Moderation {
             actor: entry.user,
             actor_name: entry.name.clone(),
@@ -1557,6 +1579,7 @@ impl Sessions {
         };
         let (owner, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
+            let _held = held;
             let reply = match done.await {
                 Ok(Ok(change)) => {
                     // Text keys are remade without someone kicked or banned.
@@ -2292,6 +2315,7 @@ impl Sessions {
                 lease,
                 wrong: Vec::new(),
                 verifying: false,
+                flight: Arc::new(()),
             },
         );
         Ok(Bytes::from_owner(payload))
@@ -2692,8 +2716,29 @@ impl Sessions {
             if valid_id
                 && record["op"] == "device.register"
                 && (reserved.contains(device.as_str()) || reserved.len() < 5)
-                && let Some(done) = self.security.database.submit(request)
             {
+                let Some(done) = self.security.database.submit(request) else {
+                    // A full queue is answered, and the app may try again
+                    // before its deadline, within the request budget.
+                    let entry = entries.get_mut(id).expect("current session");
+                    let busy = json!({"re":record["id"],"ok":false,"error":"busy",
+                        "message":"The server is busy. Try again.","retryAfter":1});
+                    if matches!(entry.status.admitted(record), Some(Ok(())))
+                        && self
+                            .relay
+                            .apply(Command::Deliver {
+                                session: Some(id.to_owned()),
+                                sessions: vec![],
+                                record: busy,
+                                text: false,
+                            })
+                            .is_ok()
+                    {
+                        return;
+                    }
+                    entries.remove(id);
+                    return;
+                };
                 entries.get_mut(id).expect("current session").saving = true;
                 let owner = self.clone();
                 let id = id.to_owned();
@@ -2726,6 +2771,30 @@ impl Sessions {
             entries.remove(id);
             return;
         }
+        // A well-formed request this server doesn't handle, or on the wrong
+        // stream, is answered and the connection kept; it still spends the
+        // request budget. One without a usable id still ends it below.
+        if event["event"] == "record"
+            && entry.member.is_some()
+            && event["record"]["op"].is_string()
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let text = event["text"] == true;
+            let re = &event["record"]["id"];
+            let reply = match admitted {
+                Ok(()) => json!({"re":re,"ok":false,"error":"unknown_op",
+                    "message":"This server doesn't know that request."}),
+                Err(busy) => busy,
+            };
+            let told = match text {
+                true => self.tell_text(id, reply),
+                false => self.tell(id, reply),
+            };
+            if !told {
+                self.drop_entry(&mut entries, id, true);
+            }
+            return;
+        }
         match event["event"].as_str() {
             Some("joined") if !entry.joined => {
                 // The 1.0 client enumerates these protocol 2 lists before proof.
@@ -2756,5 +2825,28 @@ impl Sessions {
         // The connection ended or broke the protocol. Its place in a
         // channel is kept for a while in case it dropped.
         self.drop_entry(&mut entries, id, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_has_at_most_sixteen_hub_requests_waiting() {
+        let flight = Arc::new(());
+        let mut held: Vec<_> = (0..IN_FLIGHT).map(|_| hold(&flight).unwrap()).collect();
+        assert_eq!(IN_FLIGHT, 16);
+        assert!(hold(&flight).is_none());
+        let refused = too_many(&json!(7));
+        assert_eq!(
+            (refused["re"].clone(), refused["error"].clone()),
+            (json!(7), json!("busy"))
+        );
+        assert_eq!(refused["retryAfter"], 1);
+        // An answer frees its place.
+        held.pop();
+        let again = hold(&flight);
+        assert!(again.is_some() && hold(&flight).is_none());
     }
 }

@@ -285,7 +285,7 @@ fn role_permissions(
     value: &Value,
     current: &[String],
 ) -> Result<Vec<String>, Refused> {
-    let keys = strings(value, "Permissions", 19)?;
+    let keys = strings(value, "Permissions", crate::permissions::PERMISSIONS)?;
     for key in &keys {
         let Ok(permission) = serde_json::from_value::<Permission>(json!(key)) else {
             return Err(("invalid", format!("{key} is not a permission.")));
@@ -1021,7 +1021,7 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1041,6 +1041,71 @@ mod tests {
         // Length is counted as the applications count it.
         assert!(name(&"\u{1f600}".repeat(20)).is_ok());
         assert!(name(&"\u{1f600}".repeat(21)).is_err());
+    }
+
+    /// Every permission key, checked against the enum so none is missed.
+    pub(crate) fn every_permission() -> Vec<String> {
+        let keys: Vec<String> = [
+            "channel.view",
+            "voice.connect",
+            "voice.speak",
+            "voice.screenshare",
+            "text.send",
+            "text.attach",
+            "text.react",
+            "text.mentionEveryone",
+            "text.manage",
+            "text.bypassSlowmode",
+            "thread.create",
+            "poll.create",
+            "watch.start",
+            "channel.manage",
+            "member.poke",
+            "member.kick",
+            "member.move",
+            "member.mute",
+            "member.ban",
+            "role.manage",
+            "server.manage",
+        ]
+        .map(String::from)
+        .into();
+        let parsed: Vec<Permission> = (keys.iter())
+            .map(|key| serde_json::from_value(json!(key)).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), crate::permissions::PERMISSIONS);
+        for (n, permission) in parsed.iter().enumerate() {
+            assert_eq!(*permission as usize, n, "{}", keys[n]);
+        }
+        keys
+    }
+
+    #[test]
+    fn a_role_can_hold_every_permission() {
+        let actor = Actor {
+            name: "ana",
+            admin: true,
+            highest: u32::MAX,
+            server: crate::permissions::Grants::all(),
+        };
+        let every = every_permission();
+        assert_eq!(role_permissions(&actor, &json!(every), &[]).unwrap(), every);
+        let mut more = every.clone();
+        more.push("text.send".into());
+        let refused = role_permissions(&actor, &json!(more), &[]).unwrap_err();
+        assert_eq!(
+            refused,
+            (
+                "invalid",
+                format!("Permissions can name at most {}.", every.len())
+            )
+        );
+        assert_eq!(
+            role_permissions(&actor, &json!("text.send"), &[])
+                .unwrap_err()
+                .1,
+            "Permissions must be a list."
+        );
     }
 
     #[test]
