@@ -7,7 +7,7 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne '
     $env:GITHUB_REF -notin $expectedRef -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong guest' }
 $zipPath = (Resolve-Path $Zip).Path
 $previous = if ($Feed) { '1.0.0' } else { '0.5.4' }
-$target = if ($Feed) { '1.5.0' } else { '1.0.0' }
+$target = if ($Feed) { '1.5.1' } else { '1.0.0' }
 $feedArgument = if ($Feed) { ' "' + (Resolve-Path $Feed).Path + '"' } else { '' }
 $hostsFile = "$env:windir\System32\drivers\etc\hosts"
 $original = [IO.File]::ReadAllBytes($hostsFile)

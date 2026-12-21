@@ -93,7 +93,7 @@ $fingerprint = (Get-FileHash -LiteralPath $cert).Hash
 
 # Arm a failure after the candidate starts, in a separate copy; the tested ZIP stays intact.
 Expand-Archive -LiteralPath $CandidateZip -DestinationPath $root
-$fault = Join-Path $root 'invid-voice-server-1.5.0-win-x64\install.ps1'
+$fault = Join-Path $root 'invid-voice-server-1.5.1-win-x64\install.ps1'
 $source = [IO.File]::ReadAllText($fault)
 $mark = '  # The mode, for Setup, and an entry in Installed apps.'
 if ([regex]::Matches($source, [regex]::Escape($mark)).Count -ne 1) { throw 'Installer fault point changed.' }
@@ -123,13 +123,13 @@ if ($Feed) {
 } else {
   $clean = Join-Path $root 'clean'
   Expand-Archive -LiteralPath $CandidateZip -DestinationPath $clean
-  $script = Join-Path $clean 'invid-voice-server-1.5.0-win-x64\install.ps1'
+  $script = Join-Path $clean 'invid-voice-server-1.5.1-win-x64\install.ps1'
   if ((Invoke-Installer $script '' 'native') -ne 0) {
     Get-Content -LiteralPath (Join-Path $root 'native.err') | Write-Output
     throw 'Native installer failed.'
   }
 }
-Assert-Running '1.5.0'
+Assert-Running '1.5.1'
 Assert-Data
 if ((Test-Path -LiteralPath (Join-Path $program 'node.exe')) -or (Test-Path -LiteralPath (Join-Path $program 'app')) -or
     (Get-NetFirewallRule -DisplayName $oldRules -ErrorAction SilentlyContinue)) { throw 'The bridge runtime or firewall rules remain installed.' }
@@ -160,13 +160,13 @@ foreach ($snapshot in $snapshots) {
 }
 if ($Mode -eq 'Service') {
   Restart-Service -Name $service
-  Assert-Running '1.5.0'
+  Assert-Running '1.5.1'
   Assert-Data
 } else {
   foreach ($targetMode in @('service', 'tray')) {
     & (Join-Path $program 'invid-voice.exe') service mode $targetMode
     if ($LASTEXITCODE -ne 0) { throw "Switch to $targetMode failed." }
-    Assert-Running '1.5.0' $targetMode
+    Assert-Running '1.5.1' $targetMode
     Assert-Data
   }
 }
@@ -179,11 +179,11 @@ function Invoke-Setup {
 }
 $null = New-Item -Path "$program.new" -ItemType Directory
 if ((Invoke-Setup) -ne 1) { throw 'Silent setup did not report a staging conflict.' }
-Assert-Running '1.5.0'
+Assert-Running '1.5.1'
 Assert-Data
 [IO.Directory]::Delete("$program.new")
 if ((Invoke-Setup) -ne 0) { throw 'Silent setup could not reinstall the native package.' }
-Assert-Running '1.5.0'
+Assert-Running '1.5.1'
 Assert-Data
 Write-Output 'Silent setup reported the staging conflict and reinstalled the native package.'
 Write-Output "Native upgrade, private snapshots and recovery passed in $Mode mode."
