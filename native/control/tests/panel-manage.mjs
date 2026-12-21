@@ -195,6 +195,7 @@ try {
   assert(panelChannels.filter(c => c.id !== room.id).every(c => c.hasPassword === false));
   assert(!JSON.stringify(panelChannels).includes("scrypt"));
   assert.deepEqual(panelChannels.map(({audioMode, hasPassword, ...channel}) => channel), store.channels());
+  assert.equal((await good("PATCH", `/channels/${room.id}`, { password: "new tactics" })).channel.hasPassword, true);
   assert.equal((await good("PATCH", `/channels/${room.id}`, { password: null })).channel.hasPassword, false);
   assert.deepEqual((await good("GET", "/channels")).limits, { description: 2000, userLimit: 99 });
   const categories = await good("GET", "/categories");
@@ -302,10 +303,17 @@ try {
   assert.deepEqual(sixth.told, { event: "too_many_devices", max: 5, message: why });
   assert.deepEqual([sixth.reply.ok, sixth.reply.error], [false, "too_many_devices"]);
   for (const client of many) client.process.kill();
-  const audit = (await good("GET", "/audit")).entries.map(e => `${e.actor}|${e.action}`);
-  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete"]) {
+  const entries = (await good("GET", "/audit")).entries;
+  const audit = entries.map(e => `${e.actor}|${e.action}`);
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
   }
+  // Names rather than numbers, and a channel password said to change but never shown.
+  const details = entries.map(e => `${e.action}|${e.detail}`);
+  for (const entry of ["member.unban|ben", "member.move|ben out of voice", "channel.update|Tactics: password set", "channel.update|Tactics: password removed"]) {
+    assert(details.includes(entry), `no audit entry ${entry}: ${details.join(" ")}`);
+  }
+  assert(!details.some(entry => entry.includes("tactics")), details.join(" "));
   child.kill("SIGTERM");
   assert.equal((await once(child, "exit"))[0], 0);
   console.log("The web panel managed channels, roles and people on a live server");

@@ -1,5 +1,7 @@
 # Voice Server migration ledger
 
+A historical record of the move from the 1.0.0 Node server to the native server, written from 13 to 20 December 2026 while 1.1.0 was built. Statements about what was not yet done describe that time; where one is now plainly wrong it has been corrected. For the server as it is now see the [README](../README.md), the [operating guide](operating.md) and [protocol.md](protocol.md).
+
 The full 1.1.0 checklist for both repositories, with status, is in the desktop repository: `docs/release-1.1.0-checklist.md` on `develop`.
 
 See the [1.0.0 bridge and 1.1.0 native upgrade path](bridge.md).
@@ -95,6 +97,8 @@ Each SCHEMA entry and user_version increment share one transaction. Preserve the
 | 9 | categories, channels, channels_category |
 | 10 | categories, members |
 | 11 | members |
+| 12 | polls, polls_open, poll_answers, poll_votes, roles (everyone gets `poll.create`) |
+| 13 | roles (everyone gets `watch.start`) |
 
 Before any real upgrade, validate signed input and installation ownership, stop writers, create a consistent database and files backup including certificates, settings, credentials and installation mode. Verify integrity, stage code, migrate a copy, then test identity, encrypted reads, authorisation and service health before switching. Keep writes gated until committed. Restore both code and data on failure before accepting writes. After writes, isolate and reconcile with explicit operator recovery. No automated rollback has been verified.
 
@@ -128,7 +132,7 @@ Deferred hosting work is tracked in #24 and platform work in #22.
 
 Run cargo test --locked --workspace from native with Node 24 available. The comparison uses the original Access class directly. For each of 11 channel keys, cover both initial values, 64 combinations of everyone and two role allow/deny masks, and three assignment sets including deleted roles and Admin. Eight server keys add 48 cases. Compare hierarchy, server, child, parent and repeated cache lookups. All 4,272 cases matched on Debian 13.
 
-The Rust evaluator rejects unknown permission names, wildcard grants outside Admin, duplicate overrides, invalid thread parents and server keys in channel overrides. Corrupt snapshots require operator investigation. Legacy aliases apply only to role grants. This is a member-scoped snapshot with a cache limited to known channels. Rebuild before allowing further access after policy changes. Session, ban, mute, timeout, device, encryption and subscription checks still belong to the live path. The evaluator is not wired into forwarding. Concurrent revocation tests remain open.
+The Rust evaluator rejects unknown permission names, wildcard grants outside Admin, duplicate overrides, invalid thread parents and server keys in channel overrides. Corrupt snapshots require operator investigation. Legacy aliases apply only to role grants. This is a member-scoped snapshot with a cache limited to known channels. Rebuild before allowing further access after policy changes. Session, ban, mute, timeout, device, encryption and subscription checks still belong to the live path. The running server now makes its permission checks with this evaluator. Concurrent revocation tests remain open.
 
 During staged registration the server sends the existing `overrides` events for visible channels with stored overrides, before acknowledging the device. The voice fixture checks that ordinary members receive only visible rules and an administrator also sees the hidden channel’s rules. The desktop protected text fixture verifies the recipient list on a child thread.
 
@@ -136,7 +140,7 @@ During staged registration the server sends the existing `overrides` events for 
 
 The control library accepts a trusted JWKS document and checks compact EdDSA tokens using AWS-LC. The server must retain a single Passes owner through key refreshes. The replay cache rejects new logins at capacity without evicting valid entries. The test uses test/helpers.ts to issue ephemeral tokens and exercises signed substitution, issuer, audience, expiry, skew, identity, duplicate consumption, capacity and clock rollback.
 
-This component has no live HTTP integration or key refresh task. Preserve the bundled key fallback, one-hour refresh, throttled unknown-key fetch and the existing check order in clientServer.ts when connecting it. Malformed or ambiguous key sets, non-integer timestamps and inverted validity intervals fail closed. Replay state is process-local. Clock rollback after a forward jump can temporarily deny legitimate logins. No change to the website or signing contract is required.
+This is now live: `control/src/fetch.rs` refetches the keys once they are an hour old, and at most once a minute for a key id it does not hold, and keeps the last set in `invid-voice-keys.json` in the data folder for use after a restart. Preserve the bundled key fallback, one-hour refresh, throttled unknown-key fetch and the existing check order in clientServer.ts when connecting it. Malformed or ambiguous key sets, non-integer timestamps and inverted validity intervals fail closed. Replay state is process-local. Clock rollback after a forward jump can temporarily deny legitimate logins. No change to the website or signing contract is required.
 
 ## Packaged server baseline
 

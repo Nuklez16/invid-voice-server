@@ -880,7 +880,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
                   <td class="muted">{ban.reason || "None given"}</td>
                   <td class="muted">{ban.bannedBy}</td>
                   <td class="muted">{when(ban.createdAt)}</td>
-                  <td class="table__actions"><button class="button button--sm" disabled={busy} onClick={() => void act(() => api(`/bans/${ban.memberId}`, { method: "DELETE" }))}>Unban</button></td>
+                  <td class="table__actions"><button class="button button--sm" disabled={busy} onClick={() => { if (confirm(`Unban ${ban.username}? They can connect again.`)) void act(() => api(`/bans/${ban.memberId}`, { method: "DELETE" })); }}>Unban</button></td>
                 </tr>
               ))}
             </tbody>
@@ -1000,7 +1000,7 @@ function EmojiTab({ onSignedOut }: TabProps) {
                   <td><img class="emoji-preview" src={`/api/emojis/${emoji.id}`} alt={`:${emoji.name}:`} width="32" height="32" /></td>
                   <td><code>:{emoji.name}:</code></td>
                   <td class="muted">{Math.ceil(emoji.size / 1024)} KB</td>
-                  <td class="table__actions"><button class="button button--sm is-danger" disabled={busy} onClick={() => void act(() => api(`/emojis/${emoji.id}`, { method: "DELETE" }))}>Remove</button></td>
+                  <td class="table__actions"><button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Remove :${emoji.name}:? Its reactions on messages go too.`)) void act(() => api(`/emojis/${emoji.id}`, { method: "DELETE" })); }}>Remove</button></td>
                 </tr>
               ))}
             </tbody>
@@ -1041,7 +1041,7 @@ function KeysTab({ onSignedOut }: TabProps) {
                   <td>{key.label || "No label"}</td>
                   <td class="muted">{when(key.createdAt)}</td>
                   <td class="muted">{key.usedAt ? `${key.usedBy}, ${when(key.usedAt)}` : "Not yet"}</td>
-                  <td class="table__actions">{!key.usedAt && <button class="button button--sm is-danger" disabled={busy} onClick={() => void act(() => api(`/keys/${key.id}`, { method: "DELETE" }))}>Revoke</button>}</td>
+                  <td class="table__actions">{!key.usedAt && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Revoke the key ${key.label ? `for ${key.label}` : "with no label"}? It can no longer be used.`)) void act(() => api(`/keys/${key.id}`, { method: "DELETE" })); }}>Revoke</button>}</td>
                 </tr>
               ))}
             </tbody>

@@ -11,6 +11,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -144,6 +145,9 @@ pub async fn get(url: &str, limit: usize) -> Result<Vec<u8>, Failure> {
 /// Where Invid's public keys come from, and when they were last asked for.
 pub struct Source {
     origin: String,
+    /// Where the last keys fetched from the web are kept, for a start when
+    /// the origin can't be reached.
+    cache: Option<PathBuf>,
     /// When loading was last tried, and when it last worked.
     times: Mutex<(Option<Instant>, Option<Instant>)>,
     loading: tokio::sync::Mutex<()>,
@@ -153,8 +157,65 @@ impl Source {
     pub fn new(origin: Option<String>) -> Self {
         Self {
             origin: origin.unwrap_or_else(|| DEFAULT_KEYS_URL.to_owned()),
+            cache: None,
             times: Mutex::default(),
             loading: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Keeps the keys of each successful fetch from the web in `file`.
+    pub fn cached_in(mut self, file: PathBuf) -> Self {
+        self.cache = Some(file);
+        self
+    }
+
+    fn remote(&self) -> bool {
+        self.origin.starts_with("http://") || self.origin.starts_with("https://")
+    }
+
+    /// The keys an earlier fetch from this same origin kept, if any.
+    pub fn cached(&self) -> Option<Keys> {
+        let file = self.cache.as_ref().filter(|_| self.remote())?;
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        if kept["origin"] != self.origin.as_str() {
+            return None;
+        }
+        Keys::from_jwks(kept["jwks"].to_string().as_bytes()).ok()
+    }
+
+    /// The keys to start with, before any fetch: those bundled in the
+    /// program and those kept, so a newer key from either is known; the
+    /// bundled one wins on the same key ID.
+    pub fn starting(&self, bundled: &[u8]) -> Keys {
+        [Keys::from_jwks(bundled).ok(), self.cached()]
+            .into_iter()
+            .flatten()
+            .reduce(Keys::and)
+            .unwrap_or_else(Keys::none)
+    }
+
+    /// Written whole and renamed into place, readable by the service alone.
+    fn keep(&self, document: &[u8]) {
+        let Some(file) = self.cache.as_ref().filter(|_| self.remote()) else {
+            return;
+        };
+        let Ok(jwks) = serde_json::from_slice::<serde_json::Value>(document) else {
+            return;
+        };
+        let record = serde_json::json!({"origin":self.origin,"jwks":jwks}).to_string();
+        let new = file.with_extension("new");
+        let _ = std::fs::remove_file(&new);
+        let kept = crate::certificate::write_private(&new, record)
+            .and_then(|()| std::fs::rename(&new, file));
+        if let Err(problem) = kept {
+            let _ = std::fs::remove_file(&new);
+            log::warn(
+                "identity",
+                format!(
+                    "Could not keep Invid's voice keys in {}: {problem}",
+                    file.display()
+                ),
+            );
         }
     }
 
@@ -170,16 +231,18 @@ impl Source {
     pub async fn load(&self) -> Option<Keys> {
         let _one = self.loading.lock().await;
         self.times.lock().expect("key times").0 = Some(Instant::now());
-        let remote = self.origin.starts_with("http://") || self.origin.starts_with("https://");
-        let document = match remote {
+        let document = match self.remote() {
             true => get(&self.origin, 256 * 1024).await,
             false => tokio::fs::read(&self.origin).await.map_err(Into::into),
         };
-        let keys =
-            document.and_then(|data| Keys::from_jwks(&data).map_err(|_| "no usable keys".into()));
+        let keys = document.and_then(|data| match Keys::from_jwks(&data) {
+            Ok(keys) => Ok((keys, data)),
+            Err(_) => Err("no usable keys".into()),
+        });
         match keys {
-            Ok(keys) => {
+            Ok((keys, data)) => {
                 self.times.lock().expect("key times").1 = Some(Instant::now());
+                self.keep(&data);
                 Some(keys)
             }
             Err(problem) => {
@@ -191,5 +254,99 @@ impl Source {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A pass whose header names `kid`, enough for `Keys::knows`.
+    fn naming(kid: &str) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        format!(
+            "{}.e30.sig",
+            URL_SAFE_NO_PAD.encode(format!("{{\"kid\":\"{kid}\"}}"))
+        )
+    }
+
+    fn jwks(kid: &str) -> String {
+        format!(
+            r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"{kid}","x":"{}"}}]}}"#,
+            "A".repeat(43)
+        )
+    }
+
+    #[tokio::test]
+    async fn fetched_keys_are_kept_for_a_start_without_the_origin() {
+        let dir =
+            std::env::temp_dir().join(format!("invid-keys-{}", crate::store::token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("invid-voice-keys.json");
+        // Serves one key set, then the next, then is gone.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys.json", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            for kid in ["k1", "k2"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    asked.push(byte[0]);
+                }
+                let body = jwks(kid);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let source = || Source::new(Some(url.clone())).cached_in(file.clone());
+        assert!(source().cached().is_none());
+        let first = source();
+        assert!(first.load().await.unwrap().knows(&naming("k1")));
+        assert!(source().cached().unwrap().knows(&naming("k1")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A later fetch replaces them.
+        assert!(first.load().await.unwrap().knows(&naming("k2")));
+        served.await.unwrap();
+        let kept = source().cached().unwrap();
+        assert!(kept.knows(&naming("k2")) && !kept.knows(&naming("k1")));
+        // With the origin unreachable, what was kept is still there.
+        let restarted = source();
+        assert!(restarted.load().await.is_none());
+        assert!(restarted.cached().unwrap().knows(&naming("k2")));
+        // At start both the bundled keys and the kept ones are known, so an
+        // upgrade bundling a newer key needs no fetch to accept it.
+        let starting = restarted.starting(jwks("k9").as_bytes());
+        assert!(starting.knows(&naming("k9")) && starting.knows(&naming("k2")));
+        assert!(!starting.knows(&naming("k1")));
+        assert!(restarted.starting(b"").knows(&naming("k2")));
+        assert!(!dir.join("invid-voice-keys.new").exists());
+        // Kept keys are only for the origin they came from, and never for a file.
+        let other =
+            Source::new(Some("https://example.invalid/keys.json".into())).cached_in(file.clone());
+        assert!(other.cached().is_none());
+        let local = dir.join("local.json");
+        std::fs::write(&local, jwks("k3")).unwrap();
+        let from_file = Source::new(Some(local.display().to_string())).cached_in(file.clone());
+        assert!(from_file.load().await.unwrap().knows(&naming("k3")));
+        assert!(from_file.cached().is_none());
+        assert!(!from_file.starting(b"").knows(&naming("k3")));
+        assert!(
+            from_file
+                .starting(jwks("k9").as_bytes())
+                .knows(&naming("k9"))
+        );
+        assert!(source().cached().unwrap().knows(&naming("k2")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

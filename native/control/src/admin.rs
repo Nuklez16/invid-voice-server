@@ -127,10 +127,10 @@ pub(super) fn emojis(tx: &Transaction<'_>) -> Result<Vec<Value>, Box<dyn std::er
 /// A list of distinct strings, as the 1.0.0 server reads one.
 pub(super) fn strings(value: &Value, what: &str, max: usize) -> Result<Vec<String>, Refused> {
     let invalid = || ("invalid", format!("{what} must be a list."));
-    let list = value
-        .as_array()
-        .filter(|l| l.len() <= max)
-        .ok_or_else(invalid)?;
+    let list = value.as_array().ok_or_else(invalid)?;
+    if list.len() > max {
+        return Err(("invalid", format!("{what} can name at most {max}.")));
+    }
     let mut found = Vec::new();
     for item in list {
         let text = item.as_str().ok_or_else(invalid)?;
@@ -407,7 +407,7 @@ fn overrides(
         .ok_or_else(missing)?;
     let list = |field: &str, what: &str| match &record[field] {
         Value::Null => Ok(Vec::new()),
-        value => strings(value, what, 11),
+        value => strings(value, what, crate::permissions::CHANNEL_PERMISSIONS),
     };
     let allow = list("allow", "Allowed permissions")?;
     let deny = list("deny", "Denied permissions")?;
@@ -638,6 +638,29 @@ pub(super) fn apply(
                 let name = name.ok_or(("not_found", "That emoji no longer exists.".to_owned()))?;
                 tx.execute("DELETE FROM emojis WHERE id=?1", [id])
                     .map_err(failed)?;
+                // Its reactions go with it. Whoever sees the latest hundred
+                // messages it was on is told; older ones are right whenever
+                // history is next loaded, so one delete can't flood anyone.
+                let reacted = format!(":{name}:");
+                let touched = tx
+                    .prepare(
+                        "SELECT DISTINCT m.id,m.channel_id FROM reactions r JOIN messages m ON m.id=r.message_id
+                        WHERE r.emoji=?1 ORDER BY m.id DESC LIMIT 100",
+                    )
+                    .and_then(|mut s| {
+                        s.query_map([&reacted], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .collect::<rusqlite::Result<Vec<(i64, String)>>>()
+                    })
+                    .map_err(failed)?;
+                tx.execute("DELETE FROM reactions WHERE emoji=?1", [&reacted])
+                    .map_err(failed)?;
+                for (message, channel) in touched.into_iter().rev() {
+                    let updated = crate::messages::message(tx, message)?;
+                    out.viewers.push((
+                        channel,
+                        json!({"event":"message.updated","message":updated}),
+                    ));
+                }
                 out.remove.push(id.to_owned());
                 audit(tx, &actor, "emoji.delete", &format!(":{name}:"))?;
                 out.everyone
@@ -697,6 +720,16 @@ pub(super) fn apply(
             let target = record["userId"]
                 .as_u64()
                 .and_then(|id| i64::try_from(id).ok());
+            // The name they were banned under, for the audit log.
+            let name: Option<String> = match target {
+                Some(id) => tx
+                    .query_row("SELECT username FROM bans WHERE member_id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(failed)?,
+                None => None,
+            };
             let lifted = match target {
                 Some(id) => tx
                     .execute("DELETE FROM bans WHERE member_id=?1", [id])
@@ -706,7 +739,10 @@ pub(super) fn apply(
             let Some(target) = target.filter(|_| lifted > 0) else {
                 return Err(("not_found", "That person is not banned.".into()));
             };
-            audit(tx, &actor, "member.unban", &target.to_string())?;
+            let who = name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| target.to_string());
+            audit(tx, &actor, "member.unban", &who)?;
             // Back in the member list, and their devices can be trusted again.
             out.everyone.extend(known(tx, target)?);
             let devices = crate::device::bundles(tx).map_err(failed)?;
@@ -886,4 +922,67 @@ pub(super) fn apply(
         out.states.insert(user, snapshot(tx, id).map_err(failed)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_override_can_name_every_channel_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "invid-overrides-{}",
+            crate::store::token(8).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut db = crate::store::open(&dir.join("voice.db")).unwrap();
+        let lobby: String = db
+            .query_row("SELECT id FROM channels WHERE name='Lobby'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        let actor = Actor {
+            name: "ana",
+            admin: true,
+            highest: u32::MAX,
+            server: crate::permissions::Grants::all(),
+        };
+        let every = crate::structure::tests::every_permission();
+        let channel = &every[..crate::permissions::CHANNEL_PERMISSIONS];
+        assert_eq!(channel.last().unwrap(), "watch.start");
+        let set = |allow: &[String], deny: &[String]| {
+            let record = json!({"channelId":lobby,"target":"everyone","allow":allow,"deny":deny});
+            overrides(&tx, &actor, &record, &mut Applied::default())
+        };
+        set(channel, &[]).unwrap();
+        set(&[], channel).unwrap();
+        let (_, deny): (String, String) = tx
+            .query_row(
+                "SELECT allow,deny FROM channel_overrides WHERE channel_id=?1",
+                [&lobby],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&deny).unwrap(), channel);
+        // One more than there are is refused for its length, saying so.
+        let mut more = channel.to_vec();
+        more.push("text.send".into());
+        assert_eq!(
+            set(&more, &[]).unwrap_err().1,
+            format!("Allowed permissions can name at most {}.", channel.len())
+        );
+        // A server key is still refused by name.
+        let mut server = channel[1..].to_vec();
+        server.push("channel.manage".into());
+        assert_eq!(
+            set(&server, &[]).unwrap_err(),
+            (
+                "invalid",
+                "channel.manage can't be set per channel.".to_owned()
+            )
+        );
+        drop(tx);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

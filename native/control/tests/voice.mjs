@@ -829,7 +829,11 @@ try {
     const log = all.filter(entry => /\|member\.(mute|unmute|move|timeout|kick|ban)\|/.test(entry));
     assert.deepEqual(all.filter(entry => entry.includes("|thread.delete|")), ["ana|thread.delete|Loose"]);
     assert.deepEqual(all.filter(entry => entry.includes("|message.delete|")), [`ana|message.delete|ben in ${studio.id}`]);
-    assert.deepEqual(log, ["anti-spam|member.timeout|ivy: 5 minutes", "ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio",
+    assert.deepEqual(all.filter(entry => /\|message\.(pin|unpin)\|/.test(entry)), [`ana|message.pin|ben in ${studio.id}`, `ana|message.unpin|ben in ${studio.id}`]);
+    // A starter renaming their own thread is not logged; a moderator locking it is.
+    assert.deepEqual(all.filter(entry => entry.includes("|thread.update|")), ["ana|thread.update|Plans for June: archived, locked"]);
+    assert.deepEqual(all.filter(entry => entry.includes("|channel.reorder|")), [`ana|channel.reorder|Raid night, ${lobby.name}`]);
+    assert.deepEqual(log, ["anti-spam|member.timeout|ivy: 5 minutes", "ana|member.mute|ben", "ana|member.unmute|ben", "ana|member.move|ben to Studio", "ana|member.move|ben out of voice",
       "ana|member.timeout|ben: 5 minutes", "ana|member.kick|cal: round is over", "ana|member.ban|ben: spam"]);
     assert.equal(saved.prepare("SELECT count(*) AS n FROM bans WHERE member_id=2").get().n, 1);
     saved.close();

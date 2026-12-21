@@ -484,7 +484,7 @@ impl Moderation {
                     ("member.timeout", format!("{name}: {minutes} minutes"))
                 })
             }
-            Action::Move(None) => None,
+            Action::Move(None) => Some(("member.move", format!("{name} out of voice"))),
             Action::Move(Some(id)) => {
                 channel = tx
                     .query_row("SELECT name FROM channels WHERE id=?1", [id], |r| r.get(0))

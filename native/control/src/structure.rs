@@ -285,7 +285,7 @@ fn role_permissions(
     value: &Value,
     current: &[String],
 ) -> Result<Vec<String>, Refused> {
-    let keys = strings(value, "Permissions", 19)?;
+    let keys = strings(value, "Permissions", crate::permissions::PERMISSIONS)?;
     for key in &keys {
         let Ok(permission) = serde_json::from_value::<Permission>(json!(key)) else {
             return Err(("invalid", format!("{key} is not a permission.")));
@@ -817,9 +817,10 @@ fn channel_op(
                 set_audio_mode(tx, id, &current.kind, value)?;
             }
             // People already inside stay when a password is added or changed.
+            let had_password = has_password(tx, id)?;
             let locked = match record.get("password") {
                 Some(value) => set_password(tx, id, &current.kind, current.default, value)?,
-                None => has_password(tx, id)?,
+                None => had_password,
             };
             if locked && default {
                 return Err((
@@ -839,12 +840,14 @@ fn channel_op(
                     .map_err(failed)?;
             }
             let channel = channel_json(tx, id)?;
-            audit(
-                tx,
-                actor,
-                "channel.update",
-                channel["name"].as_str().unwrap_or(""),
-            )?;
+            let name = channel["name"].as_str().unwrap_or("");
+            // Says the password changed, never what it is.
+            let detail = match (record.get("password").is_some(), had_password, locked) {
+                (true, _, true) => format!("{name}: password set"),
+                (true, true, false) => format!("{name}: password removed"),
+                _ => name.to_owned(),
+            };
+            audit(tx, actor, "channel.update", &detail)?;
             out.reply.insert("channel".into(), channel);
         }
         "channel.delete" => {
@@ -915,13 +918,18 @@ fn channel_op(
                 .iter()
                 .map(String::as_str)
                 .filter(|id| !ids.contains(id));
-            for (position, id) in named.chain(rest).enumerate() {
+            for (position, id) in named.clone().chain(rest).enumerate() {
                 tx.execute(
                     "UPDATE channels SET position=?1 WHERE id=?2",
                     params![position as i64, id],
                 )
                 .map_err(failed)?;
             }
+            let mut names = Vec::new();
+            for id in named {
+                names.push(channel(tx, &Value::from(id))?.name);
+            }
+            audit(tx, actor, "channel.reorder", &names.join(", "))?;
         }
         "category.create" => {
             if count(tx, "SELECT count(*) FROM categories")? >= CATEGORIES_MAX {
@@ -1021,7 +1029,7 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1041,6 +1049,71 @@ mod tests {
         // Length is counted as the applications count it.
         assert!(name(&"\u{1f600}".repeat(20)).is_ok());
         assert!(name(&"\u{1f600}".repeat(21)).is_err());
+    }
+
+    /// Every permission key, checked against the enum so none is missed.
+    pub(crate) fn every_permission() -> Vec<String> {
+        let keys: Vec<String> = [
+            "channel.view",
+            "voice.connect",
+            "voice.speak",
+            "voice.screenshare",
+            "text.send",
+            "text.attach",
+            "text.react",
+            "text.mentionEveryone",
+            "text.manage",
+            "text.bypassSlowmode",
+            "thread.create",
+            "poll.create",
+            "watch.start",
+            "channel.manage",
+            "member.poke",
+            "member.kick",
+            "member.move",
+            "member.mute",
+            "member.ban",
+            "role.manage",
+            "server.manage",
+        ]
+        .map(String::from)
+        .into();
+        let parsed: Vec<Permission> = (keys.iter())
+            .map(|key| serde_json::from_value(json!(key)).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), crate::permissions::PERMISSIONS);
+        for (n, permission) in parsed.iter().enumerate() {
+            assert_eq!(*permission as usize, n, "{}", keys[n]);
+        }
+        keys
+    }
+
+    #[test]
+    fn a_role_can_hold_every_permission() {
+        let actor = Actor {
+            name: "ana",
+            admin: true,
+            highest: u32::MAX,
+            server: crate::permissions::Grants::all(),
+        };
+        let every = every_permission();
+        assert_eq!(role_permissions(&actor, &json!(every), &[]).unwrap(), every);
+        let mut more = every.clone();
+        more.push("text.send".into());
+        let refused = role_permissions(&actor, &json!(more), &[]).unwrap_err();
+        assert_eq!(
+            refused,
+            (
+                "invalid",
+                format!("Permissions can name at most {}.", every.len())
+            )
+        );
+        assert_eq!(
+            role_permissions(&actor, &json!("text.send"), &[])
+                .unwrap_err()
+                .1,
+            "Permissions must be a list."
+        );
     }
 
     #[test]

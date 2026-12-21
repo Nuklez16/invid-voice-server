@@ -385,8 +385,12 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
     }
     if let Some(value) = given("panelPassword") {
         let password = text(value);
-        if !(10..=128).contains(&password.encode_utf16().count()) {
+        let length = password.encode_utf16().count();
+        if length < 10 {
             return Err("The panel password must be at least 10 characters.".into());
+        }
+        if length > 128 {
+            return Err("The panel password can be up to 128 characters.".into());
         }
         let stored = crate::password::hash(&password, true)
             .map_err(|_| "The password could not be saved.")?;
@@ -712,6 +716,10 @@ mod tests {
             (
                 json!({"panelPassword":"short"}),
                 "The panel password must be at least 10 characters.",
+            ),
+            (
+                json!({"panelPassword":"x".repeat(129)}),
+                "The panel password can be up to 128 characters.",
             ),
             (
                 json!({"spamMessages":1001}),

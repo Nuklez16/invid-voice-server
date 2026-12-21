@@ -2,7 +2,7 @@
 
 ## What runs
 
-One server process. It keeps `invid-relay` running as a child process, serves the app on one TLS port and the web panel on another. On Linux systemd runs it as the unit `invid-voice`; on Windows it runs as a service or from the tray (see [Windows: service or tray](#windows-service-or-tray)).
+One program, `invid-voice`, with the relay built in. It serves the app on one TLS port and the web panel on another. On Linux systemd runs it as the unit `invid-voice`; on Windows it runs as a service or from the tray (see [Windows: service or tray](#windows-service-or-tray)).
 
 | | Linux | Windows |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ One server process. It keeps `invid-relay` running as a child process, serves th
 | Logs | `journalctl -u invid-voice` | `C:\ProgramData\InvidVoice\logs` |
 | Command | `invid-voice` | `invid-voice.cmd` in the program folder |
 
-Back up the entire data folder including voice.db, files, configuration and certificates. Upgrade the server and the relay binary together. Server 0.5.0 speaks protocol 2 only and needs Invid Desktop 0.6.0 or later.
+Back up the entire data folder including voice.db, files, configuration and certificates. The folder also holds `invid-voice-keys.json`, the Invid.au sign-in keys last fetched, so people can still sign in after a restart while Invid.au can't be reached; the server writes it again by itself, so losing it does no harm. Server 0.5.0 speaks protocol 2 only and needs Invid Desktop 0.6.0 or later.
 
 Messages, attachments and channel files are encrypted end to end by the apps, so `voice.db` and `files/` hold ciphertext, public keys and wrapped keys, not anything readable (messages from before encryption excepted). The database runs with `secure_delete`, so deleted messages, keys and secrets are overwritten rather than left in free space in the file. The panel's setup code and the first privilege key are removed from it once setup is done (the key is shown on the Overview until it is used or the server restarts) or once any privilege key is redeemed. The panel password is an scrypt hash (N=2^17); older hashes keep working.
 
@@ -53,7 +53,7 @@ Forgot the panel password: run `invid-voice reset-panel-password` on the server,
 
 If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to the app's port, the QUIC relay and the panel (when it is on HTTPS) without a restart and without disconnecting anyone.
 
-The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au) use Node's defaults.
+The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au, updates) use TLS 1.2 or 1.3 and trust the certificate authorities built into the program, not the operating system's.
 
 Forward TCP and UDP on the same app port (default 9987). HTTPS handles bootstrap and files. Control, text and media require UDP. A successful HTTPS probe alone does not prove UDP connectivity.
 
@@ -107,12 +107,12 @@ Both modes use the same data folder, `C:\ProgramData\InvidVoice`, so switching k
 
 ### Automatic updates
 
-From 0.5.2 the server updates itself. Every 6 hours, and 15 minutes after the machine starts, a privileged check reads `https://updates.invid.au/voice-server/latest.json`:
+From 0.5.2 the server updates itself. Every 6 hours, and 15 minutes after the machine starts, a privileged check reads `https://updates.invid.au/voice-server/stable-v1.json` (servers before 1.1.0 read `latest.json`):
 
 - On Linux, the systemd timer `invid-voice-update.timer` starts `invid-voice-update.service`, which runs `invid-voice update run` as root.
 - On Windows, the scheduled task `\Invid Voice Server\Update` runs `update.ps1` from the program folder as SYSTEM.
 
-The feed is signed with an Ed25519 key whose public half is built into the server (`src/updater.ts`). The check refuses a feed whose signature doesn't match, a version that isn't newer than the one running, and a package that isn't under `voice-server/<version>/`. It downloads the package for this platform, checks its size and SHA-256 against the signed feed, unpacks it and checks the `VERSION` inside. Only then does it run that package's own installer, as you would by hand (below). The installer stops the server, swaps the program files, starts the new version, and puts the old one back if the new one doesn't answer. Everyone connected drops for a moment while it restarts.
+The feed is signed with an Ed25519 key whose public half is built into the server (`KEY` in `native/control/src/update.rs`). The check refuses a feed whose signature doesn't match, a version that isn't newer than the one running, and a package that isn't under `voice-server/<version>/`. It downloads the package for this platform, checks its size and SHA-256 against the signed feed, unpacks it and checks the `VERSION` inside. Only then does it run that package's own installer, as you would by hand (below). The installer stops the server, swaps the program files, starts the new version, and puts the old one back if the new one doesn't answer. Everyone connected drops for a moment while it restarts.
 
 | | Linux | Windows |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ Servers before 0.5.2 don't update themselves: install 0.5.2 by hand once.
 
 ### By hand
 
-Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its Node runtime starts and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` (`program.new` in a chosen folder) and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and program rules for `node.exe` and `invid-relay.exe`; the shortcut, sign-in entry, firewall rules, the tray's service rights, the panel's switch task and the update task only warn if they fail. The update task is made once and kept by later installs, because replacing it would stop an update that is running it. To remove: `sudo /opt/invid-voice/uninstall.sh` (which also removes the update timer and units), or on Windows **Installed apps** or `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks, the update task among them), the firewall rules, the program files (and a chosen folder's container once it is empty) and the Installed apps entry. Add `--purge` (`-Purge` on Windows) to delete the data too.
+Run the new package's installer; it replaces the program files and keeps the data, and on Windows keeps the mode and the tray's account unless you pass `-Mode` or `-User`. On Windows it first checks that it runs in 64-bit PowerShell, that the package is complete, that its `invid-voice.exe` runs and may replace the installed version, that the data folder passes its checks, and that `-User` names a real account, and only then stops the server. The new files are staged in `Invid Voice Server.new` (`program.new` in a chosen folder) and the old ones kept as `Invid Voice Server.old` until the new server answers; if anything fails after the stop, the old files go back and the server runs again as a service (whatever mode it had), and the installer says why. The firewall gets port rules and a program rule for `invid-voice.exe` (rules an older install made for `node.exe` and `invid-relay.exe` are removed); the shortcut, sign-in entry, firewall rules, the tray's service rights, the panel's switch task and the update task only warn if they fail. The update task is made once and kept by later installs, because replacing it would stop an update that is running it. To remove: `sudo /opt/invid-voice/uninstall.sh` (which also removes the update timer and units), or on Windows **Installed apps** or `uninstall.ps1` in the program folder, which removes the service, the tray (its sign-in entry, Start menu shortcut and scheduled tasks, the update task among them), the firewall rules, the program files (and a chosen folder's container once it is empty) and the Installed apps entry. Add `--purge` (`-Purge` on Windows) to delete the data too.
 
 ## Capacity
 
