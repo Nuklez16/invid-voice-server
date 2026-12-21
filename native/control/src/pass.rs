@@ -68,6 +68,14 @@ impl Keys {
         }
     }
 
+    /// Both sets, this one's key kept where both have the same ID.
+    pub fn and(mut self, other: Keys) -> Self {
+        for (kid, key) in other.0 {
+            self.0.entry(kid).or_insert(key);
+        }
+        self
+    }
+
     /// Reject ambiguous key IDs. Leave the previous key set in use on error.
     pub fn from_jwks(data: &[u8]) -> Result<Self, Refusal> {
         #[derive(Deserialize)]
@@ -200,5 +208,26 @@ impl Passes {
                 .avatar
                 .filter(|v| v.starts_with("https://") && v.encode_utf16().count() <= 512),
         })
+    }
+}
+
+#[cfg(test)]
+mod keys_tests {
+    use super::Keys;
+
+    fn set(keys: &[(&str, u8)]) -> Keys {
+        Keys(
+            keys.iter()
+                .map(|(kid, b)| ((*kid).to_owned(), [*b; 32]))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn joined_sets_keep_the_first_ones_key_for_a_shared_id() {
+        let both = set(&[("new", 1), ("same", 1)]).and(set(&[("old", 2), ("same", 2)]));
+        assert_eq!(both.0.len(), 3);
+        assert_eq!(both.0["same"], [1; 32]);
+        assert_eq!((both.0["new"], both.0["old"]), ([1; 32], [2; 32]));
     }
 }

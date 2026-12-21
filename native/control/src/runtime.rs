@@ -4,7 +4,6 @@ use crate::{
     certificate::{self, Certificate},
     discovery::{self, Info},
     fetch, log,
-    pass::Keys,
     sessions::{Security, Sessions},
     store,
 };
@@ -215,14 +214,12 @@ pub fn run(options: Options) -> Result<bool, Failure> {
     let files = options.data.join("files");
     std::fs::create_dir_all(&files)?;
     let version = db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
-    // The keys last fetched, kept in the data folder, else the bundled copy
-    // (filled in when a release is built); without either the first
-    // connection fetches them.
+    // Both the bundled copy (filled in when a release is built) and the keys
+    // last fetched, kept in the data folder, until the first fetch replaces
+    // them; without either the first connection fetches them.
     let source =
         fetch::Source::new(options.keys).cached_in(options.data.join("invid-voice-keys.json"));
-    let keys = (source.cached())
-        .or_else(|| Keys::from_jwks(BUNDLED_KEYS).ok())
-        .unwrap_or_else(Keys::none);
+    let keys = source.starting(BUNDLED_KEYS);
     let security = Security {
         database: crate::device::Worker::start(db, version)?,
         keys: std::sync::RwLock::new(Arc::new(keys)),

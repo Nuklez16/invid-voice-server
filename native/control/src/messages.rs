@@ -902,7 +902,7 @@ impl Work<'_, '_> {
         self.window()
     }
 
-    /// The message window alone: so many messages (and edits) in a while.
+    /// The message window alone: so many messages (and new threads) in a while.
     fn window(&mut self) -> Result<(), Stop> {
         let (tx, at) = (self.tx, self.at);
         // Anyone quiet for longer than every window can be forgotten.
@@ -946,7 +946,7 @@ impl Work<'_, '_> {
         }
     }
 
-    /// Counts a message (or an edit) towards the windows.
+    /// Counts a message (or a new thread) towards the windows.
     fn counted(&mut self, attachments: usize) {
         let at = self.at;
         let spam = self.state.spam.entry(self.me.id).or_default();
@@ -1071,8 +1071,9 @@ impl Work<'_, '_> {
     }
 
     /// The author replaces the sealed text; new mentions count, ones
-    /// already counted never do again. Only where they may still post,
-    /// and counted in the message window as posting is.
+    /// already counted never do again. Only where they may still post;
+    /// not counted in the message window, so fixing typos is never a
+    /// strike: the request budget is its only rate limit.
     fn edit(&mut self) -> Result<(), Stop> {
         let tx = self.tx;
         let record = &self.request.record;
@@ -1091,11 +1092,9 @@ impl Work<'_, '_> {
             return stop("not_found", "That message no longer exists.");
         };
         self.may_post(&channel)?;
-        self.window()?;
         let sealed = self.sealed(&current.channel)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&current.channel, mentions.as_ref())?;
-        self.counted(0);
         let at = self.at;
         let stored = mentions
             .as_ref()
@@ -1618,8 +1617,10 @@ impl Work<'_, '_> {
         )?;
         self.me.not_timed_out(tx, at)?;
         let title = name_text(&record["name"], 100, "A thread name")?;
-        // Paced as a message in the channel is, slow mode included.
-        self.pace(&channel)?;
+        // Counted in the message window, so threads can't be started in a
+        // flood; slow mode is left to the thread's messages, which share
+        // the parent's slot.
+        self.window()?;
         let mut origin = None;
         if !record["messageId"].is_null() {
             let found = row(tx, &record["messageId"])?
@@ -1632,7 +1633,7 @@ impl Work<'_, '_> {
             }
             origin = Some(found.id);
         }
-        self.posted(&channel, 0);
+        self.counted(0);
         let id = random_id("th_", 12)?;
         tx.execute(
             "INSERT INTO channels (id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,created_at,origin_id,creator_id,active_at)
@@ -2528,21 +2529,26 @@ mod tests {
             let refused = ask(&mut db, &mut state, 2, create(place, false)).unwrap_err();
             assert_eq!(refused.0, "slow_mode", "{place}");
         }
-        // Starting a thread is posting in the channel.
+        // Starting a thread is neither held back by slow mode nor stamps it:
+        // the first message in the new thread can follow at once, and still
+        // uses the parent's one slot.
         let start = json!({"op":"thread.create","channelId":lobby,"name":"More"});
-        assert_eq!(
-            code(ask(&mut db, &mut state, 2, start.clone())),
-            "slow_mode"
-        );
-        assert_eq!(code(ask(&mut db, &mut state, 3, start.clone())), "ok");
-        assert_eq!(code(ask(&mut db, &mut state, 3, start)), "slow_mode");
+        assert_eq!(code(ask(&mut db, &mut state, 2, start.clone())), "ok");
+        let made = ask(&mut db, &mut state, 3, start).unwrap();
+        let new = made.reply["thread"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(code(ask(&mut db, &mut state, 3, create(&new, false))), "ok");
+        let refused = ask(&mut db, &mut state, 3, create(&lobby, false)).unwrap_err();
+        assert_eq!(refused.0, "slow_mode");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn starting_threads_is_paced_as_posting() {
+    fn starting_threads_counts_in_the_message_window() {
         let (dir, mut db, lobby) = server();
         let mut state = State::default();
+        // Slow mode doesn't apply to starting threads, the message window does.
+        db.execute("UPDATE channels SET slowmode=30 WHERE id=?1", [&lobby])
+            .unwrap();
         for n in 0..8 {
             let start = json!({"op":"thread.create","channelId":lobby,"name":format!("T{n}")});
             assert_eq!(code(ask(&mut db, &mut state, 2, start)), "ok", "{n}");
@@ -2563,9 +2569,15 @@ mod tests {
         thread_in(&db, &lobby, "th_a");
         let (here, there) = (post(&db, &lobby, 2), post(&db, "th_a", 2));
         let edit = |id: i64| json!({"op":"text.edit","messageId":id,"sealed":{}});
-        // Over the message rate.
+        // Not held back by a full message window, never counted in it and
+        // never a strike: fixing typos is no flood. (These get as far as
+        // the sealed text, which the test doesn't make.)
         state.spam.entry(2).or_default().messages = vec![now(); 8];
-        assert_eq!(code(ask(&mut db, &mut state, 2, edit(here))), "slow_down");
+        for _ in 0..4 {
+            assert_eq!(code(ask(&mut db, &mut state, 2, edit(here))), "invalid");
+        }
+        assert_eq!(state.spam[&2].messages.len(), 8);
+        assert!(state.spam[&2].strikes.is_empty());
         state.spam.clear();
         // In a locked thread.
         db.execute("UPDATE channels SET locked=1 WHERE id='th_a'", [])

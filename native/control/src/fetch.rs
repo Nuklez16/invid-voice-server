@@ -183,6 +183,17 @@ impl Source {
         Keys::from_jwks(kept["jwks"].to_string().as_bytes()).ok()
     }
 
+    /// The keys to start with, before any fetch: those bundled in the
+    /// program and those kept, so a newer key from either is known; the
+    /// bundled one wins on the same key ID.
+    pub fn starting(&self, bundled: &[u8]) -> Keys {
+        [Keys::from_jwks(bundled).ok(), self.cached()]
+            .into_iter()
+            .flatten()
+            .reduce(Keys::and)
+            .unwrap_or_else(Keys::none)
+    }
+
     /// Written whole and renamed into place, readable by the service alone.
     fn keep(&self, document: &[u8]) {
         let Some(file) = self.cache.as_ref().filter(|_| self.remote()) else {
@@ -313,6 +324,12 @@ mod tests {
         let restarted = source();
         assert!(restarted.load().await.is_none());
         assert!(restarted.cached().unwrap().knows(&naming("k2")));
+        // At start both the bundled keys and the kept ones are known, so an
+        // upgrade bundling a newer key needs no fetch to accept it.
+        let starting = restarted.starting(jwks("k9").as_bytes());
+        assert!(starting.knows(&naming("k9")) && starting.knows(&naming("k2")));
+        assert!(!starting.knows(&naming("k1")));
+        assert!(restarted.starting(b"").knows(&naming("k2")));
         assert!(!dir.join("invid-voice-keys.new").exists());
         // Kept keys are only for the origin they came from, and never for a file.
         let other =
@@ -323,6 +340,12 @@ mod tests {
         let from_file = Source::new(Some(local.display().to_string())).cached_in(file.clone());
         assert!(from_file.load().await.unwrap().knows(&naming("k3")));
         assert!(from_file.cached().is_none());
+        assert!(!from_file.starting(b"").knows(&naming("k3")));
+        assert!(
+            from_file
+                .starting(jwks("k9").as_bytes())
+                .knows(&naming("k9"))
+        );
         assert!(source().cached().unwrap().knows(&naming("k2")));
         std::fs::remove_dir_all(dir).unwrap();
     }

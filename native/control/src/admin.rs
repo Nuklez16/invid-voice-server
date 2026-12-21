@@ -638,12 +638,14 @@ pub(super) fn apply(
                 let name = name.ok_or(("not_found", "That emoji no longer exists.".to_owned()))?;
                 tx.execute("DELETE FROM emojis WHERE id=?1", [id])
                     .map_err(failed)?;
-                // Its reactions go with it, and whoever sees them is told.
+                // Its reactions go with it. Whoever sees the latest hundred
+                // messages it was on is told; older ones are right whenever
+                // history is next loaded, so one delete can't flood anyone.
                 let reacted = format!(":{name}:");
                 let touched = tx
                     .prepare(
                         "SELECT DISTINCT m.id,m.channel_id FROM reactions r JOIN messages m ON m.id=r.message_id
-                        WHERE r.emoji=?1 ORDER BY m.id",
+                        WHERE r.emoji=?1 ORDER BY m.id DESC LIMIT 100",
                     )
                     .and_then(|mut s| {
                         s.query_map([&reacted], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -652,7 +654,7 @@ pub(super) fn apply(
                     .map_err(failed)?;
                 tx.execute("DELETE FROM reactions WHERE emoji=?1", [&reacted])
                     .map_err(failed)?;
-                for (message, channel) in touched {
+                for (message, channel) in touched.into_iter().rev() {
                     let updated = crate::messages::message(tx, message)?;
                     out.viewers.push((
                         channel,
