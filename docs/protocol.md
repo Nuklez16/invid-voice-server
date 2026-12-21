@@ -44,8 +44,9 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `channel.password` | A voice channel's `hasPassword`, the `password` field of `channel.create`, `channel.update` and `channel.join`, and the `password_required` and `wrong_password` errors |
 | `poll.create` | Polls: the `poll.create`, `poll.vote` and `poll.end` requests, a message's `poll`, and the `poll.create` permission |
 | `watch` | Watch together: the `watch.*` requests, the `watch.state` and `watch.notice` events, and the `watch.start` permission |
+| `watch.stop` | The `watch.stop` request, which ends a watch together session for everyone |
 
-The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, and watch together 1.4.0 or later. Apps should check `share.viewers`, `channel.password`, `poll.create` and `watch` by name: an empty or missing list means a server without them.
+The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, and `watch.stop` a later server than 1.4.0. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch` and `watch.stop` by name: an empty or missing list means a server without them.
 
 ## Live connection
 
@@ -124,6 +125,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `watch.move` | `itemId`, `index` | | The controller. Moves a queued item (`not_found` if not queued) to `index` in the queue, clamped to it; `index` must be a whole number (`invalid`). Sends `watch.state` |
 | `watch.handover` | `userId` | | The controller. Hands control to a viewer; anyone else is `invalid`. Sends `watch.state` |
 | `watch.take` | | | `watch.start` in the channel and `member.mute`. You become the controller, joining the viewers if you were not one. Sends `watch.state` |
+| `watch.stop` | | | The controller. Ends the session for everyone at once: nothing plays, the queue is gone, and nobody is a viewer. With no session, `not_found`. Sends `watch.state` with `session: null`. Feature `watch.stop` |
 | `share.watch` | `userId`, `watching` (boolean) | | Anyone in the same voice channel as `userId`; otherwise `not_found`, which an app ignores. Watching yourself is `invalid`. Starts or stops counting you as watching their screen share; repeating it changes nothing. The server does not know who is sharing: stop watching when a share ends. Leaving or changing channel, or disconnecting, stops it too. Sends `share.viewers`. Feature `share.viewers` |
 | `channel.leave` | | | Anyone |
 | `voice.state` | `muted`, `deafened`, `away?`, `awayMessage?` (up to 80 characters) | | Anyone; not counted as activity |

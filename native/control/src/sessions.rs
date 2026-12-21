@@ -2544,6 +2544,7 @@ impl Sessions {
                         | "watch.move"
                         | "watch.handover"
                         | "watch.take"
+                        | "watch.stop"
                         | "voice.package"
                         | "voice.welcome"
                         | "voice.confirm"
