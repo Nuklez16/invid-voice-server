@@ -201,6 +201,21 @@ try {
   assert.equal((await ben.ask({ op: "watch.leave" })).ok, true);
   assert.equal((await state(ben)).session, null);
 
+  // The controller stops it for everyone at once; nobody else may.
+  assert.equal((await ben.ask({ op: "watch.stop" })).error, "not_found");
+  assert.equal((await ben.ask({ op: "watch.add", url: youtube("M7lc1UVf-VE") })).ok, true);
+  assert.equal((await ben.ask({ op: "watch.add", url: youtube("aqz-KE-bpKQ") })).ok, true);
+  await state(ben, r => r.session?.queue.length === 1);
+  const again = await enter(cy, lobby.id);
+  assert.equal(again.session.controllerId, 2);
+  assert.equal((await cy.ask({ op: "watch.join" })).ok, true);
+  await state(ben, r => r.session?.viewers.length === 2);
+  const notYours = await cy.ask({ op: "watch.stop" });
+  assert.deepEqual([notYours.error, notYours.controllerId], ["forbidden", 2]);
+  assert.equal((await ben.ask({ op: "watch.stop" })).ok, true);
+  for (const client of [ben, cy]) assert.equal((await state(client, r => r.session === null)).session, null);
+  assert.equal((await cy.ask({ op: "channel.leave" })).ok, true);
+
   // In the studio, where watch.start is denied, nobody may start one.
   const studioState = await enter(ben, studio.id);
   assert.equal(studioState.session, null);

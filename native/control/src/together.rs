@@ -326,6 +326,12 @@ impl Together {
                 session.controller = caller.user;
                 changed
             }
+            "watch.stop" => {
+                let session = self.sessions.get(channel).ok_or(no_session())?;
+                control(session, caller)?;
+                self.sessions.remove(channel);
+                changed
+            }
             "watch.play" | "watch.pause" | "watch.seek" | "watch.skip" | "watch.remove"
             | "watch.move" | "watch.handover" => {
                 let session = self.sessions.get_mut(channel).ok_or(no_session())?;
@@ -1250,6 +1256,35 @@ mod tests {
         assert_eq!(done.notice.unwrap()["kind"], "started");
         assert_eq!(session(&t).controller, BEN);
         assert_eq!(session(&t).current.as_ref().unwrap().id, "w2");
+    }
+
+    #[test]
+    fn the_controller_stopping_ends_the_session_for_everyone() {
+        let mut t = started();
+        ask(&mut t, who(ANA), json!({"op":"watch.add","url":video(2)})).unwrap();
+        // Only the controller, and the others learn who that is.
+        let refused = ask(&mut t, who(BEN), json!({"op":"watch.stop"})).unwrap_err();
+        assert_eq!(refused.code, "forbidden");
+        assert_eq!(refused.extra, json!({"controllerId":ANA}));
+        assert!(t.session(ROOM).is_some());
+        assert!(
+            ask(&mut t, who(ANA), json!({"op":"watch.stop"}))
+                .unwrap()
+                .changed
+        );
+        assert!(t.session(ROOM).is_none());
+        assert_eq!(t.state(ROOM, 1)["session"], Value::Null);
+        // With nothing on there is nothing to stop.
+        assert_eq!(
+            ask(&mut t, who(ANA), json!({"op":"watch.stop"}))
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        // Anyone allowed may start afresh.
+        let done = ask(&mut t, who(BEN), json!({"op":"watch.add","url":video(5)})).unwrap();
+        assert_eq!(done.notice.unwrap()["kind"], "started");
+        assert_eq!(session(&t).controller, BEN);
     }
 
     #[test]
