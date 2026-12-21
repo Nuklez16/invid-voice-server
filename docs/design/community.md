@@ -23,6 +23,8 @@ Everything stays end-to-end encrypted. Where the server needs to know something 
 | `text.manage` | channel | Delete others' messages, pin and unpin, manage threads |
 | `text.bypassSlowmode` | channel | Not limited by slow mode |
 | `thread.create` | channel | Start threads |
+| `poll.create` | channel | Post polls. Everyone has it by default |
+| `watch.start` | channel | Start Watch together in the voice channel and control it. Everyone has it by default |
 | `channel.manage` | server | Create, edit, reorder and delete channels, edit channel permissions, set slow mode |
 | `member.poke` | server | Poke people (a pop-up with a sound and an optional sealed note). No rank rule |
 | `member.kick`, `member.move`, `member.mute`, `member.ban` | server | As today; `member.mute` also covers time-outs |

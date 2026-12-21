@@ -712,11 +712,25 @@ impl Panel {
                 let id = key["/keys/".len()..].to_owned();
                 let removed = self
                     .with(move |db| {
-                        db.execute(
-                            "DELETE FROM privilege_keys WHERE id=?1 AND used_at IS NULL",
-                            [id],
-                        )
-                        .map_err(broken)
+                        let label: Option<String> = db
+                            .query_row(
+                                "SELECT COALESCE(label,'') FROM privilege_keys WHERE id=?1 AND used_at IS NULL",
+                                [&id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(broken)?;
+                        let removed = db
+                            .execute(
+                                "DELETE FROM privilege_keys WHERE id=?1 AND used_at IS NULL",
+                                [&id],
+                            )
+                            .map_err(broken)?;
+                        if removed > 0 {
+                            let label = label.unwrap_or_default();
+                            store::audit(db, ACTOR, "key.revoke", &label).map_err(broken)?;
+                        }
+                        Ok(removed)
                     })
                     .await?;
                 if removed == 0 {

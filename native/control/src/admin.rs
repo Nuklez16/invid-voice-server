@@ -718,6 +718,16 @@ pub(super) fn apply(
             let target = record["userId"]
                 .as_u64()
                 .and_then(|id| i64::try_from(id).ok());
+            // The name they were banned under, for the audit log.
+            let name: Option<String> = match target {
+                Some(id) => tx
+                    .query_row("SELECT username FROM bans WHERE member_id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(failed)?,
+                None => None,
+            };
             let lifted = match target {
                 Some(id) => tx
                     .execute("DELETE FROM bans WHERE member_id=?1", [id])
@@ -727,7 +737,10 @@ pub(super) fn apply(
             let Some(target) = target.filter(|_| lifted > 0) else {
                 return Err(("not_found", "That person is not banned.".into()));
             };
-            audit(tx, &actor, "member.unban", &target.to_string())?;
+            let who = name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| target.to_string());
+            audit(tx, &actor, "member.unban", &who)?;
             // Back in the member list, and their devices can be trusted again.
             out.everyone.extend(known(tx, target)?);
             let devices = crate::device::bundles(tx).map_err(failed)?;

@@ -109,6 +109,7 @@ try {
   assert(!JSON.stringify(keys).includes(made.key));
   assert.equal((await api("DELETE", `/keys/${made.id}`)).ok, true);
   refused(await api("DELETE", `/keys/${made.id}`), 404, "not_found", "That key was already used or removed.");
+  assert.deepEqual((await api("GET", "/audit")).entries.filter(e => e.action === "key.revoke").map(e => [e.actor, e.detail]), [["panel", "ops"]]);
   refused(await api("GET", "/nothing"), 404, "not_found", "Not found.");
 
   // What the panel did is in the audit log, passwords left out, and the log has the start-up lines.

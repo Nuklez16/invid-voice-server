@@ -4,7 +4,7 @@ The [release workflow](../.github/workflows/release.yml) builds one Linux archiv
 
 ## Develop checks
 
-1. Synchronize `package.json`, the npm lock's root entries, both Rust manifests and both workspace package versions in `native/Cargo.lock`. Check the regular CI results for the exact candidate commit.
+1. Synchronize `package.json`, the npm lock's root entries, both Rust manifests and both workspace package versions in `native/Cargo.lock`. Change `$target` in `test/windows-signed-update.ps1` to the new version too: the signed Windows rehearsal expects it. Check the regular CI results for the exact candidate commit.
 2. Run `gh workflow run release.yml --ref develop` and wait for **Release packages** to succeed. Record its run ID as `build_run`.
 3. Run `gh workflow run release.yml --ref develop -f candidate_run="$build_run"`. This installs the published 1.0.0 bridge, provokes a native installation failure and checks recovery, then upgrades with the unchanged candidate archive. It exercises systemd on Debian 12 and 13, Service mode on Windows Server 2022 and 2025, and Tray mode on Server 2025. Require every result before proposing a merge.
 4. To rerun the bridge rehearsal independently of the native packages, dispatch on `develop` with `recheck_bridge=true`. The workflow uses the published 1.0.0 assets and their pinned checksums.

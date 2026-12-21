@@ -1482,6 +1482,9 @@ impl Work<'_, '_> {
             )
         }
         .map_err(failed)?;
+        let detail = format!("{} in {}", current.username, current.channel);
+        let action = if on { "message.pin" } else { "message.unpin" };
+        self.log(self.me.name, action, &detail)?;
         self.tell(
             &current.channel,
             json!({"event":"message.updated","message":message(tx, current.id)?}),
@@ -1703,6 +1706,26 @@ impl Work<'_, '_> {
                 params![truthy(locked), found.id],
             )
             .map_err(failed)?;
+        }
+        // A moderator changing someone else's thread goes in the audit log.
+        if found.creator != Some(self.me.id) {
+            let mut changed = Vec::new();
+            if let Some(name) = given("name") {
+                let name = name_text(name, 100, "A thread name")?;
+                changed.push(format!("renamed to {name}"));
+            }
+            for (field, on, off) in [
+                ("archived", "archived", "unarchived"),
+                ("locked", "locked", "unlocked"),
+            ] {
+                if let Some(value) = given(field) {
+                    changed.push((if truthy(value) { on } else { off }).to_owned());
+                }
+            }
+            if !changed.is_empty() {
+                let detail = format!("{}: {}", found.name, changed.join(", "));
+                self.log(self.me.name, "thread.update", &detail)?;
+            }
         }
         let updated = self.thread_changed(&found.id)?;
         if given("name").is_some() {

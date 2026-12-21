@@ -6,7 +6,7 @@ Protocol **2** requires a coordinated upgrade. See [Native communications](nativ
 
 HTTPS and QUIC use the same port number (default 9987) over TCP and UDP respectively.
 
-The TLS is 1.3 only, with one key exchange group, the hybrid post-quantum `X25519MLKEM768`, and two cipher suites, `TLS_AES_256_GCM_SHA384` preferred over `TLS_CHACHA20_POLY1305_SHA256` (the server's order wins). A client offering TLS 1.2, only classical groups such as plain X25519, or neither suite is refused at the handshake; there is no fallback. The panel uses the same policy when it serves HTTPS. The policy lives in `src/tlsPolicy.ts`.
+The TLS is 1.3 only, with one key exchange group, the hybrid post-quantum `X25519MLKEM768`, and two cipher suites, `TLS_AES_256_GCM_SHA384` preferred over `TLS_CHACHA20_POLY1305_SHA256` (the server's order wins). A client offering TLS 1.2, only classical groups such as plain X25519, or neither suite is refused at the handshake; there is no fallback. The panel uses the same policy when it serves HTTPS. The policy lives in `acceptor` in `native/control/src/discovery.rs`, and for QUIC in `server_config` in `native/src/lib.rs`.
 
 The desktop checks the HTTPS certificate before pinning the same certificate for QUIC.
 
@@ -182,7 +182,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 
 **Names.** Channel, thread, category and role names lose control characters (tab, line breaks, DEL and U+0080 to U+009F included) and invisible characters (U+200B to U+200F, U+202A to U+202E, U+2060 to U+2069, U+FEFF; a zero-width joiner inside an emoji sequence stays) before they are trimmed and their length checked. Topics lose the same invisible characters. Descriptions keep line breaks.
 
-Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `voice_offline`, `slow_down`, `slow_mode`, `timed_out`, `too_many_devices`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `server_error`, `busy`, `password_required`, `wrong_password`. `password_required` and `wrong_password` are a voice channel's password on `channel.join`. `full` means something has reached its limit: the server (on `POST /api/session`), a voice channel (on `channel.join`), or a count such as pins, reactions, devices, categories or file storage.
+Error codes: `forbidden`, `not_found`, `invalid`, `invalid_key`, `slow_down`, `slow_mode`, `timed_out`, `too_many_devices`, `too_large`, `full`, `files_off`, `signed_out`, `stale`, `unknown_op`, `busy`, `unavailable`, `password_required`, `wrong_password`. `unavailable` means the server could not save the change; nothing was done and the request can be sent again. `password_required` and `wrong_password` are a voice channel's password on `channel.join`. `full` means something has reached its limit: the server (on `POST /api/session`), a voice channel (on `channel.join`), or a count such as pins, reactions, devices, categories or file storage.
 
 `info` is `{ id, username, admin, channelId, connectedMs, idleMs, ping, stats, devices }` (`connectedMs` since their first connection, `idleMs` since the last activity on any of them, the rest from the device in voice, else the most recently active). `ping` is the server's measured round trip to that app in milliseconds (null until measured). `idleMs` is the time since the person last did anything or spoke. `stats` is what that person's app last sent in `stats.report` plus `at`, or null when they are not in a channel: rates are bytes a second, losses are percentages, and none of it is measured by the server.
 
