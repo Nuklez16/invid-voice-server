@@ -46,7 +46,7 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `watch` | Watch together: the `watch.*` requests, the `watch.state` and `watch.notice` events, and the `watch.start` permission |
 | `watch.stop` | The `watch.stop` request, which ends a watch together session for everyone |
 
-The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, and `watch.stop` a later server than 1.4.0. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch` and `watch.stop` by name: an empty or missing list means a server without them.
+The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, and `watch.stop` 1.5.0 or later. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch` and `watch.stop` by name: an empty or missing list means a server without them.
 
 ## Live connection
 

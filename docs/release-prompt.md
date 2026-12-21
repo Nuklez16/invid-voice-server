@@ -1,4 +1,4 @@
-# Release checklist for Invid Voice Server 1.4.0
+# Release checklist for Invid Voice Server 1.5.0
 
 The [release workflow](../.github/workflows/release.yml) builds one Linux archive, one Windows archive and the Windows setup executable. Its `packages` artifact includes `SHA256SUMS` for all three and `BUILD_COMMIT` for their source. The pinned toolchain builds Linux on Ubuntu 22.04 for Debian 12 and 13. The release machine uses the existing R2 credentials and Ed25519 private key in the protected release environment. The Actions workflow reads the source and packages and runs isolated checks.
 
@@ -31,7 +31,7 @@ The [release workflow](../.github/workflows/release.yml) builds one Linux archiv
 
 ## Approved promotion
 
-1. Check that the approved `v1.4.0` tag points to the same `BUILD_COMMIT`. Supply the signed envelope from the successful rehearsal and the approved release notes. The publisher can update a matching incomplete GitHub draft and refuses any differing assets. It verifies the public package bytes before making `stable-v1.json` serve the new release.
+1. Check that the approved `v1.5.0` tag points to the same `BUILD_COMMIT`. Supply the signed envelope from the successful rehearsal and the approved release notes. The publisher can update a matching incomplete GitHub draft and refuses any differing assets. It verifies the public package bytes before making `stable-v1.json` serve the new release.
 
    ```sh
    node packaging/publish.ts --artifacts "$artifacts" --signed "$fixture" --github --notes "$notes" --preflight
