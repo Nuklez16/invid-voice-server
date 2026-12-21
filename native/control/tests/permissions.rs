@@ -25,7 +25,7 @@ fn matches_legacy_access() {
         String::from_utf8_lossy(&output.stderr)
     );
     let lines = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(lines.lines().count(), (12 * 64 + 8) * 2 * 3);
+    assert_eq!(lines.lines().count(), (13 * 64 + 8) * 2 * 3);
     for line in lines.lines() {
         let c: Case = serde_json::from_str(line).unwrap();
         let mut a = Access::new(

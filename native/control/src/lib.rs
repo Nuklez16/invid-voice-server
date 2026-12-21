@@ -65,6 +65,7 @@ mod status;
 pub mod store;
 mod structure;
 mod texts;
+pub mod together;
 mod transfer;
 pub mod update;
 pub mod updater;

@@ -93,6 +93,11 @@ pub(crate) struct Voice {
     pub password: Option<String>,
     /// For the reason given when someone can no longer be in it.
     pub name: String,
+    /// May start a watch together session, and use it while in control.
+    pub watch: bool,
+    /// May take control of watch together from someone else (with `watch`):
+    /// holds `member.mute`, the server permission that silences others.
+    pub moderate: bool,
 }
 
 pub(super) struct Registered {

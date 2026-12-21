@@ -556,6 +556,10 @@ export const SCHEMA = [
    ) STRICT;
    UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'poll.create')
    WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'poll.create');`,
+  // Watch together (native server only): its sessions live in memory; the
+  // everyone role may start them unless a role or channel says not.
+  `UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'watch.start')
+   WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'watch.start');`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

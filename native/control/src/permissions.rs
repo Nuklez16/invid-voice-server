@@ -29,6 +29,8 @@ pub enum Permission {
     CreateThread,
     #[serde(rename = "poll.create")]
     CreatePoll,
+    #[serde(rename = "watch.start")]
+    StartWatch,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -221,6 +223,7 @@ impl Access {
             BypassSlowmode,
             CreateThread,
             CreatePoll,
+            StartWatch,
             ManageChannels,
             Poke,
             Kick,
@@ -391,6 +394,8 @@ pub(crate) fn voice(
     use Permission::*;
     let mut access = read_access(tx, user)?;
     let manage = access.server().contains(ManageChannels);
+    // Silencing others is a server permission, the same in every channel.
+    let moderate = access.server().contains(Mute);
     let mut rights = HashMap::new();
     let mut stmt = tx.prepare_cached(
         "SELECT id,bitrate,screenshare,user_limit,name,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),(SELECT value FROM settings WHERE key='channelPassword.' || channels.id AND value<>'') FROM channels WHERE kind='voice'",
@@ -413,6 +418,8 @@ pub(crate) fn voice(
                 limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
                 password: r.get(6)?,
                 name: r.get(4)?,
+                watch: grants.contains(StartWatch),
+                moderate,
             },
         );
     }
@@ -454,6 +461,7 @@ pub(crate) fn sidebar(
             BypassSlowmode,
             CreateThread,
             CreatePoll,
+            StartWatch,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))

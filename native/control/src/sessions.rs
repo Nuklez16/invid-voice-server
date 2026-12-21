@@ -184,6 +184,10 @@ struct Voice {
     watches: HashMap<u64, Watch>,
     /// The channel each session was last told viewers for.
     watch_seen: HashMap<String, String>,
+    /// Each voice channel's watch together session.
+    together: crate::together::Together,
+    /// The channel each session was last told the watch together state of.
+    together_seen: HashMap<String, String>,
 }
 
 impl Voice {
@@ -218,6 +222,13 @@ pub(super) struct Sessions {
     /// Bytes of uploads still arriving, which count against the storage limit.
     pub(super) incoming: std::sync::atomic::AtomicI64,
     swept: Mutex<Instant>,
+}
+
+/// The server clock, in ms since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn digest(token: &[u8]) -> [u8; 32] {
@@ -391,6 +402,58 @@ impl Sessions {
         (voice.texts).sync(|channel| Self::readers(entries, channel), now, &mut out);
         self.text_tells(out);
         self.viewers(entries, &mut voice);
+        self.together(entries, &mut voice, Vec::new());
+    }
+
+    /// Bring each channel's watch together session in line with who is in
+    /// it (leaving, changing channel or disconnecting is `watch.leave`), and
+    /// send `watch.state` to everyone in each channel that changed, along
+    /// with `changed`. A session that arrived in a channel since it was last
+    /// told is sent that channel's state, whatever it is. Call with the
+    /// sessions lock held.
+    fn together(
+        &self,
+        entries: &HashMap<String, Entry>,
+        voice: &mut Voice,
+        mut changed: Vec<String>,
+    ) {
+        let inside = |channel: &str, user: u64| {
+            (entries.values()).any(|e| {
+                e.user == user && e.member.is_some() && e.channel.as_deref() == Some(channel)
+            })
+        };
+        changed.extend(voice.together.retain(inside));
+        changed.sort_unstable();
+        changed.dedup();
+        let now = now_ms();
+        for channel in changed {
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && e.channel.as_deref() == Some(&channel))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &sessions {
+                voice.together_seen.insert(id.clone(), channel.clone());
+            }
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record: voice.together.state(&channel, now),
+                    text: false,
+                });
+            }
+        }
+        voice.together_seen.retain(|id, _| entries.contains_key(id));
+        for (id, entry) in entries.iter().filter(|(_, e)| e.member.is_some()) {
+            let Some(channel) = &entry.channel else {
+                voice.together_seen.remove(id);
+                continue;
+            };
+            if voice.together_seen.get(id) != Some(channel) {
+                voice.together_seen.insert(id.clone(), channel.clone());
+                self.tell(id, voice.together.state(channel, now));
+            }
+        }
     }
 
     /// Bring who watches each screen share in line with who is where, and
@@ -714,6 +777,7 @@ impl Sessions {
                 let mut voice = self.voice.lock().expect("voice");
                 voice.redispatch = true;
                 voice.watch_seen.remove(id);
+                voice.together_seen.remove(id);
                 // The text groups it was reading go on without it.
                 voice.texts.forget(id);
                 let mut out = Vec::new();
@@ -1637,6 +1701,7 @@ impl Sessions {
         Ok(match record["op"].as_str() {
             Some("channel.join") => return self.join(entries, id, record, None),
             Some("share.watch") => self.watch(entries, id, record),
+            Some(op) if op.starts_with("watch.") => self.watch_together(entries, id, record),
             Some("channel.leave") => {
                 let entry = entries.get_mut(id).expect("current session");
                 entry.channel = None;
@@ -1886,6 +1951,51 @@ impl Sessions {
             watch.sessions.remove(id);
         }
         self.viewers(entries, &mut voice);
+        json!({"re":re,"ok":true})
+    }
+
+    /// A watch together request, for the voice channel the caller is in.
+    fn watch_together(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        id: &str,
+        record: &Value,
+    ) -> Value {
+        let re = &record["id"];
+        let entry = entries.get(id).expect("current session");
+        let Some(channel) = entry.channel.clone() else {
+            return json!({"re":re,"ok":false,"error":"not_found","message":"You aren't in a voice channel."});
+        };
+        let rights = entry.voice.get(&channel);
+        let caller = crate::together::Caller {
+            user: entry.user,
+            watch: rights.is_some_and(|v| v.watch),
+            moderate: rights.is_some_and(|v| v.moderate),
+        };
+        let mut voice = self.voice.lock().expect("voice");
+        let done = match voice.together.request(&channel, caller, record, now_ms()) {
+            Ok(done) => done,
+            Err(refused) => return refused.reply(re),
+        };
+        if done.changed {
+            self.together(entries, &mut voice, vec![channel.clone()]);
+        }
+        drop(voice);
+        if let Some(notice) = done.notice {
+            // Everyone who can view the channel, as for its messages.
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && e.visible.contains(&channel))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record: notice,
+                    text: false,
+                });
+            }
+        }
         json!({"re":re,"ok":true})
     }
 
@@ -2422,6 +2532,18 @@ impl Sessions {
                     "channel.join"
                         | "channel.leave"
                         | "share.watch"
+                        | "watch.add"
+                        | "watch.join"
+                        | "watch.leave"
+                        | "watch.play"
+                        | "watch.pause"
+                        | "watch.seek"
+                        | "watch.skip"
+                        | "watch.ended"
+                        | "watch.remove"
+                        | "watch.move"
+                        | "watch.handover"
+                        | "watch.take"
                         | "voice.package"
                         | "voice.welcome"
                         | "voice.confirm"

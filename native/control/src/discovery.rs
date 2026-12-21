@@ -38,6 +38,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "share.viewers",
     "channel.password",
     "poll.create",
+    "watch",
 ];
 
 #[derive(Serialize, Clone)]
