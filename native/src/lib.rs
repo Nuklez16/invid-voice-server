@@ -26,6 +26,9 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(debug_assertions)]
+mod rig;
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type State = Arc<Mutex<Rooms>>;
 const MAX_REQUEST: usize = 1024 * 1024;
@@ -164,6 +167,12 @@ pub enum Command {
     Update {
         grant: Grant,
     },
+    /// What a session's app said it can do (`client.caps`) that the relay
+    /// acts on: `red` admits voice datagrams carrying two frames.
+    Caps {
+        session: String,
+        red: bool,
+    },
     // A renewed certificate for new connections; existing ones continue.
     Renew {
         cert: String,
@@ -201,6 +210,9 @@ struct Peer {
     conn: Connection,
     reliable: [Queue; 2],
     budgets: [Budget; 3],
+    /// Declared `voice.red`: its voice datagrams may carry the previous
+    /// frame too.
+    red: bool,
 }
 #[derive(Default)]
 struct Rooms {
@@ -208,6 +220,33 @@ struct Rooms {
     peers: HashMap<String, Peer>,
     /// Sessions by granted room, so forwarding visits one room, not every peer.
     members: HashMap<String, HashSet<String>>,
+    /// Screen-share video datagrams not queued for a receiver because its
+    /// send queue was full, by receiving session and sending user, since
+    /// last taken.
+    dropped: HashMap<(String, u64), u32>,
+    #[cfg(debug_assertions)]
+    rig: Option<rig::Rig>,
+}
+
+/// The most bytes one voice datagram may hold: the header, SFrame header
+/// and tag, and one constant bitrate Opus frame of `duration` ms; with
+/// `red`, two frames and a 4-byte redundancy header.
+fn voice_limit(rate: u32, duration: u32, red: bool) -> usize {
+    let frame = (rate * duration).div_ceil(8000) as usize;
+    match red {
+        true => 32 + 17 + 16 + 2 * frame + 4,
+        false => 32 + 17 + 16 + frame,
+    }
+}
+
+/// The voice rate a sender's budget is filled at, in bits per second,
+/// before per-datagram overhead: twice the frames' rate and the redundancy
+/// header with `red`.
+fn voice_rate(rate: u32, duration: u32, red: bool) -> u32 {
+    match red {
+        true => 2 * rate + 4 * 8 * (1000 / duration),
+        false => rate,
+    }
 }
 impl Rooms {
     fn join_room(&mut self, id: &str, room: &str) {
@@ -315,6 +354,11 @@ impl Rooms {
                     }
                 }
             }
+            Command::Caps { session, red } => {
+                if let Some(p) = self.peers.get_mut(&session) {
+                    p.red = red;
+                }
+            }
             // Handled by the accept loop, which owns the endpoint.
             Command::Renew { .. } => {}
         }
@@ -344,13 +388,19 @@ impl Rooms {
         // The sender uses constant bitrate Opus. Bound the encrypted
         // payload per frame too, allowing the SFrame header and AEAD tag.
         let duration = if kind == 1 && g.frame_ms == 5 { 5 } else { 10 };
-        if kind == 1 && data.len() > 32 + 17 + 16 + (rate * duration).div_ceil(8000) as usize {
+        let red = kind == 1 && source.red;
+        if kind == 1 && data.len() > voice_limit(rate, duration, red) {
             return;
         }
         let overhead = if kind == 3 {
             rate / 25
         } else {
             65 * 8 * (1000 / duration)
+        };
+        let rate = if kind == 1 {
+            voice_rate(rate, duration, red)
+        } else {
+            rate
         };
         // A screen-share keyframe arrives as one burst: allow a second of
         // its rate. Speech and its budget are separate, and receivers keep
@@ -359,20 +409,53 @@ impl Rooms {
         if !source.budgets[kind as usize - 1].admit(data.len(), rate + overhead, window) {
             return;
         }
-        let source = &self.peers[id].grant;
-        let Some(room) = self.members.get(&source.room) else {
+        let Rooms {
+            peers,
+            members,
+            dropped,
+            #[cfg(debug_assertions)]
+            rig,
+            ..
+        } = self;
+        let source = &peers[id].grant;
+        let Some(room) = members.get(&source.room) else {
             return;
         };
-        for peer in room.iter().filter_map(|member| self.peers.get(member)) {
+        for (member, peer) in room
+            .iter()
+            .filter_map(|member| Some((member, peers.get(member)?)))
+        {
             if peer.grant.user == source.user
                 || peer.grant.room != source.room
                 || peer.grant.epoch != source.epoch
             {
                 continue;
             }
-            if peer.conn.datagram_send_buffer_space() >= data.len() + reserve(kind) {
-                let _ = peer.conn.send_datagram(data.clone());
+            if peer.conn.datagram_send_buffer_space() < data.len() + reserve(kind) {
+                if kind == 3 {
+                    let count = dropped.entry((member.clone(), source.user)).or_default();
+                    *count = count.saturating_add(1);
+                }
+                continue;
             }
+            #[cfg(debug_assertions)]
+            if let Some(rig) = rig.as_mut() {
+                if rig.drops(kind) {
+                    continue;
+                }
+                let wait = rig.delay();
+                if !wait.is_zero()
+                    && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                {
+                    let (conn, data) = (peer.conn.clone(), data.clone());
+                    runtime.spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let _ = conn.send_datagram(data);
+                    });
+                    continue;
+                }
+            }
+            let _ = peer.conn.send_datagram(data.clone());
         }
     }
 }
@@ -542,6 +625,7 @@ async fn serve(
                 conn: conn.clone(),
                 reliable: [tx, text_tx],
                 budgets: std::array::from_fn(|_| Budget::new()),
+                red: false,
             },
         );
         id
@@ -685,10 +769,19 @@ impl Relay {
     pub fn bind(setup: Setup) -> Result<(Self, mpsc::Receiver<Value>)> {
         let endpoint = listen(setup)?;
         let (events, outgoing) = mpsc::channel(64);
+        #[allow(unused_mut)]
+        let mut rooms = Rooms::default();
+        #[cfg(debug_assertions)]
+        {
+            rooms.rig = rig::Rig::from_env();
+            if let Some(rig) = &rooms.rig {
+                eprintln!("{}", rig.describe());
+            }
+        }
         Ok((
             Self {
                 endpoint,
-                state: State::default(),
+                state: Arc::new(Mutex::new(rooms)),
                 gate: Gate::default(),
                 events,
             },
@@ -711,6 +804,13 @@ impl Relay {
             .lock()
             .map_err(|_| "relay state unavailable")?
             .command(command)
+    }
+
+    /// Screen-share video datagrams the relay did not queue for a receiver
+    /// because its send queue was full, since last asked: by receiving
+    /// session and sending user. Test conditions' losses are not counted.
+    pub fn take_dropped(&self) -> HashMap<(String, u64), u32> {
+        std::mem::take(&mut self.state.lock().unwrap().dropped)
     }
 
     pub fn sweep(&self) {
@@ -877,6 +977,48 @@ mod tests {
         data[0] = 4;
         assert_eq!(header(&data), None);
         assert_eq!(header(&[1u8; 20]), None);
+    }
+
+    #[test]
+    fn a_red_sender_may_carry_two_frames_and_a_header() {
+        // 64 kbit/s in 10 ms frames: 80 bytes of Opus a frame.
+        assert_eq!(voice_limit(64000, 10, false), 65 + 80);
+        assert_eq!(voice_limit(64000, 10, true), 65 + 160 + 4);
+        assert_eq!(voice_limit(128000, 5, false), 65 + 80);
+        assert_eq!(voice_limit(128000, 5, true), 65 + 164);
+        assert_eq!(voice_rate(64000, 10, false), 64000);
+        assert_eq!(voice_rate(64000, 10, true), 128000 + 3200);
+        // A second of redundant speech fits the budget the relay fills.
+        let mut budget = Budget::new();
+        let size = voice_limit(64000, 10, true);
+        let rate = voice_rate(64000, 10, true) + 65 * 8 * 100;
+        budget.at = Instant::now() - Duration::from_millis(500);
+        budget.credit = 0.;
+        // Half a second of 10 ms datagrams arrives within the half second.
+        let sent = (0..50).filter(|_| budget.admit(size, rate, 0.5)).count();
+        assert_eq!(sent, 50);
+        let mut plain = Budget::new();
+        plain.at = Instant::now() - Duration::from_millis(500);
+        plain.credit = 0.;
+        let sent = (0..50)
+            .filter(|_| plain.admit(size, 64000 + 65 * 8 * 100, 0.5))
+            .count();
+        assert!(sent < 40, "{sent}");
+    }
+
+    #[test]
+    fn caps_for_an_unknown_session_change_nothing() {
+        let mut rooms = Rooms::default();
+        rooms
+            .command(Command::Caps {
+                session: "nobody".into(),
+                red: true,
+            })
+            .unwrap();
+        let caps: Command =
+            serde_json::from_value(json!({"op":"caps","session":"s","red":true})).unwrap();
+        assert!(matches!(caps, Command::Caps { red: true, .. }));
+        assert!(rooms.dropped.is_empty());
     }
 
     #[test]

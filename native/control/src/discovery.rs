@@ -41,6 +41,9 @@ pub(crate) const FEATURES: &[&str] = &[
     "watch",
     "watch.stop",
     "member.gone",
+    "share.feedback",
+    "voice.red",
+    "watch.sync",
 ];
 
 #[derive(Serialize, Clone)]
@@ -343,6 +346,7 @@ pub fn run_with_keys(
                 _=relay.run()=>Err(io::Error::other("relay stopped")),
                 _=sessions.presence()=>Err(io::Error::other("presence stopped")),
                 _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),
+                _=sessions.pulse()=>Err(io::Error::other("feedback stopped")),
                 _=pump=>Err(io::Error::other("session owner stopped")),
             }
         })?;

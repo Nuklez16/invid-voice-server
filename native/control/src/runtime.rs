@@ -374,6 +374,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),
             _ = sessions.monitor() => Err(io::Error::other("policy monitor stopped")),
+            _ = sessions.pulse() => Err(io::Error::other("feedback stopped")),
             _ = pump => Err(io::Error::other("session owner stopped")),
         };
         result.map_err(Failure::from)

@@ -85,6 +85,8 @@ struct Entry {
     verifying: bool,
     /// Held once more by each of its hub requests waiting on the database.
     flight: Arc<()>,
+    /// What its app said it can do (`client.caps`), as given.
+    caps: Vec<String>,
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -289,6 +291,26 @@ pub(super) struct Sessions {
     /// Bytes of uploads still arriving, which count against the storage limit.
     pub(super) incoming: std::sync::atomic::AtomicI64,
     swept: Mutex<Instant>,
+    /// Keyframe requests and reports on screen shares (`share.feedback`).
+    feedback: Mutex<crate::feedback::Feedback>,
+}
+
+/// The most entries in `client.caps`, and the longest entry.
+const MAX_CAPS: usize = 16;
+const MAX_CAP_LENGTH: usize = 32;
+
+/// How often `watch.sync` goes out while something plays. Debug builds
+/// take `INVID_TEST_WATCH_SYNC_MS` for tests.
+fn watch_sync_every() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("INVID_TEST_WATCH_SYNC_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(10)
 }
 
 /// The server clock, in ms since the Unix epoch.
@@ -332,6 +354,7 @@ impl Sessions {
             voice: Mutex::default(),
             incoming: Default::default(),
             swept: Mutex::new(Instant::now()),
+            feedback: Mutex::default(),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -2130,6 +2153,164 @@ impl Sessions {
         json!({"re":re,"ok":true})
     }
 
+    /// `client.caps`, `share.keyframe` and `share.report`: what an app can
+    /// do, and how a screen share it watches arrives.
+    fn lag_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let now = Instant::now();
+        if record["op"] == "client.caps" {
+            let Some(list) = record["caps"].as_array().filter(|l| l.len() <= MAX_CAPS) else {
+                return refuse("invalid", "Say what this app can do.");
+            };
+            let mut caps = Vec::new();
+            for cap in list {
+                let Some(cap) = cap
+                    .as_str()
+                    .filter(|c| !c.is_empty() && c.chars().count() <= MAX_CAP_LENGTH)
+                else {
+                    return refuse("invalid", "Say what this app can do.");
+                };
+                if !caps.iter().any(|c| c == cap) {
+                    caps.push(cap.to_owned());
+                }
+            }
+            let entry = entries.get_mut(id).expect("current session");
+            let red = caps.iter().any(|c| c == "voice.red");
+            if entry.caps != caps {
+                entry.caps = caps;
+                self.changed.notify_one();
+            }
+            let _ = self.relay.apply(Command::Caps {
+                session: id.to_owned(),
+                red,
+            });
+            return json!({"re":re,"ok":true});
+        }
+        // share.keyframe and share.report, about `userId`'s share.
+        let Some(sharer) = record["userId"].as_u64() else {
+            return refuse("invalid", "Say whose screen share.");
+        };
+        let entry = entries.get(id).expect("current session");
+        if sharer == entry.user {
+            return refuse("invalid", "That's your own screen share.");
+        }
+        let (viewer, channel) = (entry.user, entry.channel.clone());
+        // The sharer's session in the caller's voice channel.
+        let to: Vec<String> = match &channel {
+            Some(channel) => (entries.iter())
+                .filter(|(_, e)| {
+                    e.user == sharer && e.member.is_some() && e.channel.as_ref() == Some(channel)
+                })
+                .map(|(id, _)| id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let (Some(channel), false) = (channel, to.is_empty()) else {
+            return refuse("not_found", "That person isn't in your channel.");
+        };
+        let mut feedback = self.feedback.lock().expect("feedback");
+        if record["op"] == "share.keyframe" {
+            if let Some(delivery) = feedback.keyframe(id, viewer, sharer, to, now) {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions: delivery.sessions,
+                    record: delivery.record,
+                    text: false,
+                });
+            }
+        } else {
+            let report = crate::feedback::Report::parse(record);
+            feedback.report(id, viewer, sharer, &channel, report, now);
+        }
+        json!({"re":re,"ok":true})
+    }
+
+    /// Held keyframe requests, `share.reports` once a second and
+    /// `watch.sync` while something plays.
+    pub(super) async fn pulse(&self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (mut reported, mut synced) = (Instant::now(), Instant::now());
+        let sync_every = watch_sync_every();
+        loop {
+            tick.tick().await;
+            let now = Instant::now();
+            let due = self.feedback.lock().expect("feedback").due(now);
+            for delivery in due {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions: delivery.sessions,
+                    record: delivery.record,
+                    text: false,
+                });
+            }
+            if now.duration_since(reported) >= Duration::from_secs(1) {
+                reported = now;
+                self.report();
+            }
+            if now.duration_since(synced) >= sync_every {
+                synced = now;
+                self.sync();
+            }
+        }
+    }
+
+    /// Sends each sharer the reports on their share since last time, with
+    /// what the relay could not queue for each viewer.
+    fn report(&self) {
+        let dropped = self.relay.take_dropped();
+        let entries = self.entries.lock().expect("sessions");
+        let mut by_user: HashMap<(u64, u64), u32> = HashMap::new();
+        for ((session, sharer), count) in dropped {
+            if let Some(entry) = entries.get(&session) {
+                let total = by_user.entry((entry.user, sharer)).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+        let mut feedback = self.feedback.lock().expect("feedback");
+        feedback.forget(|session| entries.contains_key(session));
+        for (sharer, channel, record) in feedback.reports(&by_user) {
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| {
+                    e.user == sharer
+                        && e.member.is_some()
+                        && e.channel.as_deref() == Some(channel.as_str())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+    }
+
+    /// Tells everyone in each channel where something plays where it is.
+    fn sync(&self) {
+        let entries = self.entries.lock().expect("sessions");
+        let voice = self.voice.lock().expect("voice");
+        for (channel, record) in voice.together.syncs(now_ms()) {
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && e.channel.as_deref() == Some(&channel))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+    }
+
     pub(super) async fn monitor(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2219,11 +2400,20 @@ impl Sessions {
                         let away=devices.iter().all(|d|d.status.away);
                         let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
                         let channel = devices.iter().find_map(|d| d.channel.as_deref());
-                        json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":channel,
+                        // What every one of their devices can do.
+                        let mut caps: Vec<&String> = (devices[0].caps.iter())
+                            .filter(|cap| devices.iter().all(|d| d.caps.contains(cap)))
+                            .collect();
+                        caps.sort_unstable();
+                        let mut member = json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":channel,
                         "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
                         "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
                         "awayMessage":message,"roles":member.roles,"devices":devices.len(),
-                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)});
+                        if !caps.is_empty() {
+                            member["caps"] = json!(caps);
+                        }
+                        member
                     })
                     .collect();
         (members, sessions)
@@ -2424,6 +2614,7 @@ impl Sessions {
                 wrong: Vec::new(),
                 verifying: false,
                 flight: Arc::new(()),
+                caps: Vec::new(),
             },
         );
         Ok(Bytes::from_owner(payload))
@@ -2719,6 +2910,27 @@ impl Sessions {
                 Err(busy) => Some(busy),
             };
             if reply.is_some_and(|reply| !self.tell(id, reply)) {
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some("client.caps" | "share.keyframe" | "share.report")
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.lag_op(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if !self.tell(id, reply) {
                 self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;

@@ -44,6 +44,7 @@ pub mod admission;
 pub mod certificate;
 mod device;
 pub mod discovery;
+mod feedback;
 pub mod fetch;
 mod files;
 mod history;
