@@ -125,7 +125,8 @@ try {
     "thread.update", "poll.create", "poll.vote", "poll.end", "watch.add", "watch.join", "watch.leave", "watch.play", "watch.pause", "watch.seek", "watch.skip", "watch.ended", "watch.remove", "watch.move", "watch.handover", "watch.take", "watch.stop", "share.watch", "share.keyframe", "share.report", "client.caps", "voice.state", "voice.package", "voice.welcome", "voice.confirm", "voice.reject", "no.such.op", "", "__proto__"];
   const fields = ["channelId", "userId", "id", "messageId", "threadId", "roleId", "categoryId", "deviceId", "name", "body", "sealed", "roles",
     "bundle", "commit", "epoch", "emoji", "position", "order", "permissions", "muted", "deafened", "until", "seconds", "reason", "mentions",
-    "devices", "generation", "package", "welcome", "confirm", "before", "limit", "key", "enabled", "kind", "topic", "image", "share", "device"];
+    "devices", "generation", "package", "welcome", "confirm", "before", "limit", "key", "enabled", "kind", "topic", "image", "share", "device",
+    "attachmentIds", "previewIds"];
   // Deeper than this, the peer's own JSON reader refuses it; deeper input goes as raw bytes below.
   let deep = []; for (let i = 0; i < 100; i++) deep = [deep];
   const big = "x".repeat(200_000);

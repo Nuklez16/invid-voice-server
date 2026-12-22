@@ -45,6 +45,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "voice.red",
     "watch.sync",
     "channel.afk",
+    "link.preview",
 ];
 
 #[derive(Serialize, Clone)]
