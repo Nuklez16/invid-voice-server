@@ -1,7 +1,10 @@
 //! Test conditions for the relay, in debug builds only: lost, late and
 //! reordered media, read from the environment when the relay starts.
 //! Release builds contain none of this.
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// `INVID_TEST_LOSS` (percent of forwarded media datagrams dropped, 0 to 90,
 /// drawn for each receiver's copy), `INVID_TEST_LOSS_KINDS` (which kinds
@@ -9,12 +12,19 @@ use std::time::Duration;
 /// `INVID_TEST_DELAY_MS` (a fixed wait before forwarding) and
 /// `INVID_TEST_JITTER_MS` (a further uniform wait of 0 to N ms, so copies
 /// may overtake each other). `INVID_TEST_SEED` makes the draws repeatable.
+/// `INVID_TEST_RATE_KBPS` gives each receiver a link of that many kbit/s:
+/// datagrams queue for it in order, and video finding a queue longer than
+/// the relay lets video fill of a receiver's (`video_queue` bytes) is
+/// dropped, as a slow downlink fills the real queue.
 pub(crate) struct Rig {
     pub loss: u32,
     /// Whether kinds 1, 2 and 3 lose datagrams.
     pub kinds: [bool; 3],
     pub delay_ms: u64,
     pub jitter_ms: u64,
+    pub rate_kbps: u64,
+    /// When each receiver's link is next free.
+    links: HashMap<String, Instant>,
     state: u64,
 }
 
@@ -33,7 +43,8 @@ impl Rig {
         let loss = number("INVID_TEST_LOSS").min(90) as u32;
         let delay_ms = number("INVID_TEST_DELAY_MS").min(10_000);
         let jitter_ms = number("INVID_TEST_JITTER_MS").min(10_000);
-        if loss == 0 && delay_ms == 0 && jitter_ms == 0 {
+        let rate_kbps = number("INVID_TEST_RATE_KBPS").min(10_000_000);
+        if loss == 0 && delay_ms == 0 && jitter_ms == 0 && rate_kbps == 0 {
             return None;
         }
         let kinds = match get("INVID_TEST_LOSS_KINDS").filter(|v| !v.trim().is_empty()) {
@@ -55,6 +66,8 @@ impl Rig {
             kinds,
             delay_ms,
             jitter_ms,
+            rate_kbps,
+            links: HashMap::new(),
             state: seed,
         })
     }
@@ -85,6 +98,34 @@ impl Rig {
         Duration::from_millis(self.delay_ms + jitter)
     }
 
+    /// How long this copy of `len` bytes of `kind` for `receiver` waits
+    /// before it is sent: the delay and jitter, behind what its link still
+    /// carries. `None` drops it: video when the link's queue is past
+    /// `video_queue` bytes.
+    pub fn wait(
+        &mut self,
+        receiver: &str,
+        len: usize,
+        kind: u8,
+        video_queue: usize,
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut wait = self.delay();
+        if self.rate_kbps > 0 {
+            // A byte takes 8_000_000 / kbps nanoseconds.
+            let nanos = |bytes: u64| bytes * 8_000_000 / self.rate_kbps;
+            let free = self.links.entry(receiver.to_owned()).or_insert(now);
+            let start = (*free).max(now);
+            let queued = start.duration_since(now).as_nanos() as u64 * self.rate_kbps / 8_000_000;
+            if kind == 3 && queued + len as u64 > video_queue as u64 {
+                return None;
+            }
+            *free = start + Duration::from_nanos(nanos(len as u64));
+            wait += free.duration_since(now);
+        }
+        Some(wait)
+    }
+
     pub fn describe(&self) -> String {
         let names = ["voice", "share_audio", "video"];
         let kinds: Vec<&str> = (0..3)
@@ -92,11 +133,15 @@ impl Rig {
             .map(|i| names[i])
             .collect();
         format!(
-            "Relay test conditions: loss {}% ({}), delay {} ms, jitter {} ms",
+            "Relay test conditions: loss {}% ({}), delay {} ms, jitter {} ms, link {}",
             self.loss,
             kinds.join(","),
             self.delay_ms,
-            self.jitter_ms
+            self.jitter_ms,
+            match self.rate_kbps {
+                0 => "unlimited".to_owned(),
+                n => format!("{n} kbps"),
+            }
         )
     }
 }
@@ -166,5 +211,31 @@ mod tests {
         assert!(waits.contains(&40) && waits.contains(&60));
         let mut fixed = rig(&[("INVID_TEST_DELAY_MS", "5")]).unwrap();
         assert_eq!(fixed.delay(), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_link_rate_queues_each_receiver_and_drops_video_past_its_queue() {
+        let mut r = rig(&[("INVID_TEST_RATE_KBPS", "8000")]).unwrap();
+        assert!(r.describe().contains("link 8000 kbps"));
+        let now = Instant::now();
+        // 1000 bytes a millisecond: a 100 kB burst takes 100 ms to leave.
+        let waits: Vec<u128> = (0..100)
+            .map(|_| r.wait("ben", 1000, 3, 256_000, now).unwrap().as_millis())
+            .collect();
+        assert_eq!((waits[0], waits[49], waits[99]), (1, 50, 100));
+        // Another receiver's link is its own.
+        assert_eq!(r.wait("cat", 1000, 3, 256_000, now).unwrap().as_millis(), 1);
+        // Video beyond the queue is dropped; voice still queues behind it.
+        for _ in 0..156 {
+            r.wait("ben", 1000, 3, 256_000, now).unwrap();
+        }
+        assert!(r.wait("ben", 1000, 3, 256_000, now).is_none());
+        assert!(r.wait("ben", 100, 1, 256_000, now).is_some());
+        // Once it drains, video goes again.
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            r.wait("ben", 1000, 3, 256_000, later).unwrap().as_millis(),
+            1
+        );
     }
 }

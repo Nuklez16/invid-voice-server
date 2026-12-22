@@ -443,7 +443,12 @@ impl Rooms {
                 if rig.drops(kind) {
                     continue;
                 }
-                let wait = rig.delay();
+                let Some(wait) = rig.wait(member, data.len(), kind, VIDEO_QUEUED, Instant::now())
+                else {
+                    let count = dropped.entry((member.clone(), source.user)).or_default();
+                    *count = count.saturating_add(1);
+                    continue;
+                };
                 if !wait.is_zero()
                     && let Ok(runtime) = tokio::runtime::Handle::try_current()
                 {
