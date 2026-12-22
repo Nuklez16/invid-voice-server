@@ -284,6 +284,26 @@ try {
   for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed image stayed on disk");
   refused(await api("GET", `/category-icons/${made.id}`), 404, "not_found", "That category has no icon.");
 
+  // The AFK channel from the Settings tab: checked as channel.update checks it, and told to apps.
+  const settings = (await good("GET", "/settings")).settings;
+  assert.deepEqual([settings.afkChannel, settings.afkMinutes], ["", 15]);
+  refused(await api("PUT", "/settings", { afkChannel: lobby }), 400, "invalid", "The default channel can't be the AFK channel; everyone lands there when they connect.");
+  refused(await api("PUT", "/settings", { afkChannel: notes.id }), 400, "invalid", "Only a voice channel can be the AFK channel.");
+  refused(await api("PUT", "/settings", { afkMinutes: "0" }), 400, "invalid", "The AFK timeout must be a whole number from 1 to 240.");
+  refused(await api("PUT", "/settings", { afkChannel: room.id, afkMinutes: "241" }), 400, "invalid", "The AFK timeout must be a whole number from 1 to 240.");
+  // The whole form, as the panel sends it.
+  const chosen = await good("PUT", "/settings", { ...settings, hasServerPassword: undefined, afkChannel: room.id, afkMinutes: "20" });
+  assert.deepEqual([chosen.settings.afkChannel, chosen.settings.afkMinutes], [room.id, 20]);
+  const marked = await ana.next(r => r.event === "channels" && r.channels.find(c => c.id === room.id)?.isAfk);
+  assert.equal(marked.channels.find(c => c.id === room.id).afkMinutes, 20);
+  assert.deepEqual((await good("GET", "/channels")).channels.filter(c => c.isAfk).map(c => [c.id, c.afkMinutes]), [[room.id, 20]]);
+  refused(await api("PATCH", `/channels/${room.id}`, { password: "x" }), 400, "invalid", "The AFK channel can't have a password.");
+  assert.equal((await good("PUT", "/settings", { afkChannel: room.id, afkMinutes: 25 })).settings.afkMinutes, 25);
+  await ana.next(r => r.event === "channels" && r.channels.find(c => c.id === room.id)?.afkMinutes === 25);
+  const cleared = await good("PUT", "/settings", { afkChannel: "", afkMinutes: 25 });
+  assert.deepEqual([cleared.settings.afkChannel, cleared.settings.afkMinutes], ["", 25]);
+  await ana.next(r => r.event === "channels" && !r.channels.some(c => c.isAfk));
+
   // A channel deleted from the panel goes for everyone.
   await good("DELETE", `/channels/${notes.id}`);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
@@ -319,7 +339,8 @@ try {
   }
   // Names rather than numbers, and a channel password said to change but never shown.
   const details = entries.map(e => `${e.action}|${e.detail}`);
-  for (const entry of ["member.unban|ben", "member.move|ben out of voice", "channel.update|Tactics: password set", "channel.update|Tactics: password removed"]) {
+  for (const entry of ["member.unban|ben", "member.move|ben out of voice", "channel.update|Tactics: password set", "channel.update|Tactics: password removed",
+    "channel.update|Tactics: AFK channel, AFK after 20 min", "channel.update|Tactics: AFK after 25 min", "channel.update|Tactics: no longer the AFK channel"]) {
     assert(details.includes(entry), `no audit entry ${entry}: ${details.join(" ")}`);
   }
   assert(!details.some(entry => entry.includes("tactics")), details.join(" "));

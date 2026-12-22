@@ -1617,6 +1617,7 @@ impl Sessions {
                 target,
                 action,
                 online,
+                afk: false,
             };
             let busy = || {
                 (
@@ -1678,6 +1679,7 @@ impl Sessions {
             online: entries
                 .values()
                 .any(|e| e.user == target && e.member.is_some()),
+            afk: false,
         };
         let Some(done) = self.security.database.moderate(request) else {
             return refuse("busy", "The server is busy. Try again.");
@@ -1803,10 +1805,12 @@ impl Sessions {
                     let entry = entries.get_mut(id).expect("listed session");
                     if id == main {
                         entry.channel = destination.clone();
-                        self.tell(
-                            id,
-                            json!({"event":"moved","channelId":destination,"reason":reason}),
-                        );
+                        let mut moved =
+                            json!({"event":"moved","channelId":destination,"reason":reason});
+                        if change.afk {
+                            moved["cause"] = json!("afk");
+                        }
+                        self.tell(id, moved);
                     } else if entry.channel.take().is_some() {
                         // Voice is on one device for each person.
                         self.tell(
@@ -1825,11 +1829,15 @@ impl Sessions {
                         .map(|(id, _)| id.clone())
                         .collect();
                     if !bystanders.is_empty() {
+                        let mut record = json!({"event":"member.moved","userId":target,
+                            "channelId":destination,"by":by});
+                        if change.afk {
+                            record["cause"] = json!("afk");
+                        }
                         let _ = self.relay.apply(Command::Deliver {
                             session: None,
                             sessions: bystanders,
-                            record: json!({"event":"member.moved","userId":target,
-                                "channelId":destination,"by":by}),
+                            record,
                             text: false,
                         });
                     }
@@ -1988,7 +1996,10 @@ impl Sessions {
                 );
             }
         }
-        entries.get_mut(id).expect("current session").channel = Some(channel.clone());
+        let entry = entries.get_mut(id).expect("current session");
+        entry.channel = Some(channel.clone());
+        // Joining or switching channel counts as activity.
+        entry.status.active = Some(now);
         self.changed.notify_one();
         self.refresh(entries);
         Ok(json!({"re":re,"ok":true,"channelId":channel}))
@@ -2317,10 +2328,15 @@ impl Sessions {
         // A change seen but not yet read (a write landed in between).
         let mut owed = false;
         let mut polls_checked = Instant::now();
+        let mut afk_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
                 continue;
+            }
+            if afk_checked.elapsed() >= crate::afk::every() {
+                afk_checked = Instant::now();
+                self.afk_sweep().await;
             }
             let check = self.security.database.check_policy();
             match tokio::time::timeout(Duration::from_secs(5), check).await {
@@ -2368,6 +2384,84 @@ impl Sessions {
         }
         // A stale service must continue refusing logins until restart.
         std::future::pending::<()>().await;
+    }
+
+    /// Moves members whose every device has been idle past the AFK channel's
+    /// timeout there, as the web panel would, with `AFK timeout` as the actor.
+    async fn afk_sweep(&self) {
+        let due = {
+            let entries = self.entries.lock().expect("sessions");
+            let voice = self.voice.lock().expect("voice");
+            Self::afk_due(&entries, &voice, Instant::now())
+        };
+        for (target, afk) in due {
+            let request = crate::device::Moderation {
+                actor: 0,
+                actor_name: crate::afk::ACTOR.to_owned(),
+                panel: true,
+                target,
+                action: crate::device::Action::Move(Some(afk)),
+                online: true,
+                afk: true,
+            };
+            let Some(done) = self.security.database.moderate(request) else {
+                return;
+            };
+            // A refusal (they left, or can no longer go there) is left for next time.
+            if let Ok(Ok(change)) = done.await {
+                self.moderated(change);
+            }
+        }
+    }
+
+    /// Who is due a move to the AFK channel now, and that channel.
+    fn afk_due(
+        entries: &HashMap<String, Entry>,
+        voice: &Voice,
+        now: Instant,
+    ) -> Vec<(u64, String)> {
+        // The AFK channel and its timeout, from any rights that name it.
+        let Some((afk, minutes)) = (entries.values())
+            .flat_map(|e| e.voice.iter())
+            .find_map(|(id, rights)| rights.afk.map(|minutes| (id.clone(), minutes)))
+        else {
+            return Vec::new();
+        };
+        let limit = crate::afk::minute().saturating_mul(minutes);
+        let mut users: HashMap<u64, Vec<&Entry>> = HashMap::new();
+        for e in entries.values().filter(|e| e.member.is_some()) {
+            users.entry(e.user).or_default().push(e);
+        }
+        let mut due = Vec::new();
+        for (user, sessions) in users {
+            let channel = sessions.iter().find_map(|e| e.channel.as_deref());
+            let devices: Vec<crate::afk::Device> = (sessions.iter())
+                .map(|e| crate::afk::Device {
+                    idle: now.saturating_duration_since(e.status.active.unwrap_or(e.opened)),
+                    reports: e.status.reports,
+                })
+                .collect();
+            // Sharing a screen someone watches, or where watch together plays.
+            let sharing = channel.is_some_and(|channel| {
+                (voice.watches.get(&user))
+                    .is_some_and(|w| w.channel == channel && !w.sessions.is_empty())
+            });
+            let playing = channel.is_some_and(|channel| {
+                (voice.together.session(channel)).is_some_and(|s| s.playing)
+            });
+            let member = crate::afk::Member {
+                channel,
+                devices: &devices,
+                can_join: (sessions.iter())
+                    .any(|e| e.voice.get(&afk).is_some_and(|rights| rights.connect)),
+                busy: sharing || playing,
+            };
+            if crate::afk::due(&member, &afk, limit) {
+                due.push((user, afk.clone()));
+            }
+        }
+        due.sort_unstable();
+        due
     }
 
     /// Coalesce registration bursts and serialise once for all verified
@@ -2967,6 +3061,10 @@ impl Sessions {
                 .is_some_and(|op| crate::admin::handles(op) && op.starts_with("text.") == text)
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
+            if admitted.is_ok() && event["record"]["op"] == "text.send" {
+                // Sending a message counts as activity.
+                entry.status.active = Some(Instant::now());
+            }
             let reply = match admitted {
                 Ok(()) => self.administer(&entries, id, &event["record"]),
                 Err(busy) => Some(busy),

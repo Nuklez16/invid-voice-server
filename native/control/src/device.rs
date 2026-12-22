@@ -98,6 +98,8 @@ pub(crate) struct Voice {
     /// May take control of watch together from someone else (with `watch`):
     /// holds `member.mute`, the server permission that silences others.
     pub moderate: bool,
+    /// On the AFK channel, its timeout in minutes: nobody talks or shares there.
+    pub afk: Option<u32>,
 }
 
 pub(super) struct Registered {
@@ -348,6 +350,8 @@ pub(super) struct Moderation {
     pub action: Action,
     /// Whether the target has a registered session now.
     pub online: bool,
+    /// A move to the AFK channel for being idle, by the server itself.
+    pub afk: bool,
 }
 
 pub(super) struct Moderated {
@@ -360,6 +364,8 @@ pub(super) struct Moderated {
     pub devices: Vec<Value>,
     /// The name of the channel a member is moved to.
     pub channel: String,
+    /// Moved to the AFK channel for being idle.
+    pub afk: bool,
 }
 
 /// A refusal's code and the sentence shown to the moderator.
@@ -491,6 +497,14 @@ impl Moderation {
                     .optional()
                     .map_err(failed)?
                     .ok_or(("not_found", "That channel no longer exists.".to_owned()))?;
+                // The AFK channel may have changed since the member was found idle.
+                if self.afk
+                    && crate::afk::current(&tx)
+                        .map_err(failed)?
+                        .is_none_or(|(afk, _)| afk != *id)
+                {
+                    return Err(("invalid", "That is not the AFK channel.".into()));
+                }
                 let (rights, _) = crate::permissions::voice(&tx, target).map_err(broken)?;
                 if !rights.get(id).is_some_and(|voice| voice.connect) {
                     return Err(("forbidden", format!("{name} can't join {channel}.")));
@@ -524,6 +538,7 @@ impl Moderation {
             state,
             devices,
             channel,
+            afk: self.afk,
         })
     }
 }

@@ -38,6 +38,7 @@ pub(super) fn channels(db: &Connection) -> Read {
             EXISTS(SELECT 1 FROM settings WHERE key='channelPassword.' || channels.id AND value<>'')
         FROM channels WHERE kind!='thread' ORDER BY position,created_at",
     )?;
+    let afk = crate::afk::current(db)?;
     let list = rows.query_map([], |r| {
         let kind: String = r.get(2)?;
         Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,
@@ -47,7 +48,11 @@ pub(super) fn channels(db: &Connection) -> Read {
             "slowmode":r.get::<_,i64>(9)?,"categoryId":r.get::<_,Option<String>>(10)?,
             "description":r.get::<_,Option<String>>(11)?.unwrap_or_default(),"userLimit":r.get::<_,Option<i64>>(12)?.unwrap_or(0),"audioMode":r.get::<_,String>(13)?,"hasPassword":r.get::<_,bool>(14)?}))
     })?;
-    Ok(list.collect::<rusqlite::Result<_>>()?)
+    let mut list: Vec<Value> = list.collect::<rusqlite::Result<_>>()?;
+    for channel in &mut list {
+        crate::afk::mark(channel, afk.as_ref());
+    }
+    Ok(list)
 }
 
 /// What a channel allows and denies each role or person, beyond their roles.

@@ -39,6 +39,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("spamMentions", "10"),
     ("spamAttachments", "10"),
     ("spamNewMemberMinutes", "0"),
+    ("afkChannel", ""),
+    ("afkMinutes", "15"),
 ];
 
 /// Settings that take effect without a restart.
@@ -59,6 +61,8 @@ const LIVE: &[&str] = &[
     "spamMentions",
     "spamAttachments",
     "spamNewMemberMinutes",
+    "afkChannel",
+    "afkMinutes",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -315,7 +319,7 @@ pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
             "panelPassword" | "voiceEnabled" => continue,
             "historyEscrow" | "autoUpdate" => (*key, json!(value == "1")),
             "serverName" | "nameColour" | "panelHost" | "tlsMode" | "domain" | "acmeEmail"
-            | "certFile" | "keyFile" | "publicIp" => (*key, json!(value)),
+            | "certFile" | "keyFile" | "publicIp" | "afkChannel" => (*key, json!(value)),
             _ => (
                 *key,
                 value
@@ -431,6 +435,31 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             let refusal = format!("{label} must be between 0 (off) and {max}.");
             next.push((key, whole(value, 0.0, max, &refusal)?));
         }
+    }
+    if let Some(value) = given("afkMinutes") {
+        let refusal = format!(
+            "The AFK timeout must be a whole number from {} to {}.",
+            crate::afk::MIN_MINUTES,
+            crate::afk::MAX_MINUTES
+        );
+        let (min, max) = (
+            crate::afk::MIN_MINUTES as f64,
+            crate::afk::MAX_MINUTES as f64,
+        );
+        next.push(("afkMinutes", whole(value, min, max, &refusal)?));
+    }
+    // A channel that may be the AFK channel, or "" (or null) for none.
+    if let Some(value) = given("afkChannel") {
+        let id = match value {
+            Value::Null => String::new(),
+            value => text(value).trim().to_owned(),
+        };
+        if !id.is_empty()
+            && let Some((_, refusal)) = crate::afk::refusal(db, &id)?
+        {
+            return Err(refusal.into());
+        }
+        next.push(("afkChannel", id));
     }
     if let Some(value) = given("filesQuotaMb") {
         let refusal = "The file storage limit must be at least 1 MB.";

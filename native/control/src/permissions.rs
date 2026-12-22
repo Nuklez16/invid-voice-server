@@ -401,6 +401,7 @@ pub(crate) fn voice(
     // Silencing others is a server permission, the same in every channel.
     let moderate = access.server().contains(Mute);
     let mut rights = HashMap::new();
+    let afk = crate::afk::current(tx)?;
     let mut stmt = tx.prepare_cached(
         "SELECT id,bitrate,screenshare,user_limit,name,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),(SELECT value FROM settings WHERE key='channelPassword.' || channels.id AND value<>'') FROM channels WHERE kind='voice'",
     )?;
@@ -411,19 +412,25 @@ pub(crate) fn voice(
         if !grants.contains(View) {
             continue;
         }
+        // In the AFK channel nobody talks, shares or starts watch together.
+        let afk = (afk.as_ref())
+            .filter(|(afk, _)| *afk == id)
+            .map(|(_, minutes)| *minutes);
+        let open = afk.is_none();
         rights.insert(
             id,
             crate::device::Voice {
                 connect: grants.contains(Connect),
-                speak: grants.contains(Speak),
-                share: grants.contains(Share) && r.get::<_, bool>(2)?,
+                speak: open && grants.contains(Speak),
+                share: open && grants.contains(Share) && r.get::<_, bool>(2)?,
                 bitrate: u32::try_from(r.get::<_, i64>(1)?)?.clamp(6000, 510_000),
                 audio_mode: r.get(5)?,
                 limit: u32::try_from(r.get::<_, i64>(3)?.max(0))?,
                 password: r.get(6)?,
                 name: r.get(4)?,
-                watch: grants.contains(StartWatch),
+                watch: open && grants.contains(StartWatch),
                 moderate,
+                afk,
             },
         );
     }
@@ -440,6 +447,7 @@ pub(crate) fn sidebar(
     let mut channels = Vec::new();
     let mut permissions = serde_json::Map::new();
     let mut used = HashSet::new();
+    let afk = crate::afk::current(tx)?;
     let mut stmt = tx.prepare_cached("SELECT id,name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),EXISTS(SELECT 1 FROM settings WHERE key='channelPassword.' || channels.id AND value<>'') FROM channels WHERE kind != 'thread' ORDER BY position,created_at")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -469,9 +477,14 @@ pub(crate) fn sidebar(
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))
+        // Nobody talks, shares or starts watch together in the AFK channel.
+        .filter(|p| {
+            !(afk.as_ref().is_some_and(|(afk, _)| *afk == id)
+                && matches!(p, Speak | Share | StartWatch))
+        })
         .collect();
         permissions.insert(id.clone(), serde_json::to_value(allowed)?);
-        channels.push(json!({
+        let mut channel = json!({
             "id":id,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
             "topic":r.get::<_,String>(3)?,"position":r.get::<_,i64>(4)?,
             "parentId":r.get::<_,Option<String>>(5)?,"codec":"opus","bitrate":r.get::<_,i64>(6)?,
@@ -479,7 +492,9 @@ pub(crate) fn sidebar(
             "slowmode":r.get::<_,i64>(9)?,"categoryId":category,
             "description":r.get::<_,String>(11)?,"userLimit":r.get::<_,i64>(12)?,"audioMode":r.get::<_,String>(13)?,
             "hasPassword":r.get::<_,bool>(14)?
-        }));
+        });
+        crate::afk::mark(&mut channel, afk.as_ref());
+        channels.push(channel);
     }
     let mut categories = Vec::new();
     let mut stmt=tx.prepare_cached("SELECT id,name,icon,position,image_file IS NOT NULL,image_version FROM categories ORDER BY position,created_at")?;

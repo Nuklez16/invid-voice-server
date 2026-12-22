@@ -68,6 +68,10 @@ export interface Channel {
   userLimit: number;
   /** Whether joining needs a password. The password itself is never sent. */
   hasPassword: boolean;
+  /** The AFK channel, where idle people are moved and nobody talks; at most one. */
+  isAfk?: boolean;
+  /** On the AFK channel only: minutes idle before someone is moved there. */
+  afkMinutes?: number;
 }
 
 /** A heading channels are grouped under in the app. */
@@ -167,6 +171,10 @@ export interface Settings {
   spamMentions: number;
   spamAttachments: number;
   spamNewMemberMinutes: number;
+  /** The AFK channel's id, or "" for none. */
+  afkChannel: string;
+  /** Minutes idle before someone is moved to the AFK channel, 1 to 240. */
+  afkMinutes: number;
 }
 
 export interface Emoji {
