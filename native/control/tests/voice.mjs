@@ -69,7 +69,7 @@ try {
   });
 
   /** Signs in, opens the QUIC session and registers a device. */
-  async function connect(id, name, device = makeDevice(id)) {
+  async function connect(id, name, device = makeDevice(id), init = {}) {
     const grant = await login({ pass: issuer.pass(server, { id, name }), protocol: 2, deviceId: device.deviceId });
     assert.equal(grant.status, 200, JSON.stringify(grant));
     const process = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
@@ -109,7 +109,7 @@ try {
       },
     };
     clients.push(client);
-    client.send({ cert: pair.cert, port: grant.port, ticket: grant.ticket });
+    client.send({ cert: pair.cert, port: grant.port, ticket: grant.ticket, ...init });
     const hello = await client.next(r => r.event === "hello");
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
@@ -444,8 +444,13 @@ try {
   assert.deepEqual((await phone.next(r => r.event === "member.known" && r.member.userId === 9)).member, { userId: 9, name: "gil", roleIds: [], lastSeen: null });
   assert.equal((await phone.ask({ op: "member.roles", userId: 9, roleIds: [mods.id] })).ok, true);
   await gil.next(r => r.event === "me" && r.me.roles.length);
+  const forget = (client, event) => client.seen.splice(0, client.seen.length, ...client.seen.filter(r => r.event !== event));
+  forget(phone, "presence");
   assert.equal((await gil.ask({ op: "member.leave" })).ok, true);
   assert.equal((await gil.next(r => r.event === "left")).reason, "");
+  // Everyone else is told why someone's last session went, before presence drops them.
+  const goneOrPresence = r => (r.event === "member.gone" && r.userId === 9) || (r.event === "presence" && !r.members.some(m => m.id === 9));
+  assert.deepEqual(await phone.next(goneOrPresence), { event: "member.gone", userId: 9, username: "gil", cause: "left" });
   assert.equal((await phone.next(r => r.event === "member.forgotten")).userId, 9);
   await phone.next(r => r.event === "devices" && !r.devices.some(d => d.userId === 9));
   await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
@@ -455,9 +460,25 @@ try {
   const rejoined = (await phone.next(r => r.event === "member.known" && r.member.userId === 9 && r.member.lastSeen)).member;
   assert(rejoined.roleIds.length === 0 && rejoined.lastSeen > 0, JSON.stringify(rejoined));
   assert.deepEqual(fresh.me.me.roles, []);
-  fresh.process.stdin.end();
+  // The same device connecting again says nothing to others: they never left.
+  const fresher = await connect(9, "gil", gil.device);
+  assert.equal((await fresh.next(r => r.event === "replaced")).event, "replaced");
   await once(fresh.process, "exit", { signal: AbortSignal.timeout(8000) });
+  assert(await phone.quiet(r => r.event === "member.gone" && r.userId === 9, 600), "member.gone for a replaced connection");
+  // Hanging up is "closed".
+  forget(phone, "presence");
+  fresher.process.stdin.end();
+  await once(fresher.process, "exit", { signal: AbortSignal.timeout(8000) });
+  assert.deepEqual(await phone.next(goneOrPresence), { event: "member.gone", userId: 9, username: "gil", cause: "closed" });
   await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 9));
+  // A connection that stops answering, without closing, is "lost".
+  const kim = await connect(12, "kim", undefined, { idleMs: 1500 });
+  await phone.next(r => r.event === "presence" && r.members.some(m => m.id === 12));
+  forget(phone, "presence");
+  kim.process.kill("SIGKILL");
+  const killed = r => (r.event === "member.gone" && r.userId === 12) || (r.event === "presence" && !r.members.some(m => m.id === 12));
+  assert.deepEqual(await phone.next(killed, 8000), { event: "member.gone", userId: 12, username: "kim", cause: "lost" });
+  await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 12));
 
   // Text archive keys: the server checks a commit's shape, signer and recipients, stores the wraps and passes them on.
   assert.equal(ben.history.history, null);
@@ -792,10 +813,13 @@ try {
   assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: studio.id })).ok, true);
   const moved = await ben.next(r => r.event === "moved");
   assert.deepEqual([moved.channelId, moved.reason], [studio.id, "ana moved you to Studio."]);
+  assert.deepEqual(await phone.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: studio.id, by: "ana" });
   await negotiate(studio.id, [ben]);
   await negotiate(lobby.id, [phone]);
   assert.equal((await phone.ask({ op: "member.move", userId: 2, channelId: null })).ok, true);
   assert.deepEqual((await ben.next(r => r.event === "moved")).channelId, null);
+  assert.deepEqual(await phone.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: null, by: "ana" });
+  assert(await ben.quiet(r => r.event === "member.moved"), "the person moved is told with moved, not member.moved");
   assert.equal((await ben.next(r => r.event === "voice.grant" && r.epoch === 0)).epoch, 0);
   await phone.next(r => r.event === "presence" && r.members.find(m => m.id === 2)?.channelId === null);
 
@@ -805,7 +829,8 @@ try {
 
   // A kick gives its reason, ends every session of that person and frees their place.
   assert.equal((await phone.ask({ op: "member.kick", userId: 3, reason: " round is over " })).ok, true);
-  assert.equal((await back.next(r => r.event === "kicked")).reason, "round is over");
+  assert.deepEqual(await back.next(r => r.event === "kicked"), { event: "kicked", reason: "round is over", by: "ana" });
+  assert.deepEqual(await phone.next(r => r.event === "member.gone" && r.userId === 3), { event: "member.gone", userId: 3, username: "cal", cause: "kicked", by: "ana", reason: "round is over" });
   await once(back.process, "exit", { signal: AbortSignal.timeout(8000) });
   await phone.next(r => r.event === "presence" && !r.members.some(m => m.id === 3));
   assert.equal((await ben.ask({ op: "channel.join", channelId: small.id })).ok, true);
@@ -813,7 +838,8 @@ try {
 
   // A ban does the same, removes their devices from everyone's list and refuses them from then on.
   assert.equal((await phone.ask({ op: "member.ban", userId: 2, reason: "spam" })).ok, true);
-  assert.equal((await ben.next(r => r.event === "banned")).reason, "spam");
+  assert.deepEqual(await ben.next(r => r.event === "banned"), { event: "banned", reason: "spam", by: "ana" });
+  assert.deepEqual(await phone.next(r => r.event === "member.gone" && r.userId === 2), { event: "member.gone", userId: 2, username: "ben", cause: "banned", by: "ana", reason: "spam" });
   await once(ben.process, "exit", { signal: AbortSignal.timeout(8000) });
   assert.equal((await phone.next(r => r.event === "member.forgotten")).userId, 2);
   const listed = (await phone.next(r => r.event === "devices" && !r.devices.some(d => d.userId === 2))).devices;

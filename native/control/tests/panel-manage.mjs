@@ -109,6 +109,10 @@ try {
         client.send({ id, ...record });
         return client.next(r => r.re === id);
       },
+      /** Whether nothing matching arrives within `wait` ms. */
+      async quiet(matches, wait = 400) {
+        try { await client.next(matches, wait); return false; } catch { return true; }
+      },
     };
     client.send({ cert, port: grant.port, ticket: grant.ticket });
     const hello = await client.next(r => r.event === "hello");
@@ -175,8 +179,12 @@ try {
   await good("POST", "/members/2/mute", { muted: true });
   assert.equal((await ben.next(r => r.event === "me" && r.me.serverMuted)).me.serverMuted, true);
   await good("POST", "/members/2/mute", { muted: false });
+  await good("POST", "/members/2/move", { channelId: lobby });
+  assert.equal((await ben.next(r => r.event === "moved")).channelId, lobby);
+  assert.deepEqual(await ana.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: lobby, by: "panel" });
   await good("POST", "/members/2/move", { channelId: null });
-  assert.equal((await ben.next(r => r.event === "moved")).channelId, null);
+  assert.equal((await ben.next(r => r.event === "moved" && r.channelId === null)).channelId, null);
+  assert.deepEqual(await ana.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: null, by: "panel" });
   await good("POST", "/members/2/timeout", { minutes: 5 });
   assert((await ben.next(r => r.event === "me" && r.me.timeoutUntil)).me.timeoutUntil > Date.now());
   await good("POST", "/members/2/timeout", { minutes: 0 });
@@ -206,7 +214,8 @@ try {
   store.close();
 
   await good("POST", "/members/2/kick", { reason: "break" });
-  assert.equal((await ben.next(r => r.event === "kicked")).reason, "break");
+  assert.deepEqual(await ben.next(r => r.event === "kicked"), { event: "kicked", reason: "break", by: "panel" });
+  assert.deepEqual(await ana.next(r => r.event === "member.gone" && r.userId === 2), { event: "member.gone", userId: 2, username: "ben", cause: "kicked", by: "panel", reason: "break" });
   await good("POST", "/members/2/ban", { reason: "spam" });
   store = new Store(join(data, "voice.db"));
   const bans = (await good("GET", "/bans")).bans;
@@ -314,6 +323,22 @@ try {
     assert(details.includes(entry), `no audit entry ${entry}: ${details.join(" ")}`);
   }
   assert(!details.some(entry => entry.includes("tactics")), details.join(" "));
+
+  // Voice stopped from the panel, and a restart, say which they are.
+  const dan = await connect(4, "dan");
+  await good("POST", "/voice", { action: "stop" });
+  assert.deepEqual(await ana.next(r => r.event === "closing"), { event: "closing", reason: "Voice was stopped from the panel.", kind: "voice_off" });
+  assert.equal((await dan.next(r => r.event === "closing")).kind, "voice_off");
+  assert(await dan.quiet(r => r.event === "member.gone" && r.userId === 1, 300), "member.gone while voice stops");
+  await good("POST", "/voice", { action: "start" });
+  const fay = await connect(6, "fay");
+  await good("POST", "/voice", { action: "restart" });
+  assert.equal((await fay.next(r => r.event === "closing")).kind, "restart");
+  const eli = await connect(5, "eli");
+  const mark = log.length;
+  await good("POST", "/restart", {});
+  assert.deepEqual(await eli.next(r => r.event === "closing"), { event: "closing", reason: "The server is restarting.", kind: "restart" });
+  for (const end = Date.now() + 15000; !log.slice(mark).some(line => line.includes("Web panel: ")); await sleep(50)) assert(Date.now() < end, log.join("\n"));
   child.kill("SIGTERM");
   assert.equal((await once(child, "exit"))[0], 0);
   console.log("The web panel managed channels, roles and people on a live server");

@@ -45,8 +45,9 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `poll.create` | Polls: the `poll.create`, `poll.vote` and `poll.end` requests, a message's `poll`, and the `poll.create` permission |
 | `watch` | Watch together: the `watch.*` requests, the `watch.state` and `watch.notice` events, and the `watch.start` permission |
 | `watch.stop` | The `watch.stop` request, which ends a watch together session for everyone |
+| `member.gone` | The `member.gone` and `member.moved` events, `by` on `kicked` and `banned`, and `kind` on `closing` |
 
-The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, and `watch.stop` 1.5.0 or later. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch` and `watch.stop` by name: an empty or missing list means a server without them.
+The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, `watch.stop` 1.5.0 or later, and `member.gone` a later server than 1.5.1. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch`, `watch.stop` and `member.gone` by name: an empty or missing list means a server without them.
 
 ## Live connection
 
@@ -82,6 +83,8 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `member.known` | `member` | Someone was first seen (their first sign-in), their name changed (names come from Invid.au at sign-in), their roles changed, or they were unbanned. `member` is one entry as in `member.list`; replace the entry with that `userId`. To everyone. Never sent of a banned person. When one change (a role edited or deleted) alters the roles of more than 20 people, `member.refresh` is sent instead |
 | `member.refresh` | (none) | Many people's entries changed at once (a role held by more than 20 people was changed or deleted). Fetch `member.list` again from the start and replace yours. To everyone. Sent instead of a `member.known` for each of them |
 | `member.forgotten` | `userId` | Someone left the server's roster (they were banned, or left with `member.leave`): drop them from your `member.list`. To everyone still connected |
+| `member.gone` | `userId`, `username`, `cause`, `by?`, `reason?` | Someone's last connection ended. `cause` is `closed` (their app hung up), `lost` (time-out, reset or a transport or protocol error), `left` (`member.leave`), `kicked` or `banned`; for those two `by` is the moderator's name (`panel` from the web panel; left out for a ban made by another program) and `reason` is there when one was given. To everyone else connected, before the `presence` that leaves them out. Not sent while another of their connections stays, for a connection `replaced` by the same device, or when the server closes every session (`closing`). Feature `member.gone` |
+| `member.moved` | `userId`, `channelId`, `by` | A moderator (`by`, `panel` from the web panel) moved someone to `channelId`, or out of voice (null). To everyone who can view that channel (for null, the channel they were in), not the person moved, who gets `moved`. Feature `member.gone` |
 | `me` | `me` | Your roles, server permissions, server mute or time-out changed |
 | `message` | `message` | New text message |
 | `message.updated` | `message`, `edited?` | An edit requires `edited: true` and fresh MLS content. Metadata changes preserve content. A message can also be deleted (`deleted: true`, empty `body`, `sealed: null`) |
@@ -91,10 +94,10 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `moved` | `channelId`, `reason` | Leave the old media group. A null channel removes you from voice. |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
 | `server` | `server` | The server was renamed, or its default name colour changed. `server` is `{ id, name, version, nameColour }`, as in `hello`; `nameColour` is `#rrggbb` for people whose roles have no colour, or `null` for the app's own text colour |
-| `kicked`, `banned` | `reason` | You were removed; the connection closes with code 4002 |
+| `kicked`, `banned` | `reason`, `by` | You were removed by `by` (the moderator's name, `panel` from the web panel); the connection closes with code 4002 |
 | `left` | `reason` (empty) | Your `member.leave` went through; the connection closes with code 4002. Don't reconnect |
 | `replaced` | | You connected from somewhere else |
-| `closing` | `reason` | The server is shutting down or restarting |
+| `closing` | `reason`, `kind` | The server is ending every session. `kind` is `shutdown` (the service is stopping), `restart` (restarted, or voice restarted, from the web panel), `voice_off` (voice stopped from the web panel) or `update` (stopped by the updater to install a new version) |
 
 Shapes: a **channel** is `{ id, name, kind, topic, position, parentId, codec, bitrate, screenshare, isDefault, slowmode, categoryId, description, userLimit }`; `codec` is `"opus"`. `kind` is `"voice"` (joined to talk, and has a chat) or `"text"` (chat only: history, typing, reactions, attachments and files, but no voice); it is set when the channel is made and never changes. `bitrate` and `screenshare` mean nothing for a text channel. `slowmode` is seconds between one person's messages (0 is off). The default channel is always a voice channel. `parentId` is null except on threads. `categoryId` is the category it is listed under, or null. `description` is up to 2000 characters and may hold line breaks (`""` for none). `userLimit` is the most people in a voice channel at once, 0 to 99, 0 meaning no limit; it is always 0 on a text channel. `audioMode` is `"voice"` or `"music"`. `hasPassword` is whether joining needs a password (feature `channel.password`); always false on a text channel and the default channel. The password itself, or anything derived from it, is never sent.
 

@@ -488,9 +488,13 @@ impl Panel {
                     store::audit(db, ACTOR, &format!("voice.{done}"), "").map_err(broken)
                 })
                 .await?;
+                // Taken up now: a sign-in that saw the write first would
+                // take it for another program's and stop serving.
+                self.sessions.reread().await;
                 log::info("panel", format!("Voice service: {action}"));
                 if action != "start" {
-                    self.sessions.enable(false);
+                    self.sessions
+                        .disable(if stop { "voice_off" } else { "restart" });
                 }
                 self.sessions.enable(!stop);
                 let state = if stop { "stopped" } else { "running" };

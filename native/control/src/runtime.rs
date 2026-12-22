@@ -293,7 +293,12 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         let stop = async {
             stopped().await;
             log::info("server", "Stopping");
-            sessions.close_all("The server is shutting down.");
+            // The updater marks an install it is running before the
+            // installer stops the service.
+            match crate::updater::installing(&data) {
+                true => sessions.close_all("The server is updating.", "update"),
+                false => sessions.close_all("The server is shutting down.", "shutdown"),
+            }
             // Long enough for the last records to leave.
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
@@ -358,7 +363,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             // Long enough for the panel's reply to leave.
             tokio::time::sleep(Duration::from_millis(200)).await;
             log::info("server", "Restarting");
-            sessions.close_all("The server is restarting.");
+            sessions.close_all("The server is restarting.", "restart");
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
         let result: io::Result<bool> = tokio::select! {

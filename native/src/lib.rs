@@ -588,6 +588,15 @@ async fn serve(
         tokio::select! {r=report=>r,r=streams=>r,r=datagrams=>r}
     }
     .await;
+    // How it ended, read before closing here makes it "locally closed". A
+    // peer that closes right after ending a stream is given a moment.
+    let mut reason = conn.close_reason();
+    if reason.is_none() && result.is_err() {
+        reason = timeout(Duration::from_millis(250), conn.closed())
+            .await
+            .ok();
+    }
+    let cause = cause(reason.as_ref());
     conn.close(0u32.into(), b"closed");
     let removed = {
         let mut rooms = state.lock().unwrap();
@@ -603,9 +612,25 @@ async fn serve(
         }
     };
     if removed {
-        events.send(json!({"event":"left","session":id})).await?;
+        events
+            .send(json!({"event":"left","session":id,"cause":cause}))
+            .await?;
     }
     result
+}
+
+/// Why a connection ended, as others are told: `closed` when the app hung up
+/// (application close code 0), otherwise `lost` (a time-out, a reset, a
+/// transport or protocol error, or this side closing it as a slow consumer).
+fn cause(reason: Option<&quinn::ConnectionError>) -> &'static str {
+    match reason {
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == quinn::VarInt::from_u32(0) =>
+        {
+            "closed"
+        }
+        _ => "lost",
+    }
 }
 
 impl Grant {
@@ -816,6 +841,31 @@ mod tests {
             .collect();
         assert_eq!(many.len(), PENDING_TOTAL);
         assert!(Pass::take(&gate, "198.51.100.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn only_a_clean_hang_up_counts_as_closed() {
+        use quinn::{
+            ApplicationClose, ConnectionClose, ConnectionError, TransportErrorCode, VarInt,
+        };
+        let app = |code: u32| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(code),
+                reason: Bytes::from_static(b"session ended"),
+            })
+        };
+        assert_eq!(cause(Some(&app(0))), "closed");
+        assert_eq!(cause(Some(&app(1))), "lost");
+        assert_eq!(cause(Some(&ConnectionError::TimedOut)), "lost");
+        assert_eq!(cause(Some(&ConnectionError::Reset)), "lost");
+        assert_eq!(cause(Some(&ConnectionError::LocallyClosed)), "lost");
+        let transport = ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: TransportErrorCode::PROTOCOL_VIOLATION,
+            frame_type: None,
+            reason: Bytes::new(),
+        });
+        assert_eq!(cause(Some(&transport)), "lost");
+        assert_eq!(cause(None), "lost");
     }
 
     #[test]

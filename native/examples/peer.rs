@@ -37,9 +37,17 @@ async fn main() -> Result<()> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"invid/2".to_vec()];
     let mut ep = Endpoint::client("127.0.0.1:0".parse()?)?;
-    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls)?,
-    )));
+    let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    // {"idleMs": n}: a short idle time-out, with keep-alives, as the app
+    // uses, so a peer killed without closing is noticed soon.
+    if let Some(ms) = init["idleMs"].as_u64() {
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_idle_timeout(Some(std::time::Duration::from_millis(ms).try_into()?))
+            .keep_alive_interval(Some(std::time::Duration::from_millis(ms / 3)));
+        client.transport_config(Arc::new(transport));
+    }
+    ep.set_default_client_config(client);
     let conn = ep
         .connect(format!("127.0.0.1:{}", init["port"]).parse()?, "localhost")?
         .await?;

@@ -87,6 +87,58 @@ struct Entry {
     flight: Arc<()>,
 }
 
+/// Why a session ends, as everyone else is told when it was the person's
+/// last (`member.gone`).
+#[derive(Clone)]
+enum Gone {
+    /// Nothing is said: the server is stopping, or the device reconnected.
+    Quiet,
+    /// The app hung up.
+    Closed,
+    /// The connection dropped or broke the protocol.
+    Lost,
+    /// They left the server's roster (`member.leave`).
+    Left,
+    /// Kicked or banned, by whom (when known) and why.
+    Out {
+        banned: bool,
+        by: Option<String>,
+        reason: String,
+    },
+}
+
+impl Gone {
+    fn banned(by: Option<String>, reason: String) -> Self {
+        Self::Out {
+            banned: true,
+            by,
+            reason,
+        }
+    }
+
+    /// The `member.gone` record for someone, or None when nothing is said.
+    fn record(&self, user: u64, name: &str) -> Option<Value> {
+        let cause = match self {
+            Self::Quiet => return None,
+            Self::Closed => "closed",
+            Self::Lost => "lost",
+            Self::Left => "left",
+            Self::Out { banned: true, .. } => "banned",
+            Self::Out { .. } => "kicked",
+        };
+        let mut record = json!({"event":"member.gone","userId":user,"username":name,"cause":cause});
+        if let Self::Out { by, reason, .. } = self {
+            if let Some(by) = by {
+                record["by"] = by.as_str().into();
+            }
+            if !reason.is_empty() {
+                record["reason"] = reason.as_str().into();
+            }
+        }
+        Some(record)
+    }
+}
+
 impl Entry {
     /// Count a wrong channel password, forgetting those past the window.
     fn wrong(&mut self, now: Instant) {
@@ -306,7 +358,7 @@ impl Sessions {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in gone {
-                self.drop_entry(&mut entries, &id, false);
+                self.drop_entry(&mut entries, &id, false, Gone::banned(None, String::new()));
             }
         }
         *self.security.banned.write().expect("bans") = Arc::new(bans);
@@ -349,10 +401,17 @@ impl Sessions {
 
     /// Whether applications may sign in. Turning it off ends every session.
     pub(super) fn enable(&self, on: bool) {
-        self.enabled.store(on, Ordering::Release);
-        if !on {
-            self.close_all("Voice was stopped from the panel.");
+        match on {
+            true => self.enabled.store(true, Ordering::Release),
+            false => self.disable("voice_off"),
         }
+    }
+
+    /// Turns sign-in off and ends every session, telling apps `kind`:
+    /// `voice_off`, or `restart` when voice is restarted from the panel.
+    pub(super) fn disable(&self, kind: &str) {
+        self.enabled.store(false, Ordering::Release);
+        self.close_all("Voice was stopped from the panel.", kind);
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -365,14 +424,15 @@ impl Sessions {
     }
 
     /// Tells every connected device the server is going, and ends its session.
-    pub(super) fn close_all(&self, reason: &str) {
+    /// `kind` is `shutdown`, `restart`, `voice_off` or `update`.
+    pub(super) fn close_all(&self, reason: &str, kind: &str) {
         let mut entries = self.entries.lock().expect("sessions");
         let ids: Vec<String> = entries.keys().cloned().collect();
         for id in ids {
             if entries.get(&id).is_some_and(|e| e.member.is_some()) {
-                self.tell(&id, json!({"event":"closing","reason":reason}));
+                self.tell(&id, json!({"event":"closing","reason":reason,"kind":kind}));
             }
-            self.drop_entry(&mut entries, &id, false);
+            self.drop_entry(&mut entries, &id, false, Gone::Quiet);
         }
         self.voice.lock().expect("voice").seats.clear();
     }
@@ -781,7 +841,15 @@ impl Sessions {
 
     /// Remove a session. A device that was in voice keeps its place in the
     /// channel for a while, so a dropped connection can come back to it.
-    fn drop_entry(&self, entries: &mut HashMap<String, Entry>, id: &str, keep_seat: bool) {
+    /// When it was the person's last registered session, everyone else is
+    /// told why (`member.gone`), before `presence` leaves them out.
+    fn drop_entry(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        id: &str,
+        keep_seat: bool,
+        gone: Gone,
+    ) {
         let Some(entry) = entries.remove(id) else {
             return;
         };
@@ -803,6 +871,20 @@ impl Sessions {
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
+                let others: Vec<String> = (entries.iter())
+                    .filter(|(_, e)| e.member.is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if let Some(record) = gone.record(entry.user, &entry.name)
+                    && !others.is_empty()
+                {
+                    let _ = self.relay.apply(Command::Deliver {
+                        session: None,
+                        sessions: others,
+                        record,
+                        text: false,
+                    });
+                }
             }
         }
         if let Some(channel) = entry.channel.clone() {
@@ -936,7 +1018,7 @@ impl Sessions {
                     .collect();
                 for id in ids {
                     owner.tell(&id, json!({"event":"left","reason":""}));
-                    owner.drop_entry(&mut entries, &id, false);
+                    owner.drop_entry(&mut entries, &id, false, Gone::Left);
                 }
             }
         });
@@ -1651,10 +1733,16 @@ impl Sessions {
                     }
                 }
                 let event = if banned { "banned" } else { "kicked" };
+                let by = &change.actor_name;
+                let gone = Gone::Out {
+                    banned,
+                    by: Some(by.clone()),
+                    reason: reason.clone(),
+                };
                 for id in sessions(&entries) {
                     // The reason is queued before the connection is released.
-                    self.tell(&id, json!({"event":event,"reason":reason}));
-                    self.drop_entry(&mut entries, &id, false);
+                    self.tell(&id, json!({"event":event,"reason":reason,"by":by}));
+                    self.drop_entry(&mut entries, &id, false, gone.clone());
                 }
                 if banned {
                     // Out of the member list, and their devices are no
@@ -1687,6 +1775,7 @@ impl Sessions {
                     None => format!("{by} removed you from the channel."),
                 };
                 self.voice.lock().expect("voice").seats.remove(&target);
+                let from = entries.get(main).and_then(|e| e.channel.clone());
                 for id in &ids {
                     let entry = entries.get_mut(id).expect("listed session");
                     if id == main {
@@ -1701,6 +1790,25 @@ impl Sessions {
                             id,
                             json!({"event":"voice.elsewhere","channelId":destination}),
                         );
+                    }
+                }
+                // Everyone else who can see where they went (or, taken out
+                // of voice, where they were) learns who moved them.
+                if let Some(seen) = destination.as_ref().or(from.as_ref()) {
+                    let bystanders: Vec<String> = (entries.iter())
+                        .filter(|(_, e)| {
+                            e.member.is_some() && e.user != target && e.visible.contains(seen)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if !bystanders.is_empty() {
+                        let _ = self.relay.apply(Command::Deliver {
+                            session: None,
+                            sessions: bystanders,
+                            record: json!({"event":"member.moved","userId":target,
+                                "channelId":destination,"by":by}),
+                            text: false,
+                        });
                     }
                 }
                 self.changed.notify_one();
@@ -1920,7 +2028,7 @@ impl Sessions {
         match outcome {
             Ok(reply) => {
                 if !self.tell(id, reply) {
-                    self.drop_entry(&mut entries, id, true);
+                    self.drop_entry(&mut entries, id, true, Gone::Lost);
                 }
             }
             Err(verify) => {
@@ -2433,7 +2541,7 @@ impl Sessions {
                 // The device reconnected: its place in voice stays for it,
                 // and the connection it replaces is told why it ends.
                 self.tell(&old, json!({"event":"replaced"}));
-                self.drop_entry(&mut entries, &old, true);
+                self.drop_entry(&mut entries, &old, true, Gone::Quiet);
             }
             let order = {
                 let mut state = self.voice.lock().expect("voice");
@@ -2493,7 +2601,7 @@ impl Sessions {
             self.refresh(&mut entries);
             return;
         }
-        self.drop_entry(&mut entries, id, false);
+        self.drop_entry(&mut entries, id, false, Gone::Quiet);
     }
 
     pub(super) fn event(self: &Arc<Self>, event: Value) {
@@ -2540,7 +2648,7 @@ impl Sessions {
                 Err(busy) => busy,
             };
             if !self.tell_text(id, reply) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2589,7 +2697,7 @@ impl Sessions {
             if self.tell(id, reply) {
                 return;
             }
-            self.drop_entry(&mut entries, id, true);
+            self.drop_entry(&mut entries, id, true, Gone::Lost);
             return;
         }
         let Some(entry) = entries.get_mut(id) else {
@@ -2611,7 +2719,7 @@ impl Sessions {
                 Err(busy) => Some(busy),
             };
             if reply.is_some_and(|reply| !self.tell(id, reply)) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2632,7 +2740,7 @@ impl Sessions {
                 Err(busy) => busy,
             };
             if !self.tell(id, reply) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2656,7 +2764,7 @@ impl Sessions {
                 false => self.tell(id, reply),
             };
             if reply.is_some_and(|reply| !told(reply)) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2678,7 +2786,7 @@ impl Sessions {
                 self.refresh(&mut entries);
             }
             if !sent {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2791,7 +2899,7 @@ impl Sessions {
                 false => self.tell(id, reply),
             };
             if !told {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2824,7 +2932,11 @@ impl Sessions {
         }
         // The connection ended or broke the protocol. Its place in a
         // channel is kept for a while in case it dropped.
-        self.drop_entry(&mut entries, id, true);
+        let gone = match (event["event"].as_str(), event["cause"].as_str()) {
+            (Some("left"), Some("closed")) => Gone::Closed,
+            _ => Gone::Lost,
+        };
+        self.drop_entry(&mut entries, id, true, gone);
     }
 }
 

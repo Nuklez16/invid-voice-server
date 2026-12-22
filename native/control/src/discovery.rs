@@ -40,6 +40,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "poll.create",
     "watch",
     "watch.stop",
+    "member.gone",
 ];
 
 #[derive(Serialize, Clone)]
