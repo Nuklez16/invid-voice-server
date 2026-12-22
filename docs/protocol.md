@@ -52,7 +52,7 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `channel.afk` | The AFK channel: a channel's `isAfk` and `afkMinutes`, the same fields of `channel.update`, `cause` on `moved` and `member.moved`, and moving idle members (see `activity`) |
 | `link.preview` | Link previews in channel chat: `previewIds` on `text.send` and `text.edit`, and a message's `previews` (see Chat attachments) |
 
-The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, `watch.stop` 1.5.0 or later, and `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` a later server than 1.5.1. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch`, `watch.stop`, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` by name: an empty or missing list means a server without them.
+The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, `watch.stop` 1.5.0 or later, and `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` 1.6.0 or later. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch`, `watch.stop`, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` by name: an empty or missing list means a server without them.
 
 ## Live connection
 
