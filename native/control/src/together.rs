@@ -250,6 +250,26 @@ impl Together {
         self.sessions.get(channel)
     }
 
+    /// The `watch.sync` events owed now: one for each channel where
+    /// something is playing, by channel. Paused sessions and sessions
+    /// with nothing current have none.
+    pub fn syncs(&self, now_ms: u64) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> = (self.sessions.iter())
+            .filter(|(_, s)| s.playing)
+            .filter_map(|(channel, s)| {
+                let item = s.current.as_ref()?;
+                Some((
+                    channel.clone(),
+                    json!({"event":"watch.sync","channelId":channel,
+                    "itemId":item.id,"playing":true,"positionMs":s.position_ms,
+                    "atMs":s.at_ms,"nowMs":now_ms}),
+                ))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// The `watch.state` event for a channel.
     pub fn state(&self, channel: &str, now_ms: u64) -> Value {
         json!({"event":"watch.state","channelId":channel,
@@ -642,6 +662,34 @@ mod tests {
 
     fn ids(items: &[Item]) -> Vec<&str> {
         items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    #[test]
+    fn only_playing_sessions_are_synced() {
+        let mut t = started();
+        let item = session(&t).current.clone().unwrap().id;
+        let syncs = t.syncs(5_000);
+        assert_eq!(
+            syncs,
+            vec![(
+                ROOM.to_string(),
+                json!({"event":"watch.sync","channelId":ROOM,"itemId":item,"playing":true,
+                    "positionMs":0,"atMs":1_000,"nowMs":5_000})
+            )]
+        );
+        ask(
+            &mut t,
+            who(ANA),
+            json!({"op":"watch.pause","positionMs":42}),
+        )
+        .unwrap();
+        assert!(t.syncs(6_000).is_empty());
+        ask(&mut t, who(ANA), json!({"op":"watch.play","positionMs":42})).unwrap();
+        assert_eq!(t.syncs(6_000)[0].1["positionMs"], 42);
+        // Nothing current: the session stays, but nothing plays.
+        ask(&mut t, who(ANA), json!({"op":"watch.skip"})).unwrap();
+        assert!(t.session(ROOM).is_some());
+        assert!(t.syncs(7_000).is_empty());
     }
 
     #[test]

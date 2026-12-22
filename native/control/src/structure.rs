@@ -514,7 +514,8 @@ fn role_op(
 // Channels and categories
 
 fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
-    tx.query_row(
+    let afk = crate::afk::current(tx).map_err(failed)?;
+    let mut channel = tx.query_row(
         "SELECT name,kind,topic,position,parent_id,bitrate,screenshare,is_default,slowmode,category_id,description,user_limit,COALESCE((SELECT value FROM settings WHERE key='channelAudioMode.' || channels.id),'voice'),EXISTS(SELECT 1 FROM settings WHERE key='channelPassword.' || channels.id AND value<>'') FROM channels WHERE id=?1",
         [id],
         |r| {
@@ -526,7 +527,9 @@ fn channel_json(tx: &Transaction<'_>, id: &str) -> Result<Value, Refused> {
                 "description":r.get::<_,String>(10)?,"userLimit":r.get::<_,i64>(11)?,"audioMode":r.get::<_,String>(12)?,"hasPassword":r.get::<_,bool>(13)?}))
         },
     )
-    .map_err(failed)
+    .map_err(failed)?;
+    crate::afk::mark(&mut channel, afk.as_ref());
+    Ok(channel)
 }
 
 /// Store the optional setting outside the shared legacy schema so the older
@@ -771,6 +774,30 @@ fn channel_op(
                 ));
             }
             let default = record["isDefault"] == true;
+            // The AFK channel: this one, as it was and as asked.
+            let afk = crate::afk::current(tx).map_err(failed)?;
+            let was_afk = afk.as_ref().is_some_and(|(afk, _)| *afk == current.id);
+            let make_afk = match record.get("isAfk") {
+                None => None,
+                Some(Value::Bool(on)) => Some(*on),
+                Some(_) => return Err(("invalid", "isAfk is true or false.".into())),
+            };
+            let afk_after = make_afk.unwrap_or(was_afk);
+            if make_afk == Some(true) && current.kind != "voice" {
+                return Err(("invalid", crate::afk::NOT_VOICE.into()));
+            }
+            let afk_minutes = match record.get("afkMinutes") {
+                None => None,
+                Some(value) => Some(whole(
+                    value,
+                    crate::afk::MIN_MINUTES,
+                    crate::afk::MAX_MINUTES,
+                    "The AFK timeout",
+                )?),
+            };
+            if afk_minutes.is_some() && !afk_after {
+                return Err(("invalid", "Only the AFK channel has an AFK timeout.".into()));
+            }
             if default && current.kind == "text" {
                 return Err((
                     "invalid",
@@ -829,6 +856,34 @@ fn channel_op(
                         .into(),
                 ));
             }
+            if afk_after && (current.default || default) {
+                return Err(match make_afk {
+                    Some(true) => ("invalid", crate::afk::NOT_DEFAULT.into()),
+                    _ => (
+                        "invalid",
+                        "The AFK channel can't be the default. Stop using it as the AFK channel first."
+                            .into(),
+                    ),
+                });
+            }
+            if afk_after && locked {
+                return Err(match (make_afk, record.get("password").is_some()) {
+                    (Some(true), false) => ("invalid", crate::afk::NO_PASSWORD.into()),
+                    _ => ("invalid", "The AFK channel can't have a password.".into()),
+                });
+            }
+            let store = |key: &str, value: &str| {
+                tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])
+                    .map_err(failed)
+            };
+            match make_afk {
+                Some(true) => store("afkChannel", id)?,
+                Some(false) if was_afk => store("afkChannel", "")?,
+                _ => 0,
+            };
+            if let Some(minutes) = afk_minutes {
+                store("afkMinutes", &minutes.to_string())?;
+            }
             if let Some(value) = record.get("screenshare") {
                 set(tx, "screenshare", &truthy(value), id)?;
             }
@@ -842,10 +897,23 @@ fn channel_op(
             let channel = channel_json(tx, id)?;
             let name = channel["name"].as_str().unwrap_or("");
             // Says the password changed, never what it is.
-            let detail = match (record.get("password").is_some(), had_password, locked) {
-                (true, _, true) => format!("{name}: password set"),
-                (true, true, false) => format!("{name}: password removed"),
-                _ => name.to_owned(),
+            let mut parts = Vec::new();
+            match (record.get("password").is_some(), had_password, locked) {
+                (true, _, true) => parts.push("password set".to_owned()),
+                (true, true, false) => parts.push("password removed".to_owned()),
+                _ => {}
+            }
+            match (was_afk, afk_after) {
+                (false, true) => parts.push("AFK channel".to_owned()),
+                (true, false) => parts.push("no longer the AFK channel".to_owned()),
+                _ => {}
+            }
+            if let Some(minutes) = afk_minutes {
+                parts.push(format!("AFK after {minutes} min"));
+            }
+            let detail = match parts.is_empty() {
+                true => name.to_owned(),
+                false => format!("{name}: {}", parts.join(", ")),
             };
             audit(tx, actor, "channel.update", &detail)?;
             out.reply.insert("channel".into(), channel);
@@ -890,6 +958,12 @@ fn channel_op(
             tx.execute(
                 "DELETE FROM settings WHERE key=?1",
                 [format!("channelPassword.{}", gone.id)],
+            )
+            .map_err(failed)?;
+            // No AFK channel once it is gone.
+            tx.execute(
+                "UPDATE settings SET value='' WHERE key='afkChannel' AND value=?1",
+                [&gone.id],
             )
             .map_err(failed)?;
             audit(tx, actor, "channel.delete", &gone.name)?;

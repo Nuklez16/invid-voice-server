@@ -488,9 +488,13 @@ impl Panel {
                     store::audit(db, ACTOR, &format!("voice.{done}"), "").map_err(broken)
                 })
                 .await?;
+                // Taken up now: a sign-in that saw the write first would
+                // take it for another program's and stop serving.
+                self.sessions.reread().await;
                 log::info("panel", format!("Voice service: {action}"));
                 if action != "start" {
-                    self.sessions.enable(false);
+                    self.sessions
+                        .disable(if stop { "voice_off" } else { "restart" });
                 }
                 self.sessions.enable(!stop);
                 let state = if stop { "stopped" } else { "running" };
@@ -636,6 +640,8 @@ impl Panel {
                 ))
             }
             (&Method::PUT, "/settings") => {
+                let mut body = body;
+                self.set_afk(&mut body).await?;
                 let (restart, settings, auto) = self
                     .with(move |db| {
                         let (restart, _) = store::save_settings(db, &body).map_err(invalid)?;
@@ -744,6 +750,72 @@ impl Panel {
             }
             _ => self.manage(&method, path, body).await,
         }
+    }
+
+    /// Takes `afkChannel` and `afkMinutes` out of a settings change and makes
+    /// what changed with `channel.update`, as an app would, so the same rules
+    /// apply and connected apps hear of it. With no AFK channel the timeout
+    /// is left in `body`, to be kept as an ordinary setting.
+    async fn set_afk(&self, body: &mut Map<String, Value>) -> Result<(), Refusal> {
+        let channel = body.remove("afkChannel");
+        let minutes = body.remove("afkMinutes");
+        if channel.is_none() && minutes.is_none() {
+            return Ok(());
+        }
+        let current = self
+            .with(|db| crate::afk::current(db).map_err(broken))
+            .await?;
+        let wanted = match channel {
+            None => current.as_ref().map(|(id, _)| id.clone()),
+            Some(Value::Null) => None,
+            Some(Value::String(id)) if id.trim().is_empty() => None,
+            Some(Value::String(id)) => Some(id.trim().to_owned()),
+            Some(_) => return Err(invalid("Choose a voice channel, or none.")),
+        };
+        // The form sends numbers as text.
+        let minutes = match minutes {
+            Some(Value::String(text)) => Some(
+                text.trim()
+                    .parse::<f64>()
+                    .map_or(Value::String(text), Value::from),
+            ),
+            other => other,
+        };
+        let stored = current.as_ref().map(|(_, m)| *m);
+        let new_minutes =
+            minutes.filter(|m| m.as_f64() != stored.map(f64::from) || current.is_none());
+        let old = current.map(|(id, _)| id);
+        let update = |id: &str, extra: Map<String, Value>| {
+            let mut record = extra;
+            record.insert("channelId".into(), id.into());
+            record
+        };
+        match (&old, &wanted) {
+            (Some(old), None) => {
+                let record = update(old, Map::from_iter([("isAfk".into(), false.into())]));
+                self.change("channel.update", record).await?;
+            }
+            (_, Some(new)) if old.as_ref() != Some(new) => {
+                let mut extra = Map::from_iter([("isAfk".into(), true.into())]);
+                if let Some(minutes) = &new_minutes {
+                    extra.insert("afkMinutes".into(), minutes.clone());
+                }
+                self.change("channel.update", update(new, extra)).await?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        match (&wanted, new_minutes) {
+            (Some(id), Some(minutes)) => {
+                let extra = Map::from_iter([("afkMinutes".into(), minutes)]);
+                self.change("channel.update", update(id, extra)).await?;
+            }
+            (None, Some(minutes)) => {
+                body.insert("afkMinutes".into(), minutes);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Asks the service for a change, as the panel: every permission, above every role.

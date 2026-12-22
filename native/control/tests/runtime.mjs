@@ -9,7 +9,7 @@ import { request } from "node:https";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -111,7 +111,7 @@ try {
     const lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
     const seen = [];
     let n = 1;
-    const client = { process,
+    const client = { process, seen,
       send: record => process.stdin.write(JSON.stringify(record) + "\n"),
       async next(matches, wait = 10000) {
         const end = Date.now() + wait;
@@ -168,8 +168,11 @@ try {
   // Asked to stop, it tells everyone and exits cleanly.
   child.kill("SIGTERM");
   const closing = await ana.next(r => r.event === "closing");
-  assert.equal(closing.reason, "The server is shutting down.");
-  await ben.next(r => r.event === "closing");
+  assert.deepEqual([closing.reason, closing.kind], ["The server is shutting down.", "shutdown"]);
+  assert.equal((await ben.next(r => r.event === "closing")).kind, "shutdown");
+  // Everyone goes at once: nobody is told of anyone else going.
+  await sleep(300);
+  assert(![...ana.seen, ...ben.seen].some(r => r.event === "member.gone"), JSON.stringify(ben.seen));
   const [status] = child.exitCode === null ? await once(child, "exit") : [child.exitCode];
   assert.equal(status, 0);
 
@@ -179,8 +182,13 @@ try {
   assert(log.some(line => line.endsWith(`Certificate fingerprint: ${fingerprint}`)));
   assert(log.some(line => line.includes(`"The Den" (${info.serverId})`)));
   assert(log.some(line => line.endsWith(`Setup code:     ${code}`)) && !log.some(line => line.includes("Privilege key")));
+  // Stopped while the updater is installing a new version, the server says it is updating.
+  const cal = await connect(3, "cal", { password: "open sesame" });
+  writeFileSync(join(data, "update-status.json"), JSON.stringify({ state: "installing", current: "1.0.0", latest: "9.0.0", target: "9.0.0", message: "", checkedAt: Date.now(), at: Date.now() }));
   child.kill("SIGINT");
+  assert.deepEqual(await cal.next(r => r.event === "closing"), { event: "closing", reason: "The server is updating.", kind: "update" });
   assert.equal((await once(child, "exit"))[0], 0);
+  rmSync(join(data, "update-status.json"));
 
   // The 1.0.0 server opens what this one wrote, and the reverse.
   const store = new Store(join(data, "voice.db"));

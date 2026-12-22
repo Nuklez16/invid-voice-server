@@ -23,6 +23,9 @@ pub(super) struct State {
     pub away: bool,
     pub message: String,
     pub active: Option<Instant>,
+    /// Whether this device has sent `activity` since it registered: only
+    /// then is it moved to the AFK channel when idle.
+    pub reports: bool,
     credit: f64,
     tick: Option<Instant>,
 }
@@ -64,7 +67,10 @@ impl State {
         }
         let now = Instant::now();
         match record["op"].as_str()? {
-            "activity" => self.active = Some(now),
+            "activity" => {
+                self.active = Some(now);
+                self.reports = true;
+            }
             "voice.state" => {
                 let invalid = || json!({"re":re,"ok":false,"error":"invalid","message":"Invalid voice state."});
                 let Ok(state) = Request::deserialize(record) else {

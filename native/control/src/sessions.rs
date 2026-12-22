@@ -85,6 +85,60 @@ struct Entry {
     verifying: bool,
     /// Held once more by each of its hub requests waiting on the database.
     flight: Arc<()>,
+    /// What its app said it can do (`client.caps`), as given.
+    caps: Vec<String>,
+}
+
+/// Why a session ends, as everyone else is told when it was the person's
+/// last (`member.gone`).
+#[derive(Clone)]
+enum Gone {
+    /// Nothing is said: the server is stopping, or the device reconnected.
+    Quiet,
+    /// The app hung up.
+    Closed,
+    /// The connection dropped or broke the protocol.
+    Lost,
+    /// They left the server's roster (`member.leave`).
+    Left,
+    /// Kicked or banned, by whom (when known) and why.
+    Out {
+        banned: bool,
+        by: Option<String>,
+        reason: String,
+    },
+}
+
+impl Gone {
+    fn banned(by: Option<String>, reason: String) -> Self {
+        Self::Out {
+            banned: true,
+            by,
+            reason,
+        }
+    }
+
+    /// The `member.gone` record for someone, or None when nothing is said.
+    fn record(&self, user: u64, name: &str) -> Option<Value> {
+        let cause = match self {
+            Self::Quiet => return None,
+            Self::Closed => "closed",
+            Self::Lost => "lost",
+            Self::Left => "left",
+            Self::Out { banned: true, .. } => "banned",
+            Self::Out { .. } => "kicked",
+        };
+        let mut record = json!({"event":"member.gone","userId":user,"username":name,"cause":cause});
+        if let Self::Out { by, reason, .. } = self {
+            if let Some(by) = by {
+                record["by"] = by.as_str().into();
+            }
+            if !reason.is_empty() {
+                record["reason"] = reason.as_str().into();
+            }
+        }
+        Some(record)
+    }
 }
 
 impl Entry {
@@ -237,6 +291,26 @@ pub(super) struct Sessions {
     /// Bytes of uploads still arriving, which count against the storage limit.
     pub(super) incoming: std::sync::atomic::AtomicI64,
     swept: Mutex<Instant>,
+    /// Keyframe requests and reports on screen shares (`share.feedback`).
+    feedback: Mutex<crate::feedback::Feedback>,
+}
+
+/// The most entries in `client.caps`, and the longest entry.
+const MAX_CAPS: usize = 16;
+const MAX_CAP_LENGTH: usize = 32;
+
+/// How often `watch.sync` goes out while something plays. Debug builds
+/// take `INVID_TEST_WATCH_SYNC_MS` for tests.
+fn watch_sync_every() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("INVID_TEST_WATCH_SYNC_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(10)
 }
 
 /// The server clock, in ms since the Unix epoch.
@@ -280,6 +354,7 @@ impl Sessions {
             voice: Mutex::default(),
             incoming: Default::default(),
             swept: Mutex::new(Instant::now()),
+            feedback: Mutex::default(),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -306,7 +381,7 @@ impl Sessions {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in gone {
-                self.drop_entry(&mut entries, &id, false);
+                self.drop_entry(&mut entries, &id, false, Gone::banned(None, String::new()));
             }
         }
         *self.security.banned.write().expect("bans") = Arc::new(bans);
@@ -349,10 +424,17 @@ impl Sessions {
 
     /// Whether applications may sign in. Turning it off ends every session.
     pub(super) fn enable(&self, on: bool) {
-        self.enabled.store(on, Ordering::Release);
-        if !on {
-            self.close_all("Voice was stopped from the panel.");
+        match on {
+            true => self.enabled.store(true, Ordering::Release),
+            false => self.disable("voice_off"),
         }
+    }
+
+    /// Turns sign-in off and ends every session, telling apps `kind`:
+    /// `voice_off`, or `restart` when voice is restarted from the panel.
+    pub(super) fn disable(&self, kind: &str) {
+        self.enabled.store(false, Ordering::Release);
+        self.close_all("Voice was stopped from the panel.", kind);
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -365,14 +447,15 @@ impl Sessions {
     }
 
     /// Tells every connected device the server is going, and ends its session.
-    pub(super) fn close_all(&self, reason: &str) {
+    /// `kind` is `shutdown`, `restart`, `voice_off` or `update`.
+    pub(super) fn close_all(&self, reason: &str, kind: &str) {
         let mut entries = self.entries.lock().expect("sessions");
         let ids: Vec<String> = entries.keys().cloned().collect();
         for id in ids {
             if entries.get(&id).is_some_and(|e| e.member.is_some()) {
-                self.tell(&id, json!({"event":"closing","reason":reason}));
+                self.tell(&id, json!({"event":"closing","reason":reason,"kind":kind}));
             }
-            self.drop_entry(&mut entries, &id, false);
+            self.drop_entry(&mut entries, &id, false, Gone::Quiet);
         }
         self.voice.lock().expect("voice").seats.clear();
     }
@@ -781,7 +864,15 @@ impl Sessions {
 
     /// Remove a session. A device that was in voice keeps its place in the
     /// channel for a while, so a dropped connection can come back to it.
-    fn drop_entry(&self, entries: &mut HashMap<String, Entry>, id: &str, keep_seat: bool) {
+    /// When it was the person's last registered session, everyone else is
+    /// told why (`member.gone`), before `presence` leaves them out.
+    fn drop_entry(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        id: &str,
+        keep_seat: bool,
+        gone: Gone,
+    ) {
         let Some(entry) = entries.remove(id) else {
             return;
         };
@@ -803,6 +894,20 @@ impl Sessions {
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
+                let others: Vec<String> = (entries.iter())
+                    .filter(|(_, e)| e.member.is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if let Some(record) = gone.record(entry.user, &entry.name)
+                    && !others.is_empty()
+                {
+                    let _ = self.relay.apply(Command::Deliver {
+                        session: None,
+                        sessions: others,
+                        record,
+                        text: false,
+                    });
+                }
             }
         }
         if let Some(channel) = entry.channel.clone() {
@@ -936,7 +1041,7 @@ impl Sessions {
                     .collect();
                 for id in ids {
                     owner.tell(&id, json!({"event":"left","reason":""}));
-                    owner.drop_entry(&mut entries, &id, false);
+                    owner.drop_entry(&mut entries, &id, false, Gone::Left);
                 }
             }
         });
@@ -1512,6 +1617,7 @@ impl Sessions {
                 target,
                 action,
                 online,
+                afk: false,
             };
             let busy = || {
                 (
@@ -1573,6 +1679,7 @@ impl Sessions {
             online: entries
                 .values()
                 .any(|e| e.user == target && e.member.is_some()),
+            afk: false,
         };
         let Some(done) = self.security.database.moderate(request) else {
             return refuse("busy", "The server is busy. Try again.");
@@ -1651,10 +1758,16 @@ impl Sessions {
                     }
                 }
                 let event = if banned { "banned" } else { "kicked" };
+                let by = &change.actor_name;
+                let gone = Gone::Out {
+                    banned,
+                    by: Some(by.clone()),
+                    reason: reason.clone(),
+                };
                 for id in sessions(&entries) {
                     // The reason is queued before the connection is released.
-                    self.tell(&id, json!({"event":event,"reason":reason}));
-                    self.drop_entry(&mut entries, &id, false);
+                    self.tell(&id, json!({"event":event,"reason":reason,"by":by}));
+                    self.drop_entry(&mut entries, &id, false, gone.clone());
                 }
                 if banned {
                     // Out of the member list, and their devices are no
@@ -1687,20 +1800,46 @@ impl Sessions {
                     None => format!("{by} removed you from the channel."),
                 };
                 self.voice.lock().expect("voice").seats.remove(&target);
+                let from = entries.get(main).and_then(|e| e.channel.clone());
                 for id in &ids {
                     let entry = entries.get_mut(id).expect("listed session");
                     if id == main {
                         entry.channel = destination.clone();
-                        self.tell(
-                            id,
-                            json!({"event":"moved","channelId":destination,"reason":reason}),
-                        );
+                        let mut moved =
+                            json!({"event":"moved","channelId":destination,"reason":reason});
+                        if change.afk {
+                            moved["cause"] = json!("afk");
+                        }
+                        self.tell(id, moved);
                     } else if entry.channel.take().is_some() {
                         // Voice is on one device for each person.
                         self.tell(
                             id,
                             json!({"event":"voice.elsewhere","channelId":destination}),
                         );
+                    }
+                }
+                // Everyone else who can see where they went (or, taken out
+                // of voice, where they were) learns who moved them.
+                if let Some(seen) = destination.as_ref().or(from.as_ref()) {
+                    let bystanders: Vec<String> = (entries.iter())
+                        .filter(|(_, e)| {
+                            e.member.is_some() && e.user != target && e.visible.contains(seen)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if !bystanders.is_empty() {
+                        let mut record = json!({"event":"member.moved","userId":target,
+                            "channelId":destination,"by":by});
+                        if change.afk {
+                            record["cause"] = json!("afk");
+                        }
+                        let _ = self.relay.apply(Command::Deliver {
+                            session: None,
+                            sessions: bystanders,
+                            record,
+                            text: false,
+                        });
                     }
                 }
                 self.changed.notify_one();
@@ -1857,7 +1996,10 @@ impl Sessions {
                 );
             }
         }
-        entries.get_mut(id).expect("current session").channel = Some(channel.clone());
+        let entry = entries.get_mut(id).expect("current session");
+        entry.channel = Some(channel.clone());
+        // Joining or switching channel counts as activity.
+        entry.status.active = Some(now);
         self.changed.notify_one();
         self.refresh(entries);
         Ok(json!({"re":re,"ok":true,"channelId":channel}))
@@ -1920,7 +2062,7 @@ impl Sessions {
         match outcome {
             Ok(reply) => {
                 if !self.tell(id, reply) {
-                    self.drop_entry(&mut entries, id, true);
+                    self.drop_entry(&mut entries, id, true, Gone::Lost);
                 }
             }
             Err(verify) => {
@@ -2022,16 +2164,179 @@ impl Sessions {
         json!({"re":re,"ok":true})
     }
 
+    /// `client.caps`, `share.keyframe` and `share.report`: what an app can
+    /// do, and how a screen share it watches arrives.
+    fn lag_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let now = Instant::now();
+        if record["op"] == "client.caps" {
+            let Some(list) = record["caps"].as_array().filter(|l| l.len() <= MAX_CAPS) else {
+                return refuse("invalid", "Say what this app can do.");
+            };
+            let mut caps = Vec::new();
+            for cap in list {
+                let Some(cap) = cap
+                    .as_str()
+                    .filter(|c| !c.is_empty() && c.chars().count() <= MAX_CAP_LENGTH)
+                else {
+                    return refuse("invalid", "Say what this app can do.");
+                };
+                if !caps.iter().any(|c| c == cap) {
+                    caps.push(cap.to_owned());
+                }
+            }
+            let entry = entries.get_mut(id).expect("current session");
+            let red = caps.iter().any(|c| c == "voice.red");
+            if entry.caps != caps {
+                entry.caps = caps;
+                self.changed.notify_one();
+            }
+            let _ = self.relay.apply(Command::Caps {
+                session: id.to_owned(),
+                red,
+            });
+            return json!({"re":re,"ok":true});
+        }
+        // share.keyframe and share.report, about `userId`'s share.
+        let Some(sharer) = record["userId"].as_u64() else {
+            return refuse("invalid", "Say whose screen share.");
+        };
+        let entry = entries.get(id).expect("current session");
+        if sharer == entry.user {
+            return refuse("invalid", "That's your own screen share.");
+        }
+        let (viewer, channel) = (entry.user, entry.channel.clone());
+        // The sharer's session in the caller's voice channel.
+        let to: Vec<String> = match &channel {
+            Some(channel) => (entries.iter())
+                .filter(|(_, e)| {
+                    e.user == sharer && e.member.is_some() && e.channel.as_ref() == Some(channel)
+                })
+                .map(|(id, _)| id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let (Some(channel), false) = (channel, to.is_empty()) else {
+            return refuse("not_found", "That person isn't in your channel.");
+        };
+        let mut feedback = self.feedback.lock().expect("feedback");
+        if record["op"] == "share.keyframe" {
+            if let Some(delivery) = feedback.keyframe(id, viewer, sharer, to, now) {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions: delivery.sessions,
+                    record: delivery.record,
+                    text: false,
+                });
+            }
+        } else {
+            let report = crate::feedback::Report::parse(record);
+            feedback.report(id, viewer, sharer, &channel, report, now);
+        }
+        json!({"re":re,"ok":true})
+    }
+
+    /// Held keyframe requests, `share.reports` once a second and
+    /// `watch.sync` while something plays.
+    pub(super) async fn pulse(&self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (mut reported, mut synced) = (Instant::now(), Instant::now());
+        let sync_every = watch_sync_every();
+        loop {
+            tick.tick().await;
+            let now = Instant::now();
+            let due = self.feedback.lock().expect("feedback").due(now);
+            for delivery in due {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions: delivery.sessions,
+                    record: delivery.record,
+                    text: false,
+                });
+            }
+            if now.duration_since(reported) >= Duration::from_secs(1) {
+                reported = now;
+                self.report();
+            }
+            if now.duration_since(synced) >= sync_every {
+                synced = now;
+                self.sync();
+            }
+        }
+    }
+
+    /// Sends each sharer the reports on their share since last time, with
+    /// what the relay could not queue for each viewer.
+    fn report(&self) {
+        let dropped = self.relay.take_dropped();
+        let entries = self.entries.lock().expect("sessions");
+        let mut by_user: HashMap<(u64, u64), u32> = HashMap::new();
+        for ((session, sharer), count) in dropped {
+            if let Some(entry) = entries.get(&session) {
+                let total = by_user.entry((entry.user, sharer)).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+        let mut feedback = self.feedback.lock().expect("feedback");
+        feedback.forget(|session| entries.contains_key(session));
+        for (sharer, channel, record) in feedback.reports(&by_user) {
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| {
+                    e.user == sharer
+                        && e.member.is_some()
+                        && e.channel.as_deref() == Some(channel.as_str())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+    }
+
+    /// Tells everyone in each channel where something plays where it is.
+    fn sync(&self) {
+        let entries = self.entries.lock().expect("sessions");
+        let voice = self.voice.lock().expect("voice");
+        for (channel, record) in voice.together.syncs(now_ms()) {
+            let sessions: Vec<String> = (entries.iter())
+                .filter(|(_, e)| e.member.is_some() && e.channel.as_deref() == Some(&channel))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
+            }
+        }
+    }
+
     pub(super) async fn monitor(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // A change seen but not yet read (a write landed in between).
         let mut owed = false;
         let mut polls_checked = Instant::now();
+        let mut afk_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
                 continue;
+            }
+            if afk_checked.elapsed() >= crate::afk::every() {
+                afk_checked = Instant::now();
+                self.afk_sweep().await;
             }
             let check = self.security.database.check_policy();
             match tokio::time::timeout(Duration::from_secs(5), check).await {
@@ -2081,6 +2386,84 @@ impl Sessions {
         std::future::pending::<()>().await;
     }
 
+    /// Moves members whose every device has been idle past the AFK channel's
+    /// timeout there, as the web panel would, with `AFK timeout` as the actor.
+    async fn afk_sweep(&self) {
+        let due = {
+            let entries = self.entries.lock().expect("sessions");
+            let voice = self.voice.lock().expect("voice");
+            Self::afk_due(&entries, &voice, Instant::now())
+        };
+        for (target, afk) in due {
+            let request = crate::device::Moderation {
+                actor: 0,
+                actor_name: crate::afk::ACTOR.to_owned(),
+                panel: true,
+                target,
+                action: crate::device::Action::Move(Some(afk)),
+                online: true,
+                afk: true,
+            };
+            let Some(done) = self.security.database.moderate(request) else {
+                return;
+            };
+            // A refusal (they left, or can no longer go there) is left for next time.
+            if let Ok(Ok(change)) = done.await {
+                self.moderated(change);
+            }
+        }
+    }
+
+    /// Who is due a move to the AFK channel now, and that channel.
+    fn afk_due(
+        entries: &HashMap<String, Entry>,
+        voice: &Voice,
+        now: Instant,
+    ) -> Vec<(u64, String)> {
+        // The AFK channel and its timeout, from any rights that name it.
+        let Some((afk, minutes)) = (entries.values())
+            .flat_map(|e| e.voice.iter())
+            .find_map(|(id, rights)| rights.afk.map(|minutes| (id.clone(), minutes)))
+        else {
+            return Vec::new();
+        };
+        let limit = crate::afk::minute().saturating_mul(minutes);
+        let mut users: HashMap<u64, Vec<&Entry>> = HashMap::new();
+        for e in entries.values().filter(|e| e.member.is_some()) {
+            users.entry(e.user).or_default().push(e);
+        }
+        let mut due = Vec::new();
+        for (user, sessions) in users {
+            let channel = sessions.iter().find_map(|e| e.channel.as_deref());
+            let devices: Vec<crate::afk::Device> = (sessions.iter())
+                .map(|e| crate::afk::Device {
+                    idle: now.saturating_duration_since(e.status.active.unwrap_or(e.opened)),
+                    reports: e.status.reports,
+                })
+                .collect();
+            // Sharing a screen someone watches, or where watch together plays.
+            let sharing = channel.is_some_and(|channel| {
+                (voice.watches.get(&user))
+                    .is_some_and(|w| w.channel == channel && !w.sessions.is_empty())
+            });
+            let playing = channel.is_some_and(|channel| {
+                (voice.together.session(channel)).is_some_and(|s| s.playing)
+            });
+            let member = crate::afk::Member {
+                channel,
+                devices: &devices,
+                can_join: (sessions.iter())
+                    .any(|e| e.voice.get(&afk).is_some_and(|rights| rights.connect)),
+                busy: sharing || playing,
+            };
+            if crate::afk::due(&member, &afk, limit) {
+                due.push((user, afk.clone()));
+            }
+        }
+        due.sort_unstable();
+        due
+    }
+
     /// Coalesce registration bursts and serialise once for all verified
     /// recipients. Staged sessions are outside all voice rooms.
     /// Everyone online as `presence` describes them, and the sessions told.
@@ -2111,11 +2494,20 @@ impl Sessions {
                         let away=devices.iter().all(|d|d.status.away);
                         let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
                         let channel = devices.iter().find_map(|d| d.channel.as_deref());
-                        json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":channel,
+                        // What every one of their devices can do.
+                        let mut caps: Vec<&String> = (devices[0].caps.iter())
+                            .filter(|cap| devices.iter().all(|d| d.caps.contains(cap)))
+                            .collect();
+                        caps.sort_unstable();
+                        let mut member = json!({"id":e.user,"username":e.name,"avatar":e.avatar,"channelId":channel,
                         "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
                         "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
                         "awayMessage":message,"roles":member.roles,"devices":devices.len(),
-                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)})
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)});
+                        if !caps.is_empty() {
+                            member["caps"] = json!(caps);
+                        }
+                        member
                     })
                     .collect();
         (members, sessions)
@@ -2316,6 +2708,7 @@ impl Sessions {
                 wrong: Vec::new(),
                 verifying: false,
                 flight: Arc::new(()),
+                caps: Vec::new(),
             },
         );
         Ok(Bytes::from_owner(payload))
@@ -2433,7 +2826,7 @@ impl Sessions {
                 // The device reconnected: its place in voice stays for it,
                 // and the connection it replaces is told why it ends.
                 self.tell(&old, json!({"event":"replaced"}));
-                self.drop_entry(&mut entries, &old, true);
+                self.drop_entry(&mut entries, &old, true, Gone::Quiet);
             }
             let order = {
                 let mut state = self.voice.lock().expect("voice");
@@ -2493,7 +2886,7 @@ impl Sessions {
             self.refresh(&mut entries);
             return;
         }
-        self.drop_entry(&mut entries, id, false);
+        self.drop_entry(&mut entries, id, false, Gone::Quiet);
     }
 
     pub(super) fn event(self: &Arc<Self>, event: Value) {
@@ -2540,7 +2933,7 @@ impl Sessions {
                 Err(busy) => busy,
             };
             if !self.tell_text(id, reply) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2589,7 +2982,7 @@ impl Sessions {
             if self.tell(id, reply) {
                 return;
             }
-            self.drop_entry(&mut entries, id, true);
+            self.drop_entry(&mut entries, id, true, Gone::Lost);
             return;
         }
         let Some(entry) = entries.get_mut(id) else {
@@ -2611,7 +3004,28 @@ impl Sessions {
                 Err(busy) => Some(busy),
             };
             if reply.is_some_and(|reply| !self.tell(id, reply)) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
+            }
+            return;
+        }
+        let Some(entry) = entries.get_mut(id) else {
+            return;
+        };
+        if event["event"] == "record"
+            && event["text"] == false
+            && entry.member.is_some()
+            && matches!(
+                event["record"]["op"].as_str(),
+                Some("client.caps" | "share.keyframe" | "share.report")
+            )
+            && let Some(admitted) = entry.status.admitted(&event["record"])
+        {
+            let reply = match admitted {
+                Ok(()) => self.lag_op(&mut entries, id, &event["record"]),
+                Err(busy) => busy,
+            };
+            if !self.tell(id, reply) {
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2632,7 +3046,7 @@ impl Sessions {
                 Err(busy) => busy,
             };
             if !self.tell(id, reply) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2647,6 +3061,10 @@ impl Sessions {
                 .is_some_and(|op| crate::admin::handles(op) && op.starts_with("text.") == text)
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
+            if admitted.is_ok() && event["record"]["op"] == "text.send" {
+                // Sending a message counts as activity.
+                entry.status.active = Some(Instant::now());
+            }
             let reply = match admitted {
                 Ok(()) => self.administer(&entries, id, &event["record"]),
                 Err(busy) => Some(busy),
@@ -2656,7 +3074,7 @@ impl Sessions {
                 false => self.tell(id, reply),
             };
             if reply.is_some_and(|reply| !told(reply)) {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2678,7 +3096,7 @@ impl Sessions {
                 self.refresh(&mut entries);
             }
             if !sent {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2791,7 +3209,7 @@ impl Sessions {
                 false => self.tell(id, reply),
             };
             if !told {
-                self.drop_entry(&mut entries, id, true);
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
             }
             return;
         }
@@ -2824,7 +3242,11 @@ impl Sessions {
         }
         // The connection ended or broke the protocol. Its place in a
         // channel is kept for a while in case it dropped.
-        self.drop_entry(&mut entries, id, true);
+        let gone = match (event["event"].as_str(), event["cause"].as_str()) {
+            (Some("left"), Some("closed")) => Gone::Closed,
+            _ => Gone::Lost,
+        };
+        self.drop_entry(&mut entries, id, true, gone);
     }
 }
 

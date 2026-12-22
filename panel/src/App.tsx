@@ -337,7 +337,7 @@ function ChannelsTab({ onSignedOut }: TabProps) {
           <tbody>
             {channels.map((channel, index) => (
               <tr key={channel.id}>
-                <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}{channel.hasPassword && <span class="badge">Password</span>}</td>
+                <td><KindIcon kind={channel.kind} />{channel.name}{channel.isDefault && <span class="badge">Default</span>}{channel.isAfk && <span class="badge" title={`People idle for ${channel.afkMinutes} minutes are moved here`}>AFK</span>}{channel.hasPassword && <span class="badge">Password</span>}</td>
                 <td class={channel.categoryId ? undefined : "muted"}>{categoryName(channel.categoryId)}</td>
                 <td class="muted">{channel.topic || "None"}</td>
                 <td class={channel.kind === "text" ? "muted" : undefined}>{channel.kind === "text" ? "Text only" : `${channel.audioMode === "music" ? "Music" : "Voice"} · ${channel.bitrate / 1000} kbps Opus`}</td>
@@ -1054,6 +1054,7 @@ function KeysTab({ onSignedOut }: TabProps) {
 
 function SettingsTab({ onSignedOut }: TabProps) {
   const [form, setForm] = useState<Settings | null>(null);
+  const [channels, setChannels] = useState<Channel[]>([]);
   const [serverPassword, setServerPassword] = useState("");
   const [panelPassword, setPanelPassword] = useState("");
   const [error, setError] = useState("");
@@ -1065,6 +1066,7 @@ function SettingsTab({ onSignedOut }: TabProps) {
       if (failure instanceof ApiError && failure.status === 401) onSignedOut();
       else setError(message(failure));
     });
+    api<{ channels: Channel[] }>("/channels").then((data) => setChannels(data.channels), () => undefined);
   }, []);
   if (!form) return <Notice>{error}</Notice>;
 
@@ -1170,6 +1172,23 @@ function SettingsTab({ onSignedOut }: TabProps) {
           </Field>
           <Field label="New members wait (minutes)" hint="Before someone new can post. People with a role don't wait.">
             <input class="input" type="number" min={0} max={10080} required {...text("spamNewMemberMinutes")} />
+          </Field>
+        </div>
+      </Card>
+
+      <Card title="AFK channel">
+        <p class="muted">People whose apps have been idle this long are moved to the AFK channel, where nobody can talk or share their screen. Apps that don't report activity are never moved. It can't be the default channel or have a password.</p>
+        <div class="grid">
+          <Field label="AFK channel">
+            <select class="input" value={form.afkChannel} onChange={(event) => setForm({ ...form, afkChannel: event.currentTarget.value })}>
+              <option value="">None</option>
+              {channels.filter((channel) => channel.kind === "voice" && (channel.id === form.afkChannel || (!channel.isDefault && !channel.hasPassword))).map((channel) => (
+                <option key={channel.id} value={channel.id}>{channel.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Move after (minutes)" hint="1 to 240.">
+            <input class="input" type="number" min={1} max={240} required {...text("afkMinutes")} />
           </Field>
         </div>
       </Card>

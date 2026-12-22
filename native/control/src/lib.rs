@@ -41,9 +41,11 @@ fn validate_snapshot(
 mod acme;
 mod admin;
 pub mod admission;
+mod afk;
 pub mod certificate;
 mod device;
 pub mod discovery;
+mod feedback;
 pub mod fetch;
 mod files;
 mod history;

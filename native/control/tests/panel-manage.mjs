@@ -109,6 +109,10 @@ try {
         client.send({ id, ...record });
         return client.next(r => r.re === id);
       },
+      /** Whether nothing matching arrives within `wait` ms. */
+      async quiet(matches, wait = 400) {
+        try { await client.next(matches, wait); return false; } catch { return true; }
+      },
     };
     client.send({ cert, port: grant.port, ticket: grant.ticket });
     const hello = await client.next(r => r.event === "hello");
@@ -175,8 +179,12 @@ try {
   await good("POST", "/members/2/mute", { muted: true });
   assert.equal((await ben.next(r => r.event === "me" && r.me.serverMuted)).me.serverMuted, true);
   await good("POST", "/members/2/mute", { muted: false });
+  await good("POST", "/members/2/move", { channelId: lobby });
+  assert.equal((await ben.next(r => r.event === "moved")).channelId, lobby);
+  assert.deepEqual(await ana.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: lobby, by: "panel" });
   await good("POST", "/members/2/move", { channelId: null });
-  assert.equal((await ben.next(r => r.event === "moved")).channelId, null);
+  assert.equal((await ben.next(r => r.event === "moved" && r.channelId === null)).channelId, null);
+  assert.deepEqual(await ana.next(r => r.event === "member.moved"), { event: "member.moved", userId: 2, channelId: null, by: "panel" });
   await good("POST", "/members/2/timeout", { minutes: 5 });
   assert((await ben.next(r => r.event === "me" && r.me.timeoutUntil)).me.timeoutUntil > Date.now());
   await good("POST", "/members/2/timeout", { minutes: 0 });
@@ -206,7 +214,8 @@ try {
   store.close();
 
   await good("POST", "/members/2/kick", { reason: "break" });
-  assert.equal((await ben.next(r => r.event === "kicked")).reason, "break");
+  assert.deepEqual(await ben.next(r => r.event === "kicked"), { event: "kicked", reason: "break", by: "panel" });
+  assert.deepEqual(await ana.next(r => r.event === "member.gone" && r.userId === 2), { event: "member.gone", userId: 2, username: "ben", cause: "kicked", by: "panel", reason: "break" });
   await good("POST", "/members/2/ban", { reason: "spam" });
   store = new Store(join(data, "voice.db"));
   const bans = (await good("GET", "/bans")).bans;
@@ -275,6 +284,26 @@ try {
   for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed image stayed on disk");
   refused(await api("GET", `/category-icons/${made.id}`), 404, "not_found", "That category has no icon.");
 
+  // The AFK channel from the Settings tab: checked as channel.update checks it, and told to apps.
+  const settings = (await good("GET", "/settings")).settings;
+  assert.deepEqual([settings.afkChannel, settings.afkMinutes], ["", 15]);
+  refused(await api("PUT", "/settings", { afkChannel: lobby }), 400, "invalid", "The default channel can't be the AFK channel; everyone lands there when they connect.");
+  refused(await api("PUT", "/settings", { afkChannel: notes.id }), 400, "invalid", "Only a voice channel can be the AFK channel.");
+  refused(await api("PUT", "/settings", { afkMinutes: "0" }), 400, "invalid", "The AFK timeout must be a whole number from 1 to 240.");
+  refused(await api("PUT", "/settings", { afkChannel: room.id, afkMinutes: "241" }), 400, "invalid", "The AFK timeout must be a whole number from 1 to 240.");
+  // The whole form, as the panel sends it.
+  const chosen = await good("PUT", "/settings", { ...settings, hasServerPassword: undefined, afkChannel: room.id, afkMinutes: "20" });
+  assert.deepEqual([chosen.settings.afkChannel, chosen.settings.afkMinutes], [room.id, 20]);
+  const marked = await ana.next(r => r.event === "channels" && r.channels.find(c => c.id === room.id)?.isAfk);
+  assert.equal(marked.channels.find(c => c.id === room.id).afkMinutes, 20);
+  assert.deepEqual((await good("GET", "/channels")).channels.filter(c => c.isAfk).map(c => [c.id, c.afkMinutes]), [[room.id, 20]]);
+  refused(await api("PATCH", `/channels/${room.id}`, { password: "x" }), 400, "invalid", "The AFK channel can't have a password.");
+  assert.equal((await good("PUT", "/settings", { afkChannel: room.id, afkMinutes: 25 })).settings.afkMinutes, 25);
+  await ana.next(r => r.event === "channels" && r.channels.find(c => c.id === room.id)?.afkMinutes === 25);
+  const cleared = await good("PUT", "/settings", { afkChannel: "", afkMinutes: 25 });
+  assert.deepEqual([cleared.settings.afkChannel, cleared.settings.afkMinutes], ["", 25]);
+  await ana.next(r => r.event === "channels" && !r.channels.some(c => c.isAfk));
+
   // A channel deleted from the panel goes for everyone.
   await good("DELETE", `/channels/${notes.id}`);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
@@ -310,10 +339,27 @@ try {
   }
   // Names rather than numbers, and a channel password said to change but never shown.
   const details = entries.map(e => `${e.action}|${e.detail}`);
-  for (const entry of ["member.unban|ben", "member.move|ben out of voice", "channel.update|Tactics: password set", "channel.update|Tactics: password removed"]) {
+  for (const entry of ["member.unban|ben", "member.move|ben out of voice", "channel.update|Tactics: password set", "channel.update|Tactics: password removed",
+    "channel.update|Tactics: AFK channel, AFK after 20 min", "channel.update|Tactics: AFK after 25 min", "channel.update|Tactics: no longer the AFK channel"]) {
     assert(details.includes(entry), `no audit entry ${entry}: ${details.join(" ")}`);
   }
   assert(!details.some(entry => entry.includes("tactics")), details.join(" "));
+
+  // Voice stopped from the panel, and a restart, say which they are.
+  const dan = await connect(4, "dan");
+  await good("POST", "/voice", { action: "stop" });
+  assert.deepEqual(await ana.next(r => r.event === "closing"), { event: "closing", reason: "Voice was stopped from the panel.", kind: "voice_off" });
+  assert.equal((await dan.next(r => r.event === "closing")).kind, "voice_off");
+  assert(await dan.quiet(r => r.event === "member.gone" && r.userId === 1, 300), "member.gone while voice stops");
+  await good("POST", "/voice", { action: "start" });
+  const fay = await connect(6, "fay");
+  await good("POST", "/voice", { action: "restart" });
+  assert.equal((await fay.next(r => r.event === "closing")).kind, "restart");
+  const eli = await connect(5, "eli");
+  const mark = log.length;
+  await good("POST", "/restart", {});
+  assert.deepEqual(await eli.next(r => r.event === "closing"), { event: "closing", reason: "The server is restarting.", kind: "restart" });
+  for (const end = Date.now() + 15000; !log.slice(mark).some(line => line.includes("Web panel: ")); await sleep(50)) assert(Date.now() < end, log.join("\n"));
   child.kill("SIGTERM");
   assert.equal((await once(child, "exit"))[0], 0);
   console.log("The web panel managed channels, roles and people on a live server");

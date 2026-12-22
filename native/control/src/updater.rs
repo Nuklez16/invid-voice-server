@@ -441,6 +441,18 @@ fn install(script: &Path) -> Result<(), String> {
     })
 }
 
+/// How long after the updater reported `installing` a stop is taken to be
+/// its installer's: a failed or finished install reports again sooner.
+const INSTALLING_MS: i64 = 15 * 60_000;
+
+/// Whether the privileged updater is installing a new version now, so the
+/// server stopping is the update (`closing` with kind `update`).
+pub fn installing(data: &Path) -> bool {
+    read_status(&paths(data)).is_some_and(|status| {
+        status.state == "installing" && (now() - status.at).abs() < INSTALLING_MS
+    })
+}
+
 /// `invid-voice update run`. Checks the feed, and when an update is due
 /// downloads, checks and unpacks it, runs the package's installer and
 /// reports the outcome. Returns the exit code.

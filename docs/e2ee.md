@@ -165,6 +165,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
 | `text.send`, `text.edit` | `sealed` instead of `body`, `mentions?` | `body` must be absent or empty. `mentions` is the plaintext's v2 `mentions`, as metadata |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
+| `text.send` | `previewIds?` | A link preview's thumbnail: an encrypted image upload like an attachment, stored and served as one but listed in the message's `previews`, apart from the `attachments` checked against the plaintext. The card's text is only in the sealed plaintext |
 | `member.poke`, `poke` event | `sealed?` | A sealed poke (see Pokes); the server checks its outside and relays it to the recipient's connections |
 
 ## Local storage

@@ -26,6 +26,12 @@ const REACTIONS_MAX: i64 = 20;
 const REACT_BURST: usize = 20;
 const PINS_MAX: i64 = 50;
 const ATTACHMENTS_MAX: usize = 4;
+/// A link preview's thumbnail (feature `link.preview`): one encrypted image
+/// of up to this many bytes. Its attachment row names the message as
+/// `message_id = -id`, so it never shows among the message's `attachments`
+/// (apps check those against the sealed text), here or on an older server
+/// the database is moved back to, and needs no schema step.
+const PREVIEW_MAX: i64 = 512 * 1024;
 const SLOWMODE_MAX: i64 = 21_600;
 const REPLY_PREVIEW: usize = 160;
 /// How often one device's typing is passed on, in milliseconds.
@@ -304,24 +310,57 @@ fn thread(
         .map_err(failed)
 }
 
+/// The link preview `text.send` names in `previewIds`: none, or one id
+/// that is not also one of its attachments. Whose upload it is, and what,
+/// is checked against the store.
+fn preview_id(value: &Value, attachments: &[String]) -> Result<Option<String>, Refused> {
+    let ids = match value {
+        Value::Null => return Ok(None),
+        Value::Array(ids) => ids,
+        _ => {
+            return Err((
+                "invalid",
+                "`previewIds` is a list of attachment ids.".into(),
+            ));
+        }
+    };
+    match ids.as_slice() {
+        [] => Ok(None),
+        [Value::String(id)] if attachments.contains(id) => Err((
+            "invalid",
+            "A link preview can't also be an attachment.".into(),
+        )),
+        [Value::String(id)] => Ok(Some(id.clone())),
+        [_] => Err((
+            "invalid",
+            "The link preview is missing. Make it again.".into(),
+        )),
+        _ => Err(("invalid", "A message can carry one link preview.".into())),
+    }
+}
+
 /// Messages as the applications receive them, with their attachments,
 /// reactions, thread summary and what they reply to.
 fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused> {
     let mut out = Vec::new();
     for message in list {
         let mut attachments = Vec::new();
+        let mut previews = Vec::new();
         let mut reactions: Vec<(String, Vec<i64>)> = Vec::new();
         if !message.deleted {
-            attachments = tx
-                .prepare_cached("SELECT id,kind,type,name,size FROM attachments WHERE message_id=?1 ORDER BY position,created_at,id")
-                .and_then(|mut s| {
-                    s.query_map([message.id], |r| {
-                        Ok(json!({"id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
-                            "type":r.get::<_,String>(2)?,"name":r.get::<_,String>(3)?,"size":r.get::<_,i64>(4)?}))
-                    })?
-                    .collect::<rusqlite::Result<Vec<Value>>>()
-                })
-                .map_err(failed)?;
+            let stored = |owner: i64| {
+                tx.prepare_cached("SELECT id,kind,type,name,size FROM attachments WHERE message_id=?1 ORDER BY position,created_at,id")
+                    .and_then(|mut s| {
+                        s.query_map([owner], |r| {
+                            Ok(json!({"id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
+                                "type":r.get::<_,String>(2)?,"name":r.get::<_,String>(3)?,"size":r.get::<_,i64>(4)?}))
+                        })?
+                        .collect::<rusqlite::Result<Vec<Value>>>()
+                    })
+                    .map_err(failed)
+            };
+            attachments = stored(message.id)?;
+            previews = stored(-message.id)?;
             let given: Vec<(String, i64)> = tx
                 .prepare_cached(
                     "SELECT emoji,user_id FROM reactions WHERE message_id=?1 ORDER BY rowid",
@@ -393,6 +432,9 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
             "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary});
         if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
             fields.insert("poll".into(), poll);
+        }
+        if let (false, Some(fields)) = (previews.is_empty(), json.as_object_mut()) {
+            fields.insert("previews".into(), previews.into());
         }
         out.push(json);
     }
@@ -1014,6 +1056,30 @@ impl Work<'_, '_> {
                 }
             }
         }
+        let preview = preview_id(&record["previewIds"], &attachments)?;
+        if let Some(id) = &preview {
+            self.me.require(
+                &channel.id,
+                Permission::Attach,
+                format!("You can't attach files in {name}."),
+            )?;
+            let found: Option<(String, i64)> = tx
+                .prepare_cached("SELECT kind,size FROM attachments WHERE id=?1 AND uploader_id=?2 AND message_id IS NULL AND channel_id=?3")
+                .and_then(|mut s| {
+                    s.query_row(params![id, self.me.id, channel.id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()
+                })
+                .map_err(failed)?;
+            match found {
+                None => return stop("invalid", "The link preview is missing. Make it again."),
+                Some((kind, size)) if kind != "image" || size > PREVIEW_MAX => {
+                    return stop("invalid", "A link preview is an image of up to 512 KB.");
+                }
+                Some(_) => {}
+            }
+        }
         let sealed = self.sealed(&channel.id)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&channel.id, mentions.as_ref())?;
@@ -1059,6 +1125,13 @@ impl Work<'_, '_> {
             )
             .map_err(failed)?;
         }
+        if let Some(preview) = &preview {
+            tx.execute(
+                "UPDATE attachments SET message_id=?1, position=0 WHERE id=?2 AND message_id IS NULL",
+                params![-id, preview],
+            )
+            .map_err(failed)?;
+        }
         self.thread_posted(&channel)?;
         let sent = message(tx, id)?;
         self.tell(&channel.id, json!({"event":"message","message":sent}));
@@ -1092,10 +1165,23 @@ impl Work<'_, '_> {
             return stop("not_found", "That message no longer exists.");
         };
         self.may_post(&channel)?;
+        // An edit can only take the link preview away, with `previewIds: []`.
+        let drop_preview = match &record["previewIds"] {
+            Value::Null => false,
+            Value::Array(ids) if ids.is_empty() => true,
+            _ => return stop("invalid", "An edit can only remove a link preview."),
+        };
         let sealed = self.sealed(&current.channel)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&current.channel, mentions.as_ref())?;
         let at = self.at;
+        if drop_preview {
+            let gone: Vec<String> = tx
+                .prepare_cached("DELETE FROM attachments WHERE message_id=?1 RETURNING id")
+                .and_then(|mut s| s.query_map([-current.id], |r| r.get(0))?.collect())
+                .map_err(failed)?;
+            self.out.remove.extend(gone);
+        }
         let stored = mentions
             .as_ref()
             .map(|mentions| mentions.json().to_string());
@@ -1142,14 +1228,14 @@ impl Work<'_, '_> {
             }
         }
         let files: Vec<String> = tx
-            .prepare_cached("SELECT id FROM attachments WHERE message_id=?1")
+            .prepare_cached("SELECT id FROM attachments WHERE message_id IN (?1,-?1)")
             .and_then(|mut s| s.query_map([current.id], |r| r.get(0))?.collect())
             .map_err(failed)?;
         self.out.remove.extend(files);
         for sql in [
             "DELETE FROM message_mentions WHERE message_id=?1",
             "DELETE FROM reactions WHERE message_id=?1",
-            "DELETE FROM attachments WHERE message_id=?1",
+            "DELETE FROM attachments WHERE message_id IN (?1,-?1)",
             "DELETE FROM polls WHERE message_id=?1",
         ] {
             tx.execute(sql, [current.id]).map_err(failed)?;
@@ -1956,6 +2042,34 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn preview_ids_name_one_image_apart_from_the_attachments() {
+        let attached = vec!["att_a".to_owned()];
+        let code = |value: Value| preview_id(&value, &attached);
+        assert_eq!(code(Value::Null), Ok(None));
+        assert_eq!(code(json!([])), Ok(None));
+        assert_eq!(code(json!(["att_b"])), Ok(Some("att_b".to_owned())));
+        for (value, text) in [
+            (
+                json!(["att_a"]),
+                "A link preview can't also be an attachment.",
+            ),
+            (
+                json!(["att_b", "att_c"]),
+                "A message can carry one link preview.",
+            ),
+            (
+                json!(["att_b", "att_b"]),
+                "A message can carry one link preview.",
+            ),
+            (json!([7]), "The link preview is missing. Make it again."),
+            (json!("att_b"), "`previewIds` is a list of attachment ids."),
+            (json!({}), "`previewIds` is a list of attachment ids."),
+        ] {
+            assert_eq!(code(value), Err(("invalid", text.to_owned())));
+        }
+    }
 
     /// A new store with ana (1), ben (2) and cy (3), and its Lobby.
     fn server() -> (std::path::PathBuf, Connection, String) {

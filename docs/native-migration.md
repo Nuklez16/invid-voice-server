@@ -79,6 +79,8 @@ Hub operations — activity, stats.report, member.info, member.list, files.list,
 | spamMentions | 10 |
 | spamAttachments | 10 |
 | spamNewMemberMinutes | 0 |
+| afkChannel | (empty: none) |
+| afkMinutes | 15 |
 
 ### SQLite history
 

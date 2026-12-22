@@ -35,7 +35,7 @@ if [[ -f /fixtures/fixture.json ]]; then
   printf '127.0.0.1 updates.invid.au\n' >> /etc/hosts
   # Use the same family-neutral lookup as Node in this loopback-only guest.
   [[ $(getent ahosts updates.invid.au | awk '{print $1}' | sort -u) == 127.0.0.1 ]]
-  python3 /fixtures/feed.py /fixtures/invid-voice-server-1.5.1-linux-x64.tar.gz /fixtures/fixture.json &
+  python3 /fixtures/feed.py /fixtures/invid-voice-server-1.6.0-linux-x64.tar.gz /fixtures/fixture.json &
   for i in {1..100}; do
     [[ ! -f ready ]] || break
     sleep .1
@@ -43,7 +43,7 @@ if [[ -f /fixtures/fixture.json ]]; then
   test -f ready
 else
   mkdir /run/candidate
-  tar xzf /fixtures/invid-voice-server-1.5.1-linux-x64.tar.gz -C /run/candidate --strip-components=1
+  tar xzf /fixtures/invid-voice-server-1.6.0-linux-x64.tar.gz -C /run/candidate --strip-components=1
 fi
 prefix=/opt/invid-voice
 data=/var/lib/invid-voice
@@ -105,7 +105,7 @@ mkdir -p "/run/systemd/system/$service.d"
 cat > /run/fail-native-start <<'FAULT'
 #!/bin/bash
 set -eu
-[[ $(cat /opt/invid-voice/VERSION) == 1.5.1 ]] || exit 0
+[[ $(cat /opt/invid-voice/VERSION) == 1.6.0 ]] || exit 0
 for i in {1..100}; do
   if [[ -s /run/invid-voice/ready ]]; then
     echo quarantine >/var/lib/invid-voice/failed-write
@@ -150,11 +150,11 @@ if [[ $signed == yes ]]; then
     if grep -Eq '"state"[[:space:]]*:[[:space:]]*"done"' "$data/update-status.json"; then break; fi
     sleep .25
   done
-  /run/fixture-node -e 'const {state, target} = require(process.argv[1]); if (state !== "done" || target !== "1.5.1") throw Error(`${state} ${target}`)' "$data/update-status.json"
-  check 1.5.1
+  /run/fixture-node -e 'const {state, target} = require(process.argv[1]); if (state !== "done" || target !== "1.6.0") throw Error(`${state} ${target}`)' "$data/update-status.json"
+  check 1.6.0
 else
   bash /run/candidate/install.sh
-  check 1.5.1
+  check 1.6.0
 fi
 [[ ! -e $prefix/node && ! -e $prefix/app && ! -e $prefix.old && ! -e $prefix.new ]]
 for unit in "$timer" "$path"; do
@@ -163,7 +163,7 @@ for unit in "$timer" "$path"; do
 done
 [[ $(systemctl show "$service" -p KillMode --value) == mixed ]]
 systemctl restart "$service"
-check 1.5.1
+check 1.6.0
 cmp /run/before.crt "$data/tls/self-signed.crt"
 snapshot | cmp - /run/expected
 backups=(/var/lib/invid-voice-before-upgrade.*)
