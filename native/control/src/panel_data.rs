@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 type Read = Result<Vec<Value>, Box<dyn std::error::Error>>;
 
-pub(super) const CHANNEL_KEYS: [&str; 13] = [
+pub(super) const CHANNEL_KEYS: [&str; 16] = [
     "channel.view",
     "voice.connect",
     "voice.speak",
@@ -18,15 +18,20 @@ pub(super) const CHANNEL_KEYS: [&str; 13] = [
     "thread.create",
     "poll.create",
     "watch.start",
+    "voice.record",
+    "voice.priority",
+    "voice.whisper",
 ];
 
-pub(super) const SERVER_KEYS: [&str; 8] = [
+pub(super) const SERVER_KEYS: [&str; 10] = [
     "channel.manage",
     "member.poke",
     "member.kick",
     "member.move",
     "member.mute",
     "member.ban",
+    "nickname.manage",
+    "invite.create",
     "role.manage",
     "server.manage",
 ];

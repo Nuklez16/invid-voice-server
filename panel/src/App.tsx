@@ -591,6 +591,8 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "member.move": ["Move", "Move people below them between voice channels"],
   "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],
   "member.ban": ["Ban", "Ban and unban people below them"],
+  "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
+  "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
   "server.manage": ["Manage server", "Anti-spam settings"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
@@ -606,6 +608,9 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
   "poll.create": ["Create polls", "Post polls people can vote in"],
   "watch.start": ["Watch together", "Start a YouTube or SoundCloud session in a voice channel and control it while in charge"],
+  "voice.record": ["Record", "Record a voice channel; everyone in it is shown who is recording"],
+  "voice.priority": ["Priority speaker", "Turn everyone else in the channel down while they speak"],
+  "voice.whisper": ["Whisper", "Talk privately to chosen people in voice"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;

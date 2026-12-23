@@ -31,6 +31,12 @@ pub enum Permission {
     CreatePoll,
     #[serde(rename = "watch.start")]
     StartWatch,
+    #[serde(rename = "voice.record")]
+    Record,
+    #[serde(rename = "voice.priority")]
+    Priority,
+    #[serde(rename = "voice.whisper")]
+    Whisper,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -43,6 +49,10 @@ pub enum Permission {
     Mute,
     #[serde(rename = "member.ban")]
     Ban,
+    #[serde(rename = "nickname.manage")]
+    ManageNicknames,
+    #[serde(rename = "invite.create")]
+    CreateInvites,
     #[serde(rename = "role.manage")]
     ManageRoles,
     #[serde(rename = "server.manage")]
@@ -228,12 +238,17 @@ impl Access {
             CreateThread,
             CreatePoll,
             StartWatch,
+            Record,
+            Priority,
+            Whisper,
             ManageChannels,
             Poke,
             Kick,
             Move,
             Mute,
             Ban,
+            ManageNicknames,
+            CreateInvites,
             ManageRoles,
             ManageServer,
         ]
@@ -474,6 +489,9 @@ pub(crate) fn sidebar(
             CreateThread,
             CreatePoll,
             StartWatch,
+            Record,
+            Priority,
+            Whisper,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))

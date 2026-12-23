@@ -950,7 +950,7 @@ mod tests {
         };
         let every = crate::structure::tests::every_permission();
         let channel = &every[..crate::permissions::CHANNEL_PERMISSIONS];
-        assert_eq!(channel.last().unwrap(), "watch.start");
+        assert_eq!(channel.last().unwrap(), "voice.whisper");
         let set = |allow: &[String], deny: &[String]| {
             let record = json!({"channelId":lobby,"target":"everyone","allow":allow,"deny":deny});
             overrides(&tx, &actor, &record, &mut Applied::default())
