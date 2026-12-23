@@ -129,6 +129,19 @@ export interface Member {
   nickname?: string;
 }
 
+/** An invite link's token and what it allows; the app builds the link. */
+export interface Invite {
+  token: string;
+  creator: { id: number; username: string };
+  /** The channel it leads to, or null for the server. */
+  channelId: string | null;
+  createdAt: number;
+  expiresAt: number | null;
+  maxUses: number | null;
+  uses: number;
+  revoked: boolean;
+}
+
 export interface Ban {
   memberId: number;
   username: string;

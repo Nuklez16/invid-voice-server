@@ -48,6 +48,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "link.preview",
     "member.nickname",
     "member.status",
+    "invite",
 ];
 
 #[derive(Serialize, Clone)]

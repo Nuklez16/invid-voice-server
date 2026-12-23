@@ -1132,6 +1132,14 @@ impl Panel {
                 }
                 Ok(ok(json!({})))
             }
+            (&Method::GET, ["invites"]) => {
+                let found = self.change("invite.list", body).await?;
+                Ok(send(StatusCode::OK, &json!({"invites": found["invites"]})))
+            }
+            (&Method::DELETE, ["invites", token]) => {
+                body.insert("token".into(), (*token).into());
+                done(self.change("invite.revoke", body).await?)
+            }
             (&Method::GET, ["roles"]) => {
                 let roles = self
                     .with(|db| crate::panel_data::roles(db).map_err(broken))

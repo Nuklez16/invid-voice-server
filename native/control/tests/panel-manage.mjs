@@ -198,6 +198,15 @@ try {
   assert.equal((await good("GET", "/overview")).online.find(m => m.id === 2).nickname, "Benny");
   assert.equal((await ben.ask({ op: "nickname.set", name: null })).ok, true);
 
+  // Invites are made in the app; the panel lists everyone's and revokes any.
+  await good("PATCH", `/roles/${mods.id}`, { permissions: ["member.kick", "member.mute", "invite.create"] });
+  const { invite } = await ben.ask({ op: "invite.create", channelId: lobby, hours: 24, maxUses: 5 });
+  assert.deepEqual((await good("GET", "/invites")).invites, [invite]);
+  await good("DELETE", `/invites/${invite.token}`);
+  assert.deepEqual((await good("GET", "/invites")).invites, [{ ...invite, revoked: true }]);
+  refused(await api("DELETE", "/invites/nothing"), 404, "not_found", "That invite no longer exists.");
+  assert((await good("GET", "/audit")).entries.some(e => e.actor === "panel" && e.action === "invite.revoke" && e.detail === "ben's invite, uses: 0"));
+
   // What the panel lists is what the 1.0.0 server reads.
   let store = new Store(join(data, "voice.db"));
   const members = (await good("GET", "/members")).members;

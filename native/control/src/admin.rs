@@ -90,6 +90,7 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::messages::handles(op)
         || crate::files::handles(op)
         || crate::nickname::handles(op)
+        || crate::invite::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -528,6 +529,13 @@ pub(super) fn apply(
     if op == "sweep" {
         crate::files::apply(tx, request, &mut out)?;
         crate::messages::expire_polls(tx, &mut out)?;
+        crate::invite::sweep(tx)?;
+        return Ok(out);
+    }
+    // Someone signing in with an invite, before they are anyone here.
+    if matches!(op, "invite.check" | "invite.use") {
+        let channel = crate::invite::internal(tx, op, record)?;
+        out.reply.insert("channelId".into(), channel);
         return Ok(out);
     }
     // Polls that ran out are told of as they end, not only at the next sweep.
@@ -675,7 +683,9 @@ pub(super) fn apply(
             | "member.admin"
             | "member.unban"
             | "channel.permissions"
-            | "category.image" => {}
+            | "category.image"
+            | "invite.list"
+            | "invite.revoke" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -690,6 +700,10 @@ pub(super) fn apply(
     }
     if crate::nickname::handles(op) {
         crate::nickname::apply(tx, &mut state.nicknames, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::invite::handles(op) {
+        crate::invite::apply(tx, &actor, request, &mut out)?;
         return Ok(out);
     }
     if crate::messages::handles(op) {

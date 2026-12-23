@@ -75,6 +75,7 @@ async fn admission_preserves_ordering_and_limits() {
         banned: &empty,
         password_record: Some(&f.password),
         relay_available: true,
+        invites: None,
     };
     let body = |index: usize, password: &str| {
         serde_json::to_vec(&json!({
@@ -176,5 +177,103 @@ async fn admission_preserves_ordering_and_limits() {
             )
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_live_invite_stands_in_for_the_password_only() {
+    use invid_control::admission::{Admission, Error, Policy};
+    use serde_json::json;
+    use std::collections::HashSet;
+    #[derive(Deserialize)]
+    struct Login {
+        keys: String,
+        password: String,
+        logins: Vec<String>,
+    }
+    let output = Command::new("node").arg("tests/pass.mjs").output().unwrap();
+    assert!(output.status.success());
+    let f: Login = serde_json::from_slice(&output.stdout).unwrap();
+    let keys = Keys::from_jwks(f.keys.as_bytes()).unwrap();
+    let admission = Admission::new(Passes::new("srv_test".to_owned(), 32));
+    let peer = "127.0.0.1".parse().unwrap();
+    let banned = HashSet::from([7]);
+    let empty = HashSet::new();
+    let asked = std::sync::Mutex::new(Vec::new());
+    let invites = |token: String,
+                   user: u64|
+     -> std::pin::Pin<Box<dyn Future<Output = Result<bool, Error>> + Send>> {
+        asked.lock().unwrap().push((token.clone(), user));
+        Box::pin(async move {
+            match token.as_str() {
+                "live" => Ok(true),
+                "busy" => Err(Error::Busy),
+                _ => Ok(false),
+            }
+        })
+    };
+    let policy = || Policy {
+        keys: &keys,
+        banned: &empty,
+        password_record: Some(&f.password),
+        relay_available: true,
+        invites: Some(&invites),
+    };
+    let body = |index: usize, change: serde_json::Value| {
+        let mut body =
+            json!({"deviceId":"AAAAAAAAAAAAAAAAAAAAAA","pass":f.logins[index],"protocol":2});
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        serde_json::to_vec(&body).unwrap()
+    };
+    let now = 1_000_000;
+    // Banned first: the invite is not even looked up.
+    let refused = admission
+        .check(
+            peer,
+            now,
+            Policy {
+                banned: &banned,
+                ..policy()
+            },
+            &body(0, json!({"invite":"live"})),
+        )
+        .await;
+    assert_eq!(refused.err(), Some(Error::Banned));
+    assert!(asked.lock().unwrap().is_empty());
+    // Live: no password is needed, and a wrong one beside it is not read.
+    let login = body(1, json!({"invite":"live","password":"incorrect"}));
+    let checked = admission.check(peer, now, policy(), &login).await.unwrap();
+    assert_eq!(checked.identity().id, 7);
+    assert_eq!(*asked.lock().unwrap(), [("live".to_owned(), 7)]);
+    // Dead: refused, though the right password came with it.
+    let login = body(2, json!({"invite":"dead","password":"sample"}));
+    assert_eq!(
+        admission.check(peer, now, policy(), &login).await.err(),
+        Some(Error::InviteInvalid)
+    );
+    // A database too busy to ask says so instead.
+    let login = body(3, json!({"invite":"busy"}));
+    assert_eq!(
+        admission.check(peer, now, policy(), &login).await.err(),
+        Some(Error::Busy)
+    );
+    // The dead one counted towards the limit on failures, the busy one did
+    // not: six more failures make seven, and the eighth is still heard.
+    for _ in 0..6 {
+        assert_eq!(
+            admission.check(peer, now, policy(), &login).await.err(),
+            Some(Error::Pass(Refusal::Replay))
+        );
+    }
+    let last = body(4, json!({"invite":"dead"}));
+    assert_eq!(
+        admission.check(peer, now, policy(), &last).await.err(),
+        Some(Error::InviteInvalid)
+    );
+    assert_eq!(
+        admission.check(peer, now, policy(), &last).await.err(),
+        Some(Error::SlowDown)
     );
 }

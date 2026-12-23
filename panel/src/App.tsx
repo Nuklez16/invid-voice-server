@@ -8,6 +8,7 @@ import {
   type Category,
   type Channel,
   type Emoji,
+  type Invite,
   type LogLine,
   type Member,
   type Override,
@@ -594,7 +595,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
   "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
-  "server.manage": ["Manage server", "Anti-spam settings"],
+  "server.manage": ["Manage server", "Anti-spam settings; see and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
   "voice.connect": ["Connect", "Join the voice channel"],
   "voice.speak": ["Speak", "Use their microphone in voice"],
@@ -830,6 +831,42 @@ function MemberName({ member }: { member: { username: string; nickname?: string 
   return member.nickname ? <>{member.nickname} <span class="muted">({member.username})</span></> : <>{member.username}</>;
 }
 
+/** Everyone's invite links. They are made in the app, which knows the address to put in them. */
+function InvitesCard({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[] }>("/invites"), onSignedOut);
+  const [channels] = usePolled(() => api<{ channels: Channel[] }>("/channels"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  const state = (invite: Invite) => {
+    if (invite.revoked) return "Revoked";
+    if (invite.expiresAt !== null && invite.expiresAt <= Date.now()) return "Expired";
+    if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
+    return invite.expiresAt === null ? "Never expires" : `Until ${when(invite.expiresAt)}`;
+  };
+  return (
+    <Card title="Invites">
+      <Notice>{loadError || error}</Notice>
+      <p class="muted">Links made in the app that let people in without the server password.</p>
+      {!data?.invites.length ? <p class="muted">No invites.</p> : (
+        <table class="table">
+          <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>State</th><th /></tr></thead>
+          <tbody>
+            {data.invites.map((invite) => (
+              <tr key={invite.token}>
+                <td>{invite.creator.username || invite.creator.id}</td>
+                <td class="muted">{channels?.channels.find((channel) => channel.id === invite.channelId)?.name ?? "The server"}</td>
+                <td class="muted">{when(invite.createdAt)}</td>
+                <td class="muted">{invite.uses}{invite.maxUses !== null && ` of ${invite.maxUses}`}</td>
+                <td class="muted">{state(invite)}</td>
+                <td class="table__actions">{!invite.revoked && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Revoke this invite from ${invite.creator.username}? Its link stops working.`)) void act(() => api(`/invites/${invite.token}`, { method: "DELETE" })); }}>Revoke</button>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
 function PeopleTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ members: Member[] }>("/members"), onSignedOut);
   const [bans, , refreshBans] = usePolled(() => api<{ bans: Ban[] }>("/bans"), onSignedOut);
@@ -871,6 +908,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
         )}
       </Card>
       <PruneInactive busy={busy} act={act} />
+      <InvitesCard onSignedOut={onSignedOut} />
       {editing && roles && (
         <MemberRoles
           member={editing}
