@@ -16,12 +16,85 @@ struct Request {
     away_message: String,
 }
 
+/// The most characters of an away message or a custom status, and of its
+/// emoji, in UTF-16 units.
+const TEXT: usize = 80;
+const EMOJI: usize = 64;
+/// How far ahead a custom status may end, in milliseconds.
+const AHEAD: i64 = 7 * 24 * 3_600_000;
+
+/// Without control characters other than tabs and line breaks, trimmed.
+fn clean(text: &str) -> String {
+    let kept: String = (text.chars())
+        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    kept.trim().to_owned()
+}
+
+/// A custom status (feature `member.status`).
+#[derive(Clone, Debug, PartialEq)]
+struct Custom {
+    text: String,
+    emoji: Option<String>,
+    /// When it ends, in ms since the epoch.
+    until: Option<i64>,
+}
+
+impl Custom {
+    /// The status asked for, or None for none: null, one with neither text
+    /// nor emoji, and one already over (its time may pass on the way here,
+    /// which is no reason to refuse the mute sent with it). Whether `:name:`
+    /// is an emoji this server still has is not checked: one can be deleted
+    /// at any time, so apps cope with a name they don't know anyway.
+    fn read(value: &Value, now: i64) -> Result<Option<Self>, &'static str> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let text = value["text"].as_str().map(clean);
+        let text = text.ok_or("A status has text, or is null for none.")?;
+        if text.encode_utf16().count() > TEXT {
+            return Err("A status can be up to 80 characters.");
+        }
+        let emoji = match &value["emoji"] {
+            Value::Null => None,
+            Value::String(emoji) => Some(emoji.trim()).filter(|emoji| !emoji.is_empty()),
+            _ => return Err("That is not an emoji."),
+        };
+        if emoji.is_some_and(|emoji| {
+            emoji.encode_utf16().count() > EMOJI
+                || !(crate::messages::custom_emoji(emoji).is_some()
+                    || crate::messages::standard_emoji(emoji))
+        }) {
+            return Err("That is not an emoji.");
+        }
+        let until = match &value["until"] {
+            Value::Null => None,
+            until => Some(
+                crate::structure::whole(until, 0, now + AHEAD, "It")
+                    .map_err(|_| "A status can last up to 7 days.")?,
+            ),
+        };
+        let status = Self {
+            text,
+            emoji: emoji.map(str::to_owned),
+            until,
+        };
+        let shown = !(status.text.is_empty() && status.emoji.is_none()) && !status.over(now);
+        Ok(shown.then_some(status))
+    }
+
+    fn over(&self, now: i64) -> bool {
+        self.until.is_some_and(|until| until <= now)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub muted: bool,
     pub deafened: bool,
     pub away: bool,
     pub message: String,
+    status: Option<Custom>,
     pub active: Option<Instant>,
     /// Whether this device has sent `activity` since it registered: only
     /// then is it moved to the AFK channel when idle.
@@ -57,6 +130,24 @@ impl State {
         Some(Ok(()))
     }
 
+    /// The custom status to show at `now` (ms), as `presence` gives it.
+    pub fn shown(&self, now: i64) -> Option<Value> {
+        let status = self.status.as_ref().filter(|status| !status.over(now))?;
+        let mut shown = json!({"text":status.text});
+        if let Some(emoji) = &status.emoji {
+            shown["emoji"] = emoji.as_str().into();
+        }
+        if let Some(until) = status.until {
+            shown["until"] = until.into();
+        }
+        Some(shown)
+    }
+
+    /// Drops a custom status whose time has passed. True when there was one.
+    pub fn expire(&mut self, now: i64) -> bool {
+        self.status.take_if(|status| status.over(now)).is_some()
+    }
+
     pub fn handle(&mut self, record: &Value) -> Option<Value> {
         let re = &record["id"];
         if !matches!(record["op"].as_str(), Some("activity" | "voice.state")) {
@@ -76,18 +167,32 @@ impl State {
                 let Ok(state) = Request::deserialize(record) else {
                     return Some(invalid());
                 };
+                // Every part is read before any is kept. Left out (as by
+                // older apps), `status` stays as it was.
+                let status = match record.get("status") {
+                    None => None,
+                    Some(value) => match Custom::read(value, crate::admin::now()) {
+                        Ok(status) => Some(status),
+                        Err(message) => {
+                            return Some(
+                                json!({"re":re,"ok":false,"error":"invalid","message":message}),
+                            );
+                        }
+                    },
+                };
                 if let Some(away) = state.away {
-                    let clean: String = state
-                        .away_message
-                        .chars()
-                        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
-                        .collect();
-                    let message = if away { clean.trim() } else { "" };
-                    if message.encode_utf16().count() > 80 {
+                    let message = match away {
+                        true => clean(&state.away_message),
+                        false => String::new(),
+                    };
+                    if message.encode_utf16().count() > TEXT {
                         return Some(invalid());
                     }
-                    self.message = message.to_owned();
+                    self.message = message;
                     self.away = away;
+                }
+                if let Some(status) = status {
+                    self.status = status;
                 }
                 self.muted = state.muted;
                 self.deafened = state.deafened;
@@ -117,4 +222,80 @@ fn bounded_and_atomic() {
     assert!(state.muted);
     assert_eq!(state.message, "🦀");
     assert!(state.handle(&json!({"id":2,"op":"channel.join"})).is_none());
+}
+
+#[test]
+fn a_status_is_checked_kept_and_dropped_when_it_ends() {
+    let now = crate::admin::now();
+    let mut state = State::default();
+    let mut set = |status: Value| {
+        // Each request asks for a mute as well, refused or kept with it.
+        state.credit = 0.;
+        state.tick = None;
+        state.muted = false;
+        let reply = state
+            .handle(&json!({"id":1,"op":"voice.state","muted":true,"status":status}))
+            .unwrap();
+        assert_eq!(reply["ok"], state.muted);
+        match reply["ok"] == true {
+            true => Ok(state.shown(now)),
+            false => Err(reply["error"].clone()),
+        }
+    };
+    let ends = now + 60_000;
+    assert_eq!(
+        set(json!({"text":" In a\u{7} game ","emoji":"\u{1f3ae}","until":ends})),
+        Ok(Some(
+            json!({"text":"In a game","emoji":"\u{1f3ae}","until":ends})
+        ))
+    );
+    // Only what was given is there; an emoji alone is enough.
+    assert_eq!(
+        set(json!({"text":"Hi","emoji":null})),
+        Ok(Some(json!({"text":"Hi"})))
+    );
+    assert_eq!(
+        set(json!({"text":"","emoji":":pog_champ:"})),
+        Ok(Some(json!({"text":"","emoji":":pog_champ:"})))
+    );
+    assert!(set(json!({"text":"\u{1f980}".repeat(40),"until":now + AHEAD})).is_ok());
+    for bad in [
+        json!({"text":"\u{1f980}".repeat(41)}),
+        json!({"emoji":"\u{1f3ae}"}),
+        json!({"text":5}),
+        json!("Hi"),
+        json!([]),
+        json!({"text":"Hi","emoji":"ok"}),
+        json!({"text":"Hi","emoji":":No Such:"}),
+        json!({"text":"Hi","emoji":"\u{1f3ae}".repeat(33)}),
+        json!({"text":"Hi","emoji":1}),
+        json!({"text":"Hi","until":now + AHEAD + 60_000}),
+        json!({"text":"Hi","until":"soon"}),
+        json!({"text":"Hi","until":-1}),
+    ] {
+        assert_eq!(set(bad.clone()), Err(json!("invalid")), "{bad}");
+    }
+    // Nothing to show, or already over, is no status.
+    for none in [
+        Value::Null,
+        json!({"text":" "}),
+        json!({"text":"Hi","until":now - 1}),
+    ] {
+        set(json!({"text":"Hi"})).unwrap();
+        assert_eq!(set(none.clone()), Ok(None), "{none}");
+    }
+    // Kept by a voice.state that does not mention it, whatever `away` does.
+    set(json!({"text":"Hi","until":ends})).unwrap();
+    for record in [
+        json!({"id":2,"op":"voice.state"}),
+        json!({"id":3,"op":"voice.state","away":true,"awayMessage":"Out"}),
+        json!({"id":4,"op":"voice.state","away":false}),
+    ] {
+        assert_eq!(state.handle(&record).unwrap()["ok"], true);
+        assert!(state.shown(now).is_some());
+    }
+    // Hidden from the moment it ends, and dropped once.
+    assert!(state.shown(ends - 1).is_some() && !state.expire(ends - 1));
+    assert!(state.shown(ends).is_none());
+    assert!(state.expire(ends) && !state.expire(ends));
 }

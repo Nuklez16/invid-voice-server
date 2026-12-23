@@ -75,6 +75,8 @@ pub(super) struct Member {
     pub roles: Vec<String>,
     pub server_muted: bool,
     pub timeout_until: Option<i64>,
+    /// What they are called on this server, when not their account name.
+    pub nickname: Option<String>,
 }
 
 /// One visible voice channel's rights for one member, as of registration.
@@ -323,6 +325,7 @@ pub(super) fn snapshot(
             roles,
             server_muted,
             timeout_until,
+            nickname: crate::nickname::of(tx, user)?,
         },
         voice,
         manage,

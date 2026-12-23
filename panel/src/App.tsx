@@ -269,7 +269,7 @@ function OverviewTab({ onSignedOut }: TabProps) {
             <tbody>
               {data.online.map((person) => (
                 <tr key={person.id}>
-                  <td>{person.username}{person.admin && <span class="badge">Admin</span>}</td>
+                  <td><MemberName member={person} />{person.admin && <span class="badge">Admin</span>}</td>
                   <td>{channelName(person.channelId)}</td>
                   <td class="muted">{[person.serverMuted && "Server muted", person.muted && "Muted", person.deafened && "Deafened"].filter(Boolean).join(", ") || "Listening"}</td>
                 </tr>
@@ -825,6 +825,11 @@ function MemberRoles({ member, roles, onClose, onSave }: { member: Member; roles
   );
 }
 
+/** A nickname with the account name after it, or the account name alone. */
+function MemberName({ member }: { member: { username: string; nickname?: string } }) {
+  return member.nickname ? <>{member.nickname} <span class="muted">({member.username})</span></> : <>{member.username}</>;
+}
+
 function PeopleTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ members: Member[] }>("/members"), onSignedOut);
   const [bans, , refreshBans] = usePolled(() => api<{ bans: Ban[] }>("/bans"), onSignedOut);
@@ -839,7 +844,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
     <>
       <Notice>{loadError || error}</Notice>
       <Card title="People">
-        <p class="muted">Everyone who has connected. Names come from their Invid account.</p>
+        <p class="muted">Everyone who has connected. Names come from their Invid account; a nickname on this server is shown first, with the account name after it.</p>
         {data.members.length === 0 ? <p class="muted">Nobody has connected yet.</p> : (
           <table class="table">
             <thead><tr><th>Name</th><th>Roles</th><th>Last seen</th><th /></tr></thead>
@@ -847,7 +852,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
               {data.members.map((member) => (
                 <tr key={member.id}>
                   <td>
-                    {member.username}
+                    <MemberName member={member} />
                     {member.serverMuted && <span class="badge badge--warn">Server muted</span>}
                     {member.timeoutUntil !== null && member.timeoutUntil > Date.now() && <span class="badge badge--warn">Timed out until {when(member.timeoutUntil)}</span>}
                   </td>

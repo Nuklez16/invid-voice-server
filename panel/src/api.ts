@@ -34,6 +34,8 @@ export interface Presence {
   deafened: boolean;
   serverMuted: boolean;
   admin: boolean;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
 }
 
 export interface Overview {
@@ -123,6 +125,8 @@ export interface Member {
   /** Devices connected now. */
   devices: number;
   timeoutUntil: number | null;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
 }
 
 export interface Ban {

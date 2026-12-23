@@ -53,6 +53,7 @@ mod keys;
 pub mod lease;
 pub mod log;
 mod messages;
+mod nickname;
 mod panel;
 mod panel_data;
 pub mod pass;

@@ -37,6 +37,7 @@ jobs:
           node native/control/tests/watch.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/feedback.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/afk.mjs native/target/debug/invid-control native/target/debug/examples/peer
+          node native/control/tests/nickname.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/preview.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/channel-access.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/runtime.mjs native/target/debug/invid-voice native/target/debug/examples/peer

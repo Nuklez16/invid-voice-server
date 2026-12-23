@@ -112,11 +112,15 @@ pub(super) fn members(db: &Connection, online: &[Value]) -> Read {
         let roles: Vec<String> = held
             .query_map([id], |role| role.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        list.push(json!({"id":id,"username":r.get::<_,String>(1)?,"avatar":r.get::<_,Option<String>>(2)?,
+        let mut member = json!({"id":id,"username":r.get::<_,String>(1)?,"avatar":r.get::<_,Option<String>>(2)?,
             "firstSeen":r.get::<_,i64>(3)?,"lastSeen":r.get::<_,i64>(4)?,"serverMuted":r.get::<_,bool>(5)?,
             "admin":r.get::<_,bool>(7)?,"timeoutUntil":r.get::<_,Option<i64>>(6)?,
             "online":here.is_some(),"channelId":here.map_or(Value::Null, |entry| entry["channelId"].clone()),
-            "roles":roles,"devices":here.map_or(json!(0), |entry| entry["devices"].clone())}));
+            "roles":roles,"devices":here.map_or(json!(0), |entry| entry["devices"].clone())});
+        if let Some(nickname) = crate::nickname::of(db, id)? {
+            member["nickname"] = nickname.into();
+        }
+        list.push(member);
     }
     Ok(list)
 }
