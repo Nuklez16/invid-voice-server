@@ -427,7 +427,7 @@ pub(crate) fn voice(
         if !grants.contains(View) {
             continue;
         }
-        // In the AFK channel nobody talks, shares or starts watch together.
+        // In the AFK channel nobody talks, shares, records or starts watch together.
         let afk = (afk.as_ref())
             .filter(|(afk, _)| *afk == id)
             .map(|(_, minutes)| *minutes);
@@ -444,6 +444,8 @@ pub(crate) fn voice(
                 password: r.get(6)?,
                 name: r.get(4)?,
                 watch: open && grants.contains(StartWatch),
+                record: open && grants.contains(Record),
+                priority: open && grants.contains(Priority),
                 moderate,
                 afk,
             },
@@ -495,10 +497,10 @@ pub(crate) fn sidebar(
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))
-        // Nobody talks, shares or starts watch together in the AFK channel.
+        // Nobody talks, shares, records or starts watch together in the AFK channel.
         .filter(|p| {
             !(afk.as_ref().is_some_and(|(afk, _)| *afk == id)
-                && matches!(p, Speak | Share | StartWatch))
+                && matches!(p, Speak | Share | StartWatch | Record | Priority | Whisper))
         })
         .collect();
         permissions.insert(id.clone(), serde_json::to_value(allowed)?);

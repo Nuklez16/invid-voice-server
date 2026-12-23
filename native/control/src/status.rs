@@ -14,6 +14,8 @@ struct Request {
     away: Option<bool>,
     #[serde(default)]
     away_message: String,
+    /// Kept by the session, which knows the channel (see recording.rs).
+    recording: Option<bool>,
 }
 
 /// The most characters of an away message or a custom status, and of its
@@ -148,7 +150,9 @@ impl State {
         self.status.take_if(|status| status.over(now)).is_some()
     }
 
-    pub fn handle(&mut self, record: &Value) -> Option<Value> {
+    /// Answers `activity` and `voice.state`. `veto` is why the session refuses
+    /// what a `voice.state` asks of it (to record); nothing is kept then.
+    pub fn handle(&mut self, record: &Value, veto: Option<Value>) -> Option<Value> {
         let re = &record["id"];
         if !matches!(record["op"].as_str(), Some("activity" | "voice.state")) {
             return None;
@@ -180,6 +184,9 @@ impl State {
                         }
                     },
                 };
+                if state.recording == Some(true) && veto.is_some() {
+                    return veto;
+                }
                 if let Some(away) = state.away {
                     let message = match away {
                         true => clean(&state.away_message),
@@ -215,13 +222,17 @@ fn bounded_and_atomic() {
     let mut state = State::default();
     let mut request =
         json!({"id":1,"op":"voice.state","away":true,"awayMessage":" 🦀 ","muted":true});
-    assert_eq!(state.handle(&request).unwrap()["ok"], true);
+    assert_eq!(state.handle(&request, None).unwrap()["ok"], true);
     request["awayMessage"] = Value::String("🦀".repeat(41));
     request["muted"] = Value::Bool(false);
-    assert_eq!(state.handle(&request).unwrap()["error"], "invalid");
+    assert_eq!(state.handle(&request, None).unwrap()["error"], "invalid");
     assert!(state.muted);
     assert_eq!(state.message, "🦀");
-    assert!(state.handle(&json!({"id":2,"op":"channel.join"})).is_none());
+    assert!(
+        state
+            .handle(&json!({"id":2,"op":"channel.join"}), None)
+            .is_none()
+    );
 }
 
 #[test]
@@ -234,7 +245,10 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
         state.tick = None;
         state.muted = false;
         let reply = state
-            .handle(&json!({"id":1,"op":"voice.state","muted":true,"status":status}))
+            .handle(
+                &json!({"id":1,"op":"voice.state","muted":true,"status":status}),
+                None,
+            )
             .unwrap();
         assert_eq!(reply["ok"], state.muted);
         match reply["ok"] == true {
@@ -291,11 +305,29 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
         json!({"id":3,"op":"voice.state","away":true,"awayMessage":"Out"}),
         json!({"id":4,"op":"voice.state","away":false}),
     ] {
-        assert_eq!(state.handle(&record).unwrap()["ok"], true);
+        assert_eq!(state.handle(&record, None).unwrap()["ok"], true);
         assert!(state.shown(now).is_some());
     }
     // Hidden from the moment it ends, and dropped once.
     assert!(state.shown(ends - 1).is_some() && !state.expire(ends - 1));
     assert!(state.shown(ends).is_none());
     assert!(state.expire(ends) && !state.expire(ends));
+}
+
+#[test]
+fn a_refused_recording_changes_nothing_beside_it() {
+    let mut state = State::default();
+    let veto = || Some(json!({"ok":false,"error":"forbidden"}));
+    let ask = json!({"id":1,"op":"voice.state","muted":true,"away":true,"recording":true});
+    assert_eq!(state.handle(&ask, veto()).unwrap()["error"], "forbidden");
+    assert!(!state.muted && !state.away);
+    // Only true or false; left out or false, the veto does not matter.
+    let odd = json!({"id":2,"op":"voice.state","muted":true,"recording":"yes"});
+    assert_eq!(state.handle(&odd, None).unwrap()["error"], "invalid");
+    assert!(!state.muted);
+    let stop = json!({"id":3,"op":"voice.state","muted":true,"recording":false});
+    assert_eq!(state.handle(&stop, veto()).unwrap()["ok"], true);
+    assert!(state.muted);
+    assert_eq!(state.handle(&ask, None).unwrap()["ok"], true);
+    assert!(state.away);
 }
