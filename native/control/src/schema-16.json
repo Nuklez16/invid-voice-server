@@ -1,0 +1,13 @@
+{
+  "invites": [
+    ["token","TEXT",1,1],
+    ["creator","INTEGER",1,0],
+    ["channel_id","TEXT",0,0],
+    ["created_at","INTEGER",1,0],
+    ["expires_at","INTEGER",0,0],
+    ["max_uses","INTEGER",0,0],
+    ["uses","INTEGER",1,0],
+    ["revoked_at","INTEGER",0,0],
+    ["kept","INTEGER",1,0]
+  ]
+}

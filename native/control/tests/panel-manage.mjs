@@ -198,14 +198,41 @@ try {
   assert.equal((await good("GET", "/overview")).online.find(m => m.id === 2).nickname, "Benny");
   assert.equal((await ben.ask({ op: "nickname.set", name: null })).ok, true);
 
-  // Invites are made in the app; the panel lists everyone's and revokes any.
+  // Invites: everyone's are listed, and the panel makes, changes and revokes them.
   await good("PATCH", `/roles/${mods.id}`, { permissions: ["member.kick", "member.mute", "invite.create"] });
   const { invite } = await ben.ask({ op: "invite.create", channelId: lobby, hours: 24, maxUses: 5 });
   assert.deepEqual((await good("GET", "/invites")).invites, [invite]);
+  const { invite: own } = await good("POST", "/invites", { channelId: lobby, hours: 1, maxUses: 3 });
+  assert.deepEqual(own, { token: own.token, creator: { id: 0, username: "panel" }, channelId: lobby, createdAt: own.createdAt,
+    expiresAt: own.createdAt + 3_600_000, maxUses: 3, uses: 0, revoked: false });
+  assert.deepEqual((await good("GET", "/invites")).invites, [own, invite]);
+  refused(await api("POST", "/invites", { hours: 2 }), 400, "invalid", "An invite lasts 1, 6, 12, 24, 168 or 720 hours, or has no end.");
+  refused(await api("POST", "/invites", { maxUses: 1001 }), 400, "invalid", "The number of uses must be a whole number from 1 to 1000.");
+  refused(await api("POST", "/invites", { channelId: "nowhere" }), 404, "not_found", "That channel no longer exists.");
+  // Only what is sent changes; one that has ended works again.
+  assert.deepEqual((await good("PATCH", `/invites/${own.token}`, { hours: null })).invite, { ...own, expiresAt: null });
+  assert.deepEqual((await good("PATCH", `/invites/${own.token}`, { maxUses: null })).invite, { ...own, expiresAt: null, maxUses: null });
+  {
+    const db = new DatabaseSync(join(data, "voice.db"));
+    db.prepare("UPDATE invites SET expires_at = 1 WHERE token = ?").run(invite.token);
+    db.close();
+  }
+  const reopened = (await good("PATCH", `/invites/${invite.token}`, { hours: 168, maxUses: 7 })).invite;
+  assert(reopened.expiresAt > Date.now() + 167 * 3_600_000);
+  assert.deepEqual(reopened, { ...invite, expiresAt: reopened.expiresAt, maxUses: 7 });
+  refused(await api("PATCH", `/invites/${invite.token}`, {}), 400, "invalid", "Say when the invite ends or how often it can be used.");
   await good("DELETE", `/invites/${invite.token}`);
-  assert.deepEqual((await good("GET", "/invites")).invites, [{ ...invite, revoked: true }]);
+  refused(await api("PATCH", `/invites/${invite.token}`, { hours: null }), 400, "invalid", "That invite was revoked. Make a new one instead.");
+  assert.equal((await good("GET", "/invites")).invites.find(i => i.token === invite.token).revoked, true);
   refused(await api("DELETE", "/invites/nothing"), 404, "not_found", "That invite no longer exists.");
-  assert((await good("GET", "/audit")).entries.some(e => e.actor === "panel" && e.action === "invite.revoke" && e.detail === "ben's invite, uses: 0"));
+  refused(await api("PATCH", "/invites/nothing", { hours: null }), 404, "not_found", "That invite no longer exists.");
+  // Made without an account, and used in place of nothing here but a pass.
+  const entered = await https("POST", "/api/session", { pass: issuer.pass(info.serverId, { id: 88, name: "guest" }), protocol: 2, deviceId: makeDevice(88).deviceId, invite: own.token });
+  assert.deepEqual([entered.status, entered.inviteChannel], [200, lobby]);
+  const said = (await good("GET", "/audit")).entries.filter(e => e.action.startsWith("invite.") && e.actor === "panel").map(e => `${e.action}: ${e.detail}`).reverse();
+  assert.deepEqual(said, ["invite.create: Lobby, 1 h, up to 3 uses", "invite.update: panel's invite: no end", "invite.update: panel's invite: any number of uses",
+    "invite.update: ben's invite: 168 h, up to 7 uses", "invite.revoke: ben's invite, uses: 0"]);
+  assert(!JSON.stringify(await good("GET", "/audit")).includes(own.token));
 
   // What the panel lists is what the 1.0.0 server reads.
   let store = new Store(join(data, "voice.db"));
@@ -251,16 +278,21 @@ try {
   store.close();
   const db = new (await import("node:sqlite")).DatabaseSync(join(data, "voice.db"));
   db.prepare("UPDATE members SET last_seen = ?, left_at = NULL WHERE id IN (1, 7)").run(Date.now() - 40 * 24 * 3600_000);
-  // One with an invite, whose link stops working once they are removed.
+  // One with an invite, whose link goes on working once they are removed, as
+  // they could make it until then; a ban still stops it.
   db.prepare("INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (7,?,0,'test')").run(mods.id);
   db.prepare("INSERT INTO invites (token,creator,created_at) VALUES (?,7,1)").run("p".repeat(22));
   db.close();
-  const pausedNow = async () => (await good("GET", "/invites")).invites.find(i => i.token === "p".repeat(22)).paused;
-  assert.equal(await pausedNow(), undefined);
+  const paused = async () => (await good("GET", "/invites")).invites.find(i => i.token === "p".repeat(22)).paused;
+  assert.equal(await paused(), undefined);
   assert.equal((await good("GET", "/members/inactive/30")).count, 1);
   assert.equal((await good("POST", "/members/prune", { days: 30 })).removed, 1);
   await ana.next(r => r.event === "member.forgotten" && r.userId === 7);
-  assert.equal(await pausedNow(), "left");
+  assert.equal(await paused(), undefined);
+  await good("POST", "/members/7/ban", {});
+  assert.equal(await paused(), "banned");
+  await good("DELETE", "/bans/7");
+  assert.equal(await paused(), undefined);
   assert.deepEqual((await good("GET", "/members")).members.map(m => m.id).sort(), [1, 2]);
 
   // Custom emoji and a category's own icon: checked by their bytes, told to

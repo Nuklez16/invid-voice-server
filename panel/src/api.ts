@@ -42,7 +42,7 @@ export interface Overview {
   server: { id: string; name: string; version: string };
   voice: { state: "stopped" | "starting" | "running" | "failed"; startedAt: number; lastError: string; enabled: boolean };
   tls: { mode: string; fingerprint: string; expiresAt: number; problem: string };
-  connect: { port: number; domain: string; addresses: string[] };
+  connect: { port: number; domain: string; /** As set under Settings; "" when not. */ publicIp: string; addresses: string[] };
   online: Presence[];
   counts: { members: number; admins: number; channels: number; bans: number };
   initialKey: string;
@@ -129,9 +129,10 @@ export interface Member {
   nickname?: string;
 }
 
-/** An invite link's token and what it allows; the app builds the link. */
+/** An invite link's token and what it allows. `link.ts` builds the link. */
 export interface Invite {
   token: string;
+  /** Id 0 is the panel. */
   creator: { id: number; username: string };
   /** The channel it leads to, or null for the server. */
   channelId: string | null;
@@ -140,8 +141,8 @@ export interface Invite {
   maxUses: number | null;
   uses: number;
   revoked: boolean;
-  /** Why it doesn't work for now: its maker is banned, not on the server, or may no longer make invites. */
-  paused?: "banned" | "left" | "permission";
+  /** Why it doesn't work for now: its maker is banned, or may no longer make invites. */
+  paused?: "banned" | "permission";
 }
 
 export interface Ban {

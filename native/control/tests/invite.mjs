@@ -209,15 +209,43 @@ try {
   await stands("banned");
   await good({ op: "member.unban", userId: 2 });
   await stands();
-  // Gone from the server, as when removed for being inactive; back, but without the role.
+  // Leaving after being demoted does not bring them back.
   const again = await connect(2, "ben");
+  await good({ op: "member.roles", userId: 2, roleIds: [] });
   assert.equal((await again.ask({ op: "member.leave" })).ok, true);
-  await stands("left");
+  await stands("permission");
   await connect(2, "ben");
+  await good({ op: "member.roles", userId: 2, roleIds: [hosts.id] });
+  await stands();
+  // Leaving while allowed to make them keeps them working: for those who
+  // came with one, for someone new, and once their maker is back without the role.
+  const allowed = await connect(2, "ben");
+  assert.equal((await allowed.ask({ op: "member.leave" })).ok, true);
+  await stands();
+  assert.equal((await enter(28, { invite: theirs.token })).status, 200);
+  await connect(2, "ben");
+  await stands();
+  // Trusted with it again, a demotion counts again; a ban always does.
+  await good({ op: "member.roles", userId: 2, roleIds: [hosts.id] });
+  await good({ op: "member.roles", userId: 2, roleIds: [] });
   await stands("permission");
   await good({ op: "member.roles", userId: 2, roleIds: [hosts.id] });
   await stands();
-  console.log("Invites of someone banned, demoted or gone passed");
+
+  // Changed by its maker or a manager; one that ended works again.
+  const short = await make({ hours: 1, maxUses: 1 }, ana);
+  denied(await enter(29, { invite: "nothing" }), 403, "invite_invalid");
+  const bens = clients.at(-1);
+  assert.equal((await bens.ask({ op: "invite.update", token: short.token, hours: null })).error, "forbidden");
+  const longer = await ana.ask({ op: "invite.update", token: short.token, hours: null });
+  assert.deepEqual(longer.invite, { ...short, expiresAt: null });
+  assert.equal((await enter(28, { invite: short.token })).status, 200);
+  dead(await enter(29, { invite: short.token }));
+  assert.equal((await ana.ask({ op: "invite.update", token: short.token, maxUses: 2 })).invite.maxUses, 2);
+  assert.equal((await enter(29, { invite: short.token })).status, 200);
+  assert.equal((await ana.ask({ op: "invite.revoke", token: short.token })).ok, true);
+  assert.equal((await ana.ask({ op: "invite.update", token: short.token, hours: 1 })).error, "invalid");
+  console.log("Invites of someone banned, demoted or gone, and changing them, passed");
 
   // A full server stays full, and refusing someone spends no use.
   let last, id = 30;
@@ -235,7 +263,9 @@ try {
   audit.close();
   assert.deepEqual(entries.filter(e => e.includes("invite")), ["ben|invite.create|Lobby, 24 h, up to 2 uses",
     "ana|invite.create|the server, no end, any number of uses", "ana|invite.revoke|ben's invite, uses: 2",
-    "ben|invite.create|the server, no end, up to 1 uses", "ben|invite.create|the server, no end, any number of uses"]);
+    "ben|invite.create|the server, no end, up to 1 uses", "ben|invite.create|the server, no end, any number of uses",
+    "ana|invite.create|the server, 1 h, up to 1 uses", "ana|invite.update|ana's invite: no end", "ana|invite.update|ana's invite: up to 2 uses",
+    "ana|invite.revoke|ana's invite, uses: 2"]);
   console.log("Invite checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

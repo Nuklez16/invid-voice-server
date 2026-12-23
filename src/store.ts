@@ -583,6 +583,9 @@ export const SCHEMA = [
      user_id INTEGER NOT NULL,
      PRIMARY KEY (token, user_id)
    ) STRICT;`,
+  // Invites that no longer depend on what their maker may do: the maker left
+  // while they could make them, or the panel made them.
+  `ALTER TABLE invites ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

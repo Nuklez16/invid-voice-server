@@ -1,4 +1,4 @@
-import type { ComponentChildren } from "preact";
+import { Fragment, type ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   api,
@@ -20,6 +20,7 @@ import {
   type UpdateInfo,
   type Settings,
 } from "./api";
+import { guessAddress, inviteLink, isLocal } from "./link";
 import logo from "./logo.svg";
 
 const POLL_MS = 4000;
@@ -595,7 +596,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
   "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
-  "server.manage": ["Manage server", "Anti-spam settings; see and revoke everyone's invites"],
+  "server.manage": ["Manage server", "Anti-spam settings; see, change and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
   "voice.connect": ["Connect", "Join the voice channel"],
   "voice.speak": ["Speak", "Use their microphone in voice"],
@@ -834,40 +835,137 @@ function MemberName({ member }: { member: { username: string; nickname?: string 
 /** Why an invite doesn't work for now, by its maker's standing. */
 const PAUSED: Record<NonNullable<Invite["paused"]>, string> = {
   banned: "Not working: its maker is banned",
-  left: "Not working: its maker is no longer on the server",
   permission: "Not working: its maker can't create invites",
 };
 
-/** Everyone's invite links. They are made in the app, which knows the address to put in them. */
+/** How long an invite can last, in hours; "" is for ever. */
+const LASTS: [string, string][] = [["1", "1 hour"], ["6", "6 hours"], ["12", "12 hours"], ["24", "1 day"], ["168", "7 days"], ["720", "30 days"], ["", "Never"]];
+const LINK_ADDRESS = "invid.inviteAddress";
+
+/** What is sent for how long an invite lasts and how often it can be used. */
+const inviteHours = (choice: string) => (choice ? Number(choice) : null);
+const inviteUses = (text: string) => (text.trim() ? Number(text) : null);
+
+function UsesInput({ value, onInput }: { value: string; onInput: (value: string) => void }) {
+  return <input class="input" type="number" min={1} max={1000} step={1} placeholder="No limit" value={value} onInput={(event) => onInput(event.currentTarget.value)} />;
+}
+
+function CopyLink({ link }: { link: string }) {
+  const field = useRef<HTMLInputElement>(null);
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    field.current?.select();
+    // Without a secure page there is no clipboard to write to, only the older way.
+    const done = await (navigator.clipboard?.writeText(link).then(() => true, () => false) ?? false) || document.execCommand("copy");
+    setCopied(done);
+    if (done) setTimeout(() => setCopied(false), 2000);
+  }
+  return (
+    <div class="row invite-link">
+      <input ref={field} class="input" readOnly aria-label="Invite link" value={link} onFocus={(event) => event.currentTarget.select()} />
+      <button type="button" class="button button--sm" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
+    </div>
+  );
+}
+
+/** Changes when an invite ends and how often it can be used. */
+function InviteEditor({ invite, busy, onClose, onSave }: { invite: Invite; busy: boolean; onClose: () => void; onSave: (change: object) => void }) {
+  const before = invite.maxUses === null ? "" : String(invite.maxUses);
+  const [lasts, setLasts] = useState("keep");
+  const [uses, setUses] = useState(before);
+  const change = { ...(lasts !== "keep" && { hours: inviteHours(lasts) }), ...(uses.trim() !== before && { maxUses: inviteUses(uses) }) };
+  return (
+    <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); onSave(change); }}>
+      <Field label="Ends" hint="Counted from now.">
+        <select class="input" value={lasts} onChange={(event) => setLasts(event.currentTarget.value)}>
+          <option value="keep">{invite.expiresAt === null ? "Never (as now)" : `${when(invite.expiresAt)} (as now)`}</option>
+          {LASTS.filter(([hours]) => hours || invite.expiresAt !== null).map(([hours, label]) => <option key={hours} value={hours}>{hours ? `In ${label}` : label}</option>)}
+        </select>
+      </Field>
+      <Field label="Most uses" hint={`Used ${invite.uses} so far. Empty is no limit.`}><UsesInput value={uses} onInput={setUses} /></Field>
+      <button type="button" class="button button--ghost button--sm" onClick={onClose}>Cancel</button>
+      <button class="button button--primary button--sm" disabled={busy || !Object.keys(change).length}>Save</button>
+    </form>
+  );
+}
+
+/** Everyone's invite links, and the panel's own. */
 function InvitesCard({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[] }>("/invites"), onSignedOut);
   const [channels] = usePolled(() => api<{ channels: Channel[] }>("/channels"), onSignedOut);
+  const [server] = usePolled(() => api<Overview>("/overview"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
+  const blank = { channelId: "", lasts: "168", uses: "" };
+  const [form, setForm] = useState(blank);
+  const [editing, setEditing] = useState("");
+  const [typed, setTyped] = useState(() => localStorage.getItem(LINK_ADDRESS) ?? "");
+  const guess = server ? guessAddress(server.connect, location.hostname) : "";
+  const address = typed.trim() || guess;
+  const link = (token: string) => (server ? inviteLink(address, server.tls.fingerprint, token) : null);
   const state = (invite: Invite) => {
     if (invite.revoked) return "Revoked";
     if (invite.expiresAt !== null && invite.expiresAt <= Date.now()) return "Expired";
     if (invite.paused) return PAUSED[invite.paused];
     if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
-    return invite.expiresAt === null ? "Never expires" : `Until ${when(invite.expiresAt)}`;
+    return "";
   };
+  const make = () => api("/invites", { body: { channelId: form.channelId || null, hours: inviteHours(form.lasts), maxUses: inviteUses(form.uses) } });
   return (
     <Card title="Invites">
       <Notice>{loadError || error}</Notice>
-      <p class="muted">Links made in the app that let people in without the server password.</p>
+      <p class="muted">Links that let people in without the server password. One keeps working after its maker leaves the server, until it ends or is revoked. It stops while its maker is banned or may no longer create invites. Those made here belong to the panel.</p>
+      <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); void act(make).then((ok) => ok && setForm(blank)); }}>
+        <Field label="Leads to">
+          <select class="input" value={form.channelId} onChange={(event) => setForm({ ...form, channelId: event.currentTarget.value })}>
+            <option value="">The server</option>
+            {channels?.channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Ends after">
+          <select class="input" value={form.lasts} onChange={(event) => setForm({ ...form, lasts: event.currentTarget.value })}>
+            {LASTS.map(([hours, label]) => <option key={hours} value={hours}>{label}</option>)}
+          </select>
+        </Field>
+        <Field label="Most uses"><UsesInput value={form.uses} onInput={(uses) => setForm({ ...form, uses })} /></Field>
+        <button class="button button--primary" disabled={busy}>Create invite</button>
+      </form>
+      <Field label="Address in these links" hint="Where people reach this server from outside. The server can't check this, so make sure it is right. Kept in this browser.">
+        <input class="input" placeholder={guess || "voice.example.org"} value={typed} onInput={(event) => { const next = event.currentTarget.value; setTyped(next); localStorage.setItem(LINK_ADDRESS, next); }} />
+      </Field>
+      {server && !link("") && <Notice>{address ? "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987." : "Enter the address people reach this server at to get links."}</Notice>}
+      {server && link("") && isLocal(address.replace(/:\d+$/, "")) && <Notice tone="warn">Links with {address} only work on this server's own network. Enter its public address or domain for people elsewhere.</Notice>}
       {!data?.invites.length ? <p class="muted">No invites.</p> : (
         <table class="table">
-          <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>State</th><th /></tr></thead>
+          <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>Ends</th><th /></tr></thead>
           <tbody>
-            {data.invites.map((invite) => (
-              <tr key={invite.token}>
-                <td>{invite.creator.username || invite.creator.id}</td>
-                <td class="muted">{channels?.channels.find((channel) => channel.id === invite.channelId)?.name ?? "The server"}</td>
-                <td class="muted">{when(invite.createdAt)}</td>
-                <td class="muted">{invite.uses}{invite.maxUses !== null && ` of ${invite.maxUses}`}</td>
-                <td class="muted">{state(invite)}</td>
-                <td class="table__actions">{!invite.revoked && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Revoke this invite from ${invite.creator.username}? Its link stops working.`)) void act(() => api(`/invites/${invite.token}`, { method: "DELETE" })); }}>Revoke</button>}</td>
-              </tr>
-            ))}
+            {data.invites.map((invite) => {
+              const dead = state(invite);
+              const url = dead ? null : link(invite.token);
+              const open = editing === invite.token;
+              return (
+                <Fragment key={invite.token}>
+                  <tr class={url || open ? "has-more" : undefined}>
+                    <td>{invite.creator.id === 0 ? "The panel" : invite.creator.username || invite.creator.id}</td>
+                    <td class="muted">{channels?.channels.find((channel) => channel.id === invite.channelId)?.name ?? "The server"}</td>
+                    <td class="muted">{when(invite.createdAt)}</td>
+                    <td class="muted">{invite.uses}{invite.maxUses !== null && ` of ${invite.maxUses}`}</td>
+                    <td class="muted">{dead || (invite.expiresAt === null ? "Never" : when(invite.expiresAt))}</td>
+                    <td class="table__actions">
+                      {!invite.revoked && <button class="button button--sm" aria-expanded={open} onClick={() => setEditing(open ? "" : invite.token)}>Change</button>}
+                      {!invite.revoked && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm("Revoke this invite? Its link stops working for good. People it let in stay.")) void act(() => api(`/invites/${invite.token}`, { method: "DELETE" })); }}>Revoke</button>}
+                    </td>
+                  </tr>
+                  {(url || open) && !invite.revoked && (
+                    <tr>
+                      <td colSpan={6}>
+                        {url && <CopyLink link={url} />}
+                        {open && <InviteEditor invite={invite} busy={busy} onClose={() => setEditing("")} onSave={(change) => void act(() => api(`/invites/${invite.token}`, { method: "PATCH", body: change })).then((ok) => { if (ok) setEditing(""); })} />}
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       )}
