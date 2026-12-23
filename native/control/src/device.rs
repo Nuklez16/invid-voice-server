@@ -601,6 +601,39 @@ enum Work {
     ),
 }
 
+/// Nobody is connected when the server starts. Anyone who connected after
+/// they were last recorded leaving was still on when it stopped (a restart,
+/// an update or a crash), so no leave was recorded: they left about now.
+/// Without this the member list would show an older "Last seen", or none.
+fn settle_left(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE members SET left_at=?1 WHERE left_server_at IS NULL
+        AND (left_at IS NULL OR left_at<last_seen)",
+        [now],
+    )
+}
+
+#[test]
+fn a_restart_records_a_leave_for_whoever_was_still_connected() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE members(id INTEGER PRIMARY KEY,last_seen INTEGER,left_at INTEGER,left_server_at INTEGER);
+        INSERT INTO members VALUES (1,100,NULL,NULL),(2,100,50,NULL),(3,100,150,NULL),(4,100,NULL,120);",
+    )
+    .unwrap();
+    assert_eq!(settle_left(&db, 200).unwrap(), 2);
+    let left = |id: i64| -> Option<i64> {
+        db.query_row("SELECT left_at FROM members WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    // Never recorded leaving, and reconnected after the last leave: now.
+    assert_eq!((left(1), left(2)), (Some(200), Some(200)));
+    // Left properly after connecting: kept. Gone from the server: untouched.
+    assert_eq!((left(3), left(4)), (Some(150), None));
+}
+
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
 /// block the QUIC accept loop or hold a forwarding lock.
 pub(super) struct Worker(mpsc::Sender<Work>);
@@ -611,6 +644,10 @@ impl Worker {
             .name("voice-db".into())
             .spawn(move || {
                 let mut texts = crate::messages::State::default();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                let _ = settle_left(&db, now);
                 while let Some(work) = rx.blocking_recv() {
                     match work {
                         Work::Policy(done) => {
