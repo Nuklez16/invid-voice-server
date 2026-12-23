@@ -446,6 +446,7 @@ pub(crate) fn voice(
                 watch: open && grants.contains(StartWatch),
                 record: open && grants.contains(Record),
                 priority: open && grants.contains(Priority),
+                whisper: open && grants.contains(Whisper),
                 moderate,
                 afk,
             },

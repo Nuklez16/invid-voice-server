@@ -91,6 +91,7 @@ struct Entry {
     recording: Option<crate::recording::Active>,
     /// The channel it is a priority speaker in.
     priority: Option<String>,
+    whispers: crate::whisper::Whispers,
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -157,6 +158,26 @@ impl Entry {
             && self.member.as_ref().is_some_and(|m| !m.server_muted)
             && !self.status.muted
             && !self.status.deafened
+    }
+
+    /// Why it may not whisper now, if it may not. A time-out stops it as it
+    /// stops messages and pokes.
+    fn no_whispers(&self) -> Option<Value> {
+        let refuse = |code: &str, message: &str| json!({"error":code,"message":message});
+        let Some(rights) = self.rights() else {
+            return Some(refuse("not_found", "You aren't in a voice channel."));
+        };
+        if !rights.whisper {
+            return Some(refuse("forbidden", "You can't whisper from this channel."));
+        }
+        let now = now_ms() as i64;
+        let until = (self.member.as_ref()).and_then(|m| m.timeout_until.filter(|end| *end > now));
+        until.map(|until| {
+            let mut refused = refuse("timed_out", "You are timed out and can't whisper for now.");
+            refused["timeoutUntil"] = until.into();
+            refused["retryAfter"] = (until - now).into();
+            refused
+        })
     }
 
     /// Count a wrong channel password, forgetting those past the window.
@@ -310,6 +331,9 @@ pub(super) struct Sessions {
     swept: Mutex<Instant>,
     /// Keyframe requests and reports on screen shares (`share.feedback`).
     feedback: Mutex<crate::feedback::Feedback>,
+    /// The next whisper's id. It starts at the clock, so a commit signed for
+    /// a whisper before a restart never fits one after it.
+    whisper: std::sync::atomic::AtomicU64,
 }
 
 /// The most entries in `client.caps`, and the longest entry.
@@ -372,6 +396,7 @@ impl Sessions {
             incoming: Default::default(),
             swept: Mutex::new(Instant::now()),
             feedback: Mutex::default(),
+            whisper: now_ms().into(),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -536,7 +561,7 @@ impl Sessions {
     }
 
     /// End what a device does in voice once it may no longer: recording and
-    /// speaking with priority. Call with the sessions lock held, after
+    /// speaking with priority; and bring its whispers in line. Call with the sessions lock held, after
     /// anything that changes who is where, what they may do or what their
     /// apps can do.
     fn settle(&self, entries: &mut HashMap<String, Entry>) {
@@ -565,6 +590,110 @@ impl Sessions {
                 self.changed.notify_one();
             }
         }
+        // Taken out while they are compared with everyone's entries.
+        let open: Vec<(String, crate::whisper::Whispers)> = (entries.iter_mut())
+            .filter(|(_, e)| !e.whispers.is_empty())
+            .map(|(id, e)| (id.clone(), std::mem::take(&mut e.whispers)))
+            .collect();
+        for (id, mut whispers) in open {
+            let mut out = Vec::new();
+            let entry = &entries[&id];
+            match entry.no_whispers() {
+                Some(_) => whispers.clear(entry.user, &mut out),
+                None => whispers.settle(entry.user, &id, &Self::people(entries), &mut out),
+            }
+            self.carry_out(&id, out);
+            entries.get_mut(&id).expect("listed session").whispers = whispers;
+        }
+    }
+
+    /// Everyone connected, by user id, as whispers see them.
+    fn people(entries: &HashMap<String, Entry>) -> Vec<crate::whisper::Person<'_>> {
+        let mut people = std::collections::BTreeMap::new();
+        for (id, e) in entries {
+            let Some(member) = &e.member else {
+                continue;
+            };
+            let person = (people.entry(e.user)).or_insert_with(|| crate::whisper::Person {
+                user: e.user,
+                roles: &member.roles,
+                voice: None,
+            });
+            if let (Some(channel), Some(rights)) = (&e.channel, e.rights()) {
+                person.voice = Some(crate::whisper::Spot {
+                    session: id,
+                    device: &e.device,
+                    channel,
+                    afk: rights.afk.is_some(),
+                    capable: e.caps.iter().any(|cap| cap == crate::whisper::CAPABILITY),
+                });
+            }
+        }
+        people.into_values().collect()
+    }
+
+    /// What `session`'s whispers came to: records to send, and who the
+    /// relay may send its whispered audio to.
+    fn carry_out(&self, session: &str, out: Vec<crate::whisper::Act>) {
+        for act in out {
+            match act {
+                crate::whisper::Act::Tell(to, record) => {
+                    self.tell(&to, record);
+                }
+                crate::whisper::Act::Relay(media_epoch, to) => {
+                    let _ = self.relay.apply(Command::Whisper {
+                        session: session.to_owned(),
+                        media_epoch,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `whisper.targets`, `whisper.open` and `whisper.close`.
+    fn whisper_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let op = record["op"].as_str().unwrap_or("");
+        let entry = entries.get_mut(id).expect("current session");
+        if op != "whisper.close"
+            && let Some(mut refused) = entry.no_whispers()
+        {
+            refused["re"] = re.clone();
+            refused["ok"] = false.into();
+            return refused;
+        }
+        let mut whispers = std::mem::take(&mut entry.whispers);
+        let entry = &entries[id];
+        let mut out = Vec::new();
+        let result = match op {
+            "whisper.targets" => whispers.targets(
+                self.whisper.fetch_add(1, Ordering::Relaxed),
+                record,
+                entry.user,
+                &Self::people(entries),
+                |channel| entry.voice.contains_key(channel),
+            ),
+            "whisper.open" => {
+                let me = crate::whisper::Caller {
+                    user: entry.user,
+                    device: &entry.device,
+                    sender: entry.lease.sender(),
+                    key: &entry.signing_key,
+                };
+                whispers.open(
+                    record,
+                    &me,
+                    &Self::people(entries),
+                    Instant::now(),
+                    &mut out,
+                )
+            }
+            _ => whispers.close(record, entry.user, &mut out),
+        };
+        self.carry_out(id, out);
+        entries.get_mut(id).expect("current session").whispers = whispers;
+        result.unwrap_or_else(|refusal| refusal.reply(re))
     }
 
     /// Why this device may not record its channel now, if it may not.
@@ -1010,6 +1139,9 @@ impl Sessions {
             return;
         };
         self.stop_recording(&mut entry, "disconnected");
+        let mut out = Vec::new();
+        entry.whispers.clear(entry.user, &mut out);
+        self.carry_out(id, out);
         // One announcement for each registered device that goes.
         if entry.member.is_some() {
             self.changed.notify_one();
@@ -2007,6 +2139,7 @@ impl Sessions {
                 }
                 reply
             }
+            Some(op) if op.starts_with("whisper.") => self.whisper_op(entries, id, record),
             Some(op) if op.starts_with("watch.") => self.watch_together(entries, id, record),
             Some("channel.leave") => {
                 let entry = entries.get_mut(id).expect("current session");
@@ -2922,6 +3055,7 @@ impl Sessions {
                     caps: Vec::new(),
                     recording: None,
                     priority: None,
+                    whispers: Default::default(),
                 },
             );
             (session, sender, port, ticket, token)
@@ -3200,6 +3334,9 @@ impl Sessions {
                         | "voice.confirm"
                         | "voice.reject"
                         | "voice.priority"
+                        | "whisper.targets"
+                        | "whisper.open"
+                        | "whisper.close"
                 )
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
@@ -3213,10 +3350,14 @@ impl Sessions {
                 }
                 Err(busy) => busy,
             };
-            if self.tell(id, reply) {
-                return;
+            let opened = event["record"]["op"] == "whisper.open" && reply["ok"] == true;
+            if !self.tell(id, reply) {
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
+            } else if opened {
+                // Whoever came since the targets were asked for is told of
+                // once the app knows the whisper's id.
+                self.settle(&mut entries);
             }
-            self.drop_entry(&mut entries, id, true, Gone::Lost);
             return;
         }
         let Some(entry) = entries.get_mut(id) else {

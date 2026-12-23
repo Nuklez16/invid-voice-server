@@ -101,6 +101,8 @@ pub(crate) struct Voice {
     pub record: bool,
     /// May be a priority speaker there.
     pub priority: bool,
+    /// May whisper, to anyone in voice here, while in that channel.
+    pub whisper: bool,
     /// May take control of watch together from someone else (with `watch`):
     /// holds `member.mute`, the server permission that silences others.
     pub moderate: bool,

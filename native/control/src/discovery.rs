@@ -51,6 +51,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "invite",
     "voice.record",
     "voice.priority",
+    "voice.whisper",
 ];
 
 #[derive(Serialize, Clone)]
