@@ -60,11 +60,11 @@ pub(super) fn integer(value: &Value, min: u64, what: &str) -> Result<u64, Refuse
         .ok_or_else(|| invalid(format!("{what} is not valid.")))
 }
 
-struct Commit {
+pub(super) struct Commit {
     scope: String,
-    channel: String,
-    epoch: u64,
-    sender: String,
+    pub channel: String,
+    pub epoch: u64,
+    pub sender: String,
     created_at: u64,
     pairs: Vec<(String, String)>,
     sig: String,
@@ -92,81 +92,109 @@ impl Commit {
         json!({"scope":self.scope,"channelId":self.channel,"epoch":self.epoch,"sender":self.sender,
             "createdAt":self.created_at,"pairs":self.pairs,"sig":self.sig})
     }
-}
 
-/// A commit's shape: its signed header and its wraps. `pairs` must list
-/// every wrap, strictly sorted by device, each with the hash of that wrap.
-fn parse(value: &Value) -> Result<Commit, Refused> {
-    if !value.is_object() {
-        return Err(invalid("The commit is missing.".into()));
+    /// Whether the device with this Ed25519 key signed it.
+    pub fn verify(&self, key: &str) -> Result<(), Refused> {
+        let key = B64.decode(key).map_err(failed)?;
+        let sig = B64.decode(&self.sig).map_err(failed)?;
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&self.signed(), &sig)
+            .map_err(|_| invalid("The commit's signature is wrong.".into()))
     }
-    let scope = (value["scope"].as_str())
-        .filter(|scope| matches!(*scope, "text" | "voice"))
-        .ok_or_else(|| invalid("A commit's scope is text or voice.".into()))?;
-    let channel = (value["channelId"].as_str())
-        .filter(|id| id.encode_utf16().count() <= 64)
-        .ok_or_else(|| invalid("The commit names no channel.".into()))?;
-    let list = (value["wraps"].as_array())
-        .filter(|wraps| !wraps.is_empty() && wraps.len() <= WRAPS_MAX)
-        .ok_or_else(|| invalid(format!("A commit carries 1 to {WRAPS_MAX} wraps.")))?;
-    let mut wraps = Vec::new();
-    let mut computed = Vec::new();
-    for wrap in list {
-        if !wrap.is_object() {
-            return Err(invalid("A wrap is missing.".into()));
+
+    /// How many devices it has a wrap for.
+    pub fn count(&self) -> usize {
+        self.wraps.len()
+    }
+
+    pub fn wraps_for(&self, device: &str) -> bool {
+        self.pairs.iter().any(|(named, _)| named == device)
+    }
+
+    /// As it is delivered to one device: with only that device's wrap, and
+    /// every pair, so that the signature still verifies.
+    pub fn trimmed(&self, device: &str) -> Value {
+        let mut commit = self.header();
+        let own = |wrap: &&Value| wrap["device"].as_str() == Some(device);
+        commit["wraps"] = self.wraps.iter().filter(own).cloned().collect();
+        commit
+    }
+
+    /// A commit's shape: its signed header and its wraps. `pairs` must list
+    /// every wrap, strictly sorted by device, each with the hash of that wrap.
+    /// `scopes` are those the request takes, and `most` the wraps it may carry.
+    pub fn parse(value: &Value, scopes: &[&str], most: usize) -> Result<Self, Refused> {
+        if !value.is_object() {
+            return Err(invalid("The commit is missing.".into()));
         }
-        let device = b64(&wrap["device"], 16, 16, "A wrap's device")?;
-        let eph = b64(&wrap["eph"], 32, 32, "A wrap's ephemeral key")?;
-        let kem = b64(&wrap["kem"], 1088, 1088, "A wrap's ML-KEM ciphertext")?;
-        let iv = b64(&wrap["iv"], 12, 12, "A wrap's IV")?;
-        let ct = b64(&wrap["ct"], 48, 48, "A wrap's ciphertext")?;
-        let mut all = Vec::new();
-        for part in [&eph, &kem, &iv, &ct] {
-            all.extend(B64.decode(part).map_err(failed)?);
+        let scope = (value["scope"].as_str())
+            .filter(|scope| scopes.contains(scope))
+            .ok_or_else(|| invalid(format!("A commit's scope is {}.", scopes.join(" or "))))?;
+        let channel = (value["channelId"].as_str())
+            .filter(|id| id.encode_utf16().count() <= 64)
+            .ok_or_else(|| invalid("The commit names no channel.".into()))?;
+        let list = (value["wraps"].as_array())
+            .filter(|wraps| !wraps.is_empty() && wraps.len() <= most)
+            .ok_or_else(|| invalid(format!("A commit carries 1 to {most} wraps.")))?;
+        let mut wraps = Vec::new();
+        let mut computed = Vec::new();
+        for wrap in list {
+            if !wrap.is_object() {
+                return Err(invalid("A wrap is missing.".into()));
+            }
+            let device = b64(&wrap["device"], 16, 16, "A wrap's device")?;
+            let eph = b64(&wrap["eph"], 32, 32, "A wrap's ephemeral key")?;
+            let kem = b64(&wrap["kem"], 1088, 1088, "A wrap's ML-KEM ciphertext")?;
+            let iv = b64(&wrap["iv"], 12, 12, "A wrap's IV")?;
+            let ct = b64(&wrap["ct"], 48, 48, "A wrap's ciphertext")?;
+            let mut all = Vec::new();
+            for part in [&eph, &kem, &iv, &ct] {
+                all.extend(B64.decode(part).map_err(failed)?);
+            }
+            computed.push((device.clone(), B64.encode(digest(&SHA256, &all))));
+            wraps.push(json!({"device":device,"eph":eph,"kem":kem,"iv":iv,"ct":ct}));
         }
-        computed.push((device.clone(), B64.encode(digest(&SHA256, &all))));
-        wraps.push(json!({"device":device,"eph":eph,"kem":kem,"iv":iv,"ct":ct}));
-    }
-    // Plain string order, as the applications sort them.
-    computed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
-    if computed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(invalid("A commit has two wraps for one device.".into()));
-    }
-    let listed = (value["pairs"].as_array())
-        .filter(|pairs| pairs.len() == wraps.len())
-        .and_then(|pairs| {
-            (pairs.iter())
-                .map(|pair| match pair.as_array().map(Vec::as_slice) {
-                    Some([Value::String(device), Value::String(hash)]) => Some((device, hash)),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
+        // Plain string order, as the applications sort them.
+        computed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+        if computed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(invalid("A commit has two wraps for one device.".into()));
+        }
+        let listed = (value["pairs"].as_array())
+            .filter(|pairs| pairs.len() == wraps.len())
+            .and_then(|pairs| {
+                (pairs.iter())
+                    .map(|pair| match pair.as_array().map(Vec::as_slice) {
+                        Some([Value::String(device), Value::String(hash)]) => Some((device, hash)),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                invalid("A commit lists a signed hash for each of its wraps in pairs.".into())
+            })?;
+        if listed
+            .windows(2)
+            .any(|pair| pair[0].0.encode_utf16().ge(pair[1].0.encode_utf16()))
+        {
+            return Err(invalid("A commit's pairs must be sorted by device.".into()));
+        }
+        if (computed.iter().zip(&listed))
+            .any(|((device, hash), (named, signed))| device != *named || hash != *signed)
+        {
+            return Err(invalid("A wrap does not match its signed hash.".into()));
+        }
+        Ok(Self {
+            scope: scope.to_owned(),
+            channel: channel.to_owned(),
+            epoch: integer(&value["epoch"], 1, "The commit's epoch")?,
+            sender: b64(&value["sender"], 16, 16, "The commit's sender")?,
+            created_at: integer(&value["createdAt"], 0, "The commit's time")?,
+            pairs: computed,
+            sig: b64(&value["sig"], 64, 64, "The commit's signature")?,
+            wraps,
+            share: value["share"] == true,
         })
-        .ok_or_else(|| {
-            invalid("A commit lists a signed hash for each of its wraps in pairs.".into())
-        })?;
-    if listed
-        .windows(2)
-        .any(|pair| pair[0].0.encode_utf16().ge(pair[1].0.encode_utf16()))
-    {
-        return Err(invalid("A commit's pairs must be sorted by device.".into()));
     }
-    if (computed.iter().zip(&listed))
-        .any(|((device, hash), (named, signed))| device != *named || hash != *signed)
-    {
-        return Err(invalid("A wrap does not match its signed hash.".into()));
-    }
-    Ok(Commit {
-        scope: scope.to_owned(),
-        channel: channel.to_owned(),
-        epoch: integer(&value["epoch"], 1, "The commit's epoch")?,
-        sender: b64(&value["sender"], 16, 16, "The commit's sender")?,
-        created_at: integer(&value["createdAt"], 0, "The commit's time")?,
-        pairs: computed,
-        sig: b64(&value["sig"], 64, 64, "The commit's signature")?,
-        wraps,
-        share: value["share"] == true,
-    })
 }
 
 /// The channel `id`, when `user` can see it.
@@ -662,7 +690,7 @@ pub(super) fn apply(
         }
         // A new epoch, or a share of an existing one.
         "e2ee.commit" => {
-            let commit = parse(&record["commit"])?;
+            let commit = Commit::parse(&record["commit"], &["text", "voice"], WRAPS_MAX)?;
             let channel = visible(tx, user, &json!(commit.channel))?;
             let sender: Option<(i64, String)> = tx
                 .query_row(
@@ -678,16 +706,7 @@ pub(super) fn apply(
                 ));
             };
             let bundle: Value = serde_json::from_str(&bundle).map_err(failed)?;
-            let key = B64
-                .decode(bundle["ed25519"].as_str().unwrap_or(""))
-                .map_err(failed)?;
-            let sig = B64.decode(&commit.sig).map_err(failed)?;
-            if UnparsedPublicKey::new(&ED25519, key)
-                .verify(&commit.signed(), &sig)
-                .is_err()
-            {
-                return Err(invalid("The commit's signature is wrong.".into()));
-            }
+            commit.verify(bundle["ed25519"].as_str().unwrap_or(""))?;
             if commit.scope != "text" {
                 return Err(invalid("Voice requires MLS.".into()));
             }
@@ -839,6 +858,7 @@ mod tests {
     #[test]
     fn a_commit_lists_a_matching_hash_for_every_wrap_in_order() {
         let good = commit(vec![wrap(2), wrap(1)]);
+        let parse = |value: &Value| Commit::parse(value, &["text", "voice"], WRAPS_MAX);
         let parsed = parse(&good).unwrap();
         assert_eq!(parsed.pairs.len(), 2);
         assert!(parsed.pairs[0].0 < parsed.pairs[1].0 && !parsed.share);
@@ -855,6 +875,10 @@ mod tests {
             parse(&bad).err().map(|(code, _)| code)
         };
         assert_eq!(refused(&|c| c["scope"] = json!("video")), Some("invalid"));
+        // A whisper's commit is no text commit, nor the other way round.
+        assert_eq!(refused(&|c| c["scope"] = json!("whisper")), Some("invalid"));
+        assert!(Commit::parse(&good, &["whisper"], WRAPS_MAX).is_err());
+        assert!(Commit::parse(&good, &["text"], 1).is_err());
         assert_eq!(refused(&|c| c["wraps"] = json!([])), Some("invalid"));
         assert_eq!(
             refused(&|c| c["wraps"][1] = c["wraps"][0].clone()),

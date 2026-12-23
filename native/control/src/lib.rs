@@ -75,6 +75,7 @@ mod transfer;
 pub mod update;
 pub mod updater;
 pub mod upgrade;
+mod whisper;
 pub mod windows;
 
 /// Check the administrator-owned installation and a stopped database copy
