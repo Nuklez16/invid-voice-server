@@ -39,6 +39,8 @@ and open `http://127.0.0.1:9988`. To reach it over the network instead, set **Li
 
 **Anti-spam** under Settings sets how many messages a person may send in 10 seconds (default 8), how many people and roles one message may mention (default 10), how many attachments a person may send in a minute (default 10), and how many minutes someone new waits before posting (default 0; people with a role don't wait). 0 switches a limit off. Three refusals for going too fast within a minute time someone out of text for 5 minutes; they can still read and talk. Automatic time-outs are listed under **Logs** as by `anti-spam`.
 
+**Invites**, under **People**, lists the invite links people have made in the app: who made each, the channel it leads to, how often it was used and when it ends. A link lets someone in without the server password, but not past a ban or onto a full server. **Revoke** stops one from working; people it already let in stay. Only Admins can make invites until a role is given **Create invites**, and changing other people's nicknames takes **Manage nicknames** in the same way. Invites that were revoked or ended more than 30 days ago are removed.
+
 People can be connected from up to five devices at once (the People tab says how many); voice follows whichever device joined last.
 
 **Emoji** holds the server's custom emoji: give each a shortcut such as `gg` and an image, and everyone can type `:gg:` in chat. **Chat uploads** under Settings sets the largest image, video and sound people can send in chat (0 refuses that kind); they share the file storage limit with channel files.
