@@ -831,6 +831,13 @@ function MemberName({ member }: { member: { username: string; nickname?: string 
   return member.nickname ? <>{member.nickname} <span class="muted">({member.username})</span></> : <>{member.username}</>;
 }
 
+/** Why an invite doesn't work for now, by its maker's standing. */
+const PAUSED: Record<NonNullable<Invite["paused"]>, string> = {
+  banned: "Not working: its maker is banned",
+  left: "Not working: its maker is no longer on the server",
+  permission: "Not working: its maker can't create invites",
+};
+
 /** Everyone's invite links. They are made in the app, which knows the address to put in them. */
 function InvitesCard({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[] }>("/invites"), onSignedOut);
@@ -839,6 +846,7 @@ function InvitesCard({ onSignedOut }: TabProps) {
   const state = (invite: Invite) => {
     if (invite.revoked) return "Revoked";
     if (invite.expiresAt !== null && invite.expiresAt <= Date.now()) return "Expired";
+    if (invite.paused) return PAUSED[invite.paused];
     if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
     return invite.expiresAt === null ? "Never expires" : `Until ${when(invite.expiresAt)}`;
   };
