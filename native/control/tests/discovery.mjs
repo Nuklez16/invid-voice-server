@@ -47,7 +47,7 @@ try {
   const res = await call();
   assert.equal(res.status, 200);
   assert.deepEqual(JSON.parse(res.body), { protocol: 2, serverId, name: "Local test",
-    passwordRequired: true, online: 0, maxUsers: 96, version, features: ["categories", "channel.description", "channel.limit", "members.list", "member.leave", "category.image", "share.viewers", "channel.password", "poll.create", "watch", "watch.stop", "member.gone", "share.feedback", "voice.red", "watch.sync", "channel.afk", "link.preview", "member.nickname", "member.status", "invite"] });
+    passwordRequired: true, online: 0, maxUsers: 96, version, features: ["categories", "channel.description", "channel.limit", "members.list", "member.leave", "category.image", "share.viewers", "channel.password", "poll.create", "watch", "watch.stop", "member.gone", "share.feedback", "voice.red", "watch.sync", "channel.afk", "link.preview", "member.nickname", "member.status", "invite", "voice.record", "voice.priority"] });
   assert.equal(res.headers["cache-control"], "no-store");
   assert.equal((await call({ method: "OPTIONS" })).status, 204);
   assert.equal((await call({ method: "POST", path: "/api/session" })).status, 404);

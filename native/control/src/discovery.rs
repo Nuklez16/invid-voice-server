@@ -49,6 +49,8 @@ pub(crate) const FEATURES: &[&str] = &[
     "member.nickname",
     "member.status",
     "invite",
+    "voice.record",
+    "voice.priority",
 ];
 
 #[derive(Serialize, Clone)]

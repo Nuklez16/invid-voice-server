@@ -60,6 +60,7 @@ mod panel_data;
 pub mod pass;
 pub mod password;
 pub mod permissions;
+mod recording;
 mod rooms;
 pub mod runtime;
 mod schema;

@@ -87,6 +87,10 @@ struct Entry {
     flight: Arc<()>,
     /// What its app said it can do (`client.caps`), as given.
     caps: Vec<String>,
+    /// Set while it records its voice channel.
+    recording: Option<crate::recording::Active>,
+    /// The channel it is a priority speaker in.
+    priority: Option<String>,
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -142,6 +146,19 @@ impl Gone {
 }
 
 impl Entry {
+    /// What it may do in the voice channel it is in.
+    fn rights(&self) -> Option<&crate::device::Voice> {
+        self.voice.get(self.channel.as_ref()?)
+    }
+
+    /// Whether its microphone is open to that channel.
+    fn speaks(&self) -> bool {
+        self.rights().is_some_and(|rights| rights.speak)
+            && self.member.as_ref().is_some_and(|m| !m.server_muted)
+            && !self.status.muted
+            && !self.status.deafened
+    }
+
     /// Count a wrong channel password, forgetting those past the window.
     fn wrong(&mut self, now: Instant) {
         (self.wrong).retain(|at| now.saturating_duration_since(*at) < WRONG_WINDOW);
@@ -501,6 +518,125 @@ impl Sessions {
         self.text_tells(out);
         self.viewers(entries, &mut voice);
         self.together(entries, &mut voice, Vec::new());
+        drop(voice);
+        self.settle(entries);
+    }
+
+    /// Everyone in voice, as the recording rules see them.
+    fn inside(entries: &HashMap<String, Entry>) -> Vec<crate::recording::Inside<'_>> {
+        (entries.values())
+            .filter_map(|e| {
+                Some(crate::recording::Inside {
+                    user: e.member.as_ref().and(Some(e.user))?,
+                    channel: e.channel.as_deref()?,
+                    notice: e.caps.iter().any(|cap| cap == crate::recording::NOTICE),
+                })
+            })
+            .collect()
+    }
+
+    /// End what a device does in voice once it may no longer: recording and
+    /// speaking with priority. Call with the sessions lock held, after
+    /// anything that changes who is where, what they may do or what their
+    /// apps can do.
+    fn settle(&self, entries: &mut HashMap<String, Entry>) {
+        let mut stopped = Vec::new();
+        if entries.values().any(|e| e.recording.is_some()) {
+            let inside = Self::inside(entries);
+            for (id, e) in entries.iter() {
+                let allowed = e.rights().is_some_and(|rights| rights.record);
+                let reason = e.recording.as_ref().and_then(|active| {
+                    crate::recording::ended(active, e.channel.as_deref(), allowed, &inside, e.user)
+                });
+                stopped.extend(reason.map(|reason| (id.clone(), reason)));
+            }
+        }
+        for (id, reason) in stopped {
+            let entry = entries.get_mut(&id).expect("listed session");
+            self.stop_recording(entry, reason);
+            self.tell(&id, json!({"event":"recording.stopped","reason":reason}));
+        }
+        for entry in entries.values_mut().filter(|e| e.priority.is_some()) {
+            let keeps = entry.priority == entry.channel
+                && entry.speaks()
+                && entry.rights().is_some_and(|rights| rights.priority);
+            if !keeps {
+                entry.priority = None;
+                self.changed.notify_one();
+            }
+        }
+    }
+
+    /// Why this device may not record its channel now, if it may not.
+    fn may_record(entries: &HashMap<String, Entry>, id: &str, re: &Value) -> Option<Value> {
+        let entry = entries.get(id)?;
+        crate::recording::refusal(
+            re,
+            entry.channel.as_deref(),
+            entry.rights().is_some_and(|rights| rights.record),
+            &Self::inside(entries),
+            entry.user,
+        )
+    }
+
+    /// Sets the recording flag, with its audit entry; asked again while it
+    /// records, nothing changes.
+    fn start_recording(&self, entry: &mut Entry) {
+        if entry.recording.is_some() {
+            return;
+        }
+        let (Some(channel), Some(rights)) = (&entry.channel, entry.rights()) else {
+            return;
+        };
+        let active = crate::recording::Active {
+            channel: channel.clone(),
+            name: rights.name.clone(),
+        };
+        (self.security.database).audit(&entry.name, "recording.start", active.name.clone());
+        entry.recording = Some(active);
+    }
+
+    /// Clears the recording flag, with its audit entry. An empty `reason` is
+    /// the recorder's own doing.
+    fn stop_recording(&self, entry: &mut Entry, reason: &str) {
+        let Some(active) = entry.recording.take() else {
+            return;
+        };
+        let detail = match reason {
+            "" => active.name,
+            "left" => format!("{}: left the channel", active.name),
+            "permission" => format!("{}: no longer allowed", active.name),
+            "notice" => format!("{}: someone's app can't show it", active.name),
+            other => format!("{}: {other}", active.name),
+        };
+        (self.security.database).audit(&entry.name, "recording.stop", detail);
+        self.changed.notify_one();
+    }
+
+    /// `voice.priority`: this device speaks over the others in its channel.
+    fn priority(entry: &mut Entry, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let Some(on) = record["on"].as_bool() else {
+            return refuse("invalid", "Say whether priority is on.");
+        };
+        if on {
+            let Some(rights) = entry.rights() else {
+                return refuse("not_found", "You aren't in a voice channel.");
+            };
+            if !rights.priority || !rights.speak {
+                return refuse(
+                    "forbidden",
+                    "You can't be a priority speaker in this channel.",
+                );
+            }
+            if !entry.speaks() {
+                return refuse("forbidden", "You can't be a priority speaker while muted.");
+            }
+        }
+        entry.priority = entry.channel.clone().filter(|_| on);
+        json!({"re":re,"ok":true})
     }
 
     /// Bring each channel's watch together session in line with who is in
@@ -768,10 +904,7 @@ impl Sessions {
                         sender: e.lease.sender(),
                         user: e.user,
                         channel: channel.clone(),
-                        microphone: rights.speak
-                            && !member.server_muted
-                            && !e.status.muted
-                            && !e.status.deafened,
+                        microphone: e.speaks(),
                         screenshare: rights.share && !member.server_muted,
                         bitrate: rights.bitrate,
                         frame_ms: e.frame_ms,
@@ -873,9 +1006,10 @@ impl Sessions {
         keep_seat: bool,
         gone: Gone,
     ) {
-        let Some(entry) = entries.remove(id) else {
+        let Some(mut entry) = entries.remove(id) else {
             return;
         };
+        self.stop_recording(&mut entry, "disconnected");
         // One announcement for each registered device that goes.
         if entry.member.is_some() {
             self.changed.notify_one();
@@ -1864,6 +1998,15 @@ impl Sessions {
         Ok(match record["op"].as_str() {
             Some("channel.join") => return self.join(entries, id, record, None),
             Some("share.watch") => self.watch(entries, id, record),
+            Some("voice.priority") => {
+                let entry = entries.get_mut(id).expect("current session");
+                let before = entry.priority.clone();
+                let reply = Self::priority(entry, record);
+                if entry.priority != before {
+                    self.changed.notify_one();
+                }
+                reply
+            }
             Some(op) if op.starts_with("watch.") => self.watch_together(entries, id, record),
             Some("channel.leave") => {
                 let entry = entries.get_mut(id).expect("current session");
@@ -2193,6 +2336,7 @@ impl Sessions {
             if entry.caps != caps {
                 entry.caps = caps;
                 self.changed.notify_one();
+                self.settle(entries);
             }
             let _ = self.relay.apply(Command::Caps {
                 session: id.to_owned(),
@@ -2528,7 +2672,11 @@ impl Sessions {
                         "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
                         "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
                         "awayMessage":message,"roles":member.roles,"devices":devices.len(),
-                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)});
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now),
+                        "recording":devices.iter().any(|d|d.recording.is_some())});
+                        if devices.iter().any(|d| d.priority.is_some()) {
+                            member["priority"] = true.into();
+                        }
                         if !caps.is_empty() {
                             member["caps"] = json!(caps);
                         }
@@ -2772,6 +2920,8 @@ impl Sessions {
                     verifying: false,
                     flight: Arc::new(()),
                     caps: Vec::new(),
+                    recording: None,
+                    priority: None,
                 },
             );
             (session, sender, port, ticket, token)
@@ -3049,6 +3199,7 @@ impl Sessions {
                         | "voice.welcome"
                         | "voice.confirm"
                         | "voice.reject"
+                        | "voice.priority"
                 )
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
@@ -3161,16 +3312,28 @@ impl Sessions {
             }
             return;
         }
+        // Whether a voice.state asks to record, and what stands in its way.
+        let wanted = (event["record"]["op"] == "voice.state")
+            .then(|| event["record"]["recording"].as_bool())
+            .flatten();
+        let veto = (wanted == Some(true))
+            .then(|| Self::may_record(&entries, id, &event["record"]["id"]))
+            .flatten();
         let Some(entry) = entries.get_mut(id) else {
             return;
         };
         if event["event"] == "record"
             && event["text"] == false
             && entry.member.is_some()
-            && let Some(reply) = entry.status.handle(&event["record"])
+            && let Some(reply) = entry.status.handle(&event["record"], veto)
         {
             let state = reply["ok"] == true && event["record"]["op"] == "voice.state";
             if state {
+                match wanted {
+                    Some(true) => self.start_recording(entry),
+                    Some(false) => self.stop_recording(entry, ""),
+                    _ => {}
+                }
                 self.changed.notify_one();
             }
             let sent = self.tell(id, reply);

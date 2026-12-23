@@ -97,6 +97,10 @@ pub(crate) struct Voice {
     pub name: String,
     /// May start a watch together session, and use it while in control.
     pub watch: bool,
+    /// May record what is said there, with everyone shown that they do.
+    pub record: bool,
+    /// May be a priority speaker there.
+    pub priority: bool,
     /// May take control of watch together from someone else (with `watch`):
     /// holds `member.mute`, the server permission that silences others.
     pub moderate: bool,
@@ -594,6 +598,13 @@ enum Work {
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
     /// Someone's last session ended: they were last seen now.
     Left(u64),
+    /// Something the sessions themselves decided, for the audit log.
+    Audit {
+        at: i64,
+        actor: String,
+        action: &'static str,
+        detail: String,
+    },
     Rekeys(
         Box<RekeyRequest>,
         oneshot::Sender<Option<crate::keys::Rekeys>>,
@@ -694,6 +705,17 @@ impl Worker {
                                 params![now, user as i64],
                             );
                         }
+                        Work::Audit {
+                            at,
+                            actor,
+                            action,
+                            detail,
+                        } => {
+                            let _ = db.execute(
+                                "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,?3,?4)",
+                                params![at, actor, action, detail],
+                            );
+                        }
                         Work::Administer(request, done) => {
                             let _ = done.send(administer(&mut db, version, &mut texts, &request));
                         }
@@ -742,6 +764,22 @@ impl Worker {
     /// Best effort: a full queue only leaves an older time in the list.
     pub fn left(&self, user: u64) {
         let _ = self.0.try_send(Work::Left(user));
+    }
+    /// An audit entry. With the queue full it waits its turn elsewhere, so
+    /// the caller, who holds the sessions lock, never does.
+    pub fn audit(&self, actor: &str, action: &'static str, detail: String) {
+        let work = Work::Audit {
+            at: crate::admin::now(),
+            actor: actor.to_owned(),
+            action,
+            detail,
+        };
+        if let Err(mpsc::error::TrySendError::Full(work)) = self.0.try_send(work) {
+            let queue = self.0.clone();
+            tokio::spawn(async move {
+                let _ = queue.send(work).await;
+            });
+        }
     }
     pub fn administer(
         &self,
