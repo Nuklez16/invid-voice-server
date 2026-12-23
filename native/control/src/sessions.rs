@@ -221,6 +221,25 @@ fn too_many(re: &Value) -> Value {
 
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// Recordings one person may start in a window: each start, and its stop, is
+/// an entry in the audit log.
+const RECORD_BURST: usize = 5;
+const RECORD_WINDOW: Duration = Duration::from_secs(60);
+/// How long until someone who did something at each of `recent` may do it
+/// again, in ms, if they have to wait. Forgets what is past the window.
+fn too_soon(
+    recent: &mut Vec<Instant>,
+    burst: usize,
+    window: Duration,
+    now: Instant,
+) -> Option<u64> {
+    recent.retain(|at| now.saturating_duration_since(*at) < window);
+    (recent.len() >= burst).then(|| {
+        (recent[0] + window)
+            .saturating_duration_since(now)
+            .as_millis() as u64
+    })
+}
 /// Wrong channel passwords one session may give in a window.
 const WRONG_BURST: usize = 5;
 const WRONG_WINDOW: Duration = Duration::from_secs(60);
@@ -278,6 +297,9 @@ struct Voice {
     texts: crate::texts::Texts,
     /// When each person last poked someone, to keep pokes from flooding.
     pokes: HashMap<u64, Vec<Instant>>,
+    /// When each person last started a recording. By person and not by
+    /// connection, or connecting again would start the count over.
+    recordings: HashMap<u64, Vec<Instant>>,
     /// Channels owed a new text epoch, and which device was asked for it.
     rekeys: HashMap<String, Pending>,
     /// Set when who is connected changed while an epoch is owed.
@@ -697,15 +719,24 @@ impl Sessions {
     }
 
     /// Why this device may not record its channel now, if it may not.
-    fn may_record(entries: &HashMap<String, Entry>, id: &str, re: &Value) -> Option<Value> {
+    fn may_record(&self, entries: &HashMap<String, Entry>, id: &str, re: &Value) -> Option<Value> {
         let entry = entries.get(id)?;
-        crate::recording::refusal(
+        let refusal = crate::recording::refusal(
             re,
             entry.channel.as_deref(),
             entry.rights().is_some_and(|rights| rights.record),
             &Self::inside(entries),
             entry.user,
-        )
+        );
+        // Going on with one it already makes starts nothing.
+        if refusal.is_some() || entry.recording.is_some() {
+            return refusal;
+        }
+        let mut voice = self.voice.lock().expect("voice");
+        let recent = voice.recordings.entry(entry.user).or_default();
+        too_soon(recent, RECORD_BURST, RECORD_WINDOW, Instant::now()).map(|wait| {
+            json!({"re":re,"ok":false,"error":"slow_down","message":"You're starting recordings too quickly. Try again in a minute.","retryAfter":wait})
+        })
     }
 
     /// Sets the recording flag, with its audit entry; asked again while it
@@ -721,6 +752,9 @@ impl Sessions {
             channel: channel.clone(),
             name: rights.name.clone(),
         };
+        let mut voice = self.voice.lock().expect("voice");
+        (voice.recordings.entry(entry.user).or_default()).push(Instant::now());
+        drop(voice);
         (self.security.database).audit(&entry.name, "recording.start", active.name.clone());
         entry.recording = Some(active);
     }
@@ -1203,11 +1237,9 @@ impl Sessions {
             let now = Instant::now();
             let mut voice = self.voice.lock().expect("voice");
             let recent = voice.pokes.entry(entry.user).or_default();
-            recent.retain(|at| now.saturating_duration_since(*at) < POKE_WINDOW);
-            if recent.len() >= POKE_BURST {
-                let wait = (recent[0] + POKE_WINDOW).saturating_duration_since(now);
+            if let Some(wait) = too_soon(recent, POKE_BURST, POKE_WINDOW, now) {
                 return Some(
-                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait.as_millis() as u64}),
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait}),
                 );
             }
         }
@@ -3458,7 +3490,7 @@ impl Sessions {
             .then(|| event["record"]["recording"].as_bool())
             .flatten();
         let veto = (wanted == Some(true))
-            .then(|| Self::may_record(&entries, id, &event["record"]["id"]))
+            .then(|| self.may_record(&entries, id, &event["record"]["id"]))
             .flatten();
         let Some(entry) = entries.get_mut(id) else {
             return;
@@ -3466,7 +3498,8 @@ impl Sessions {
         if event["event"] == "record"
             && event["text"] == false
             && entry.member.is_some()
-            && let Some(reply) = entry.status.handle(&event["record"], veto)
+            && let timeout = entry.member.as_ref().and_then(|m| m.timeout_until)
+            && let Some(reply) = entry.status.handle(&event["record"], veto, timeout)
         {
             let state = reply["ok"] == true && event["record"]["op"] == "voice.state";
             if state {
@@ -3657,5 +3690,29 @@ mod tests {
         held.pop();
         let again = hold(&flight);
         assert!(again.is_some() && hold(&flight).is_none());
+    }
+
+    #[test]
+    fn the_wait_for_another_start_counts_from_the_oldest_in_the_window() {
+        let (start, second) = (Instant::now(), Duration::from_secs(1));
+        let mut recent = Vec::new();
+        for n in 0..RECORD_BURST as u32 {
+            let now = start + n * second;
+            assert_eq!(
+                too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, now),
+                None
+            );
+            recent.push(now);
+        }
+        let mut wait = |after| too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, start + after);
+        assert_eq!(wait(10 * second), Some(50_000));
+        assert_eq!(wait(RECORD_WINDOW), None);
+        // One is past the window; the next to go is a second behind it.
+        recent.push(start + RECORD_WINDOW);
+        let now = start + RECORD_WINDOW;
+        assert_eq!(
+            too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, now),
+            Some(1000)
+        );
     }
 }

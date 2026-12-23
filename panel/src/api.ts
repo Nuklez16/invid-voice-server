@@ -140,6 +140,8 @@ export interface Invite {
   maxUses: number | null;
   uses: number;
   revoked: boolean;
+  /** Why it doesn't work for now: its maker is banned, not on the server, or may no longer make invites. */
+  paused?: "banned" | "left" | "permission";
 }
 
 export interface Ban {

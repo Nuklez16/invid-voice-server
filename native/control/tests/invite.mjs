@@ -178,6 +178,47 @@ try {
   assert.equal((await guest.ask({ op: "member.info", userId: 21 })).ok, true);
   console.log("Revoking passed");
 
+  // Only as good as its maker's standing: for someone new, and for someone who used it up.
+  const spent = await make({ maxUses: 1 });
+  const theirs = await make();
+  assert.equal((await enter(26, { invite: spent.token })).status, 200);
+  const good = async record => {
+    const reply = await ana.ask(record);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+  };
+  const stands = async why => {
+    const { invites } = await ana.ask({ op: "invite.list" });
+    for (const made of [spent, theirs, open]) {
+      const shown = invites.find(i => i.token === made.token);
+      assert.deepEqual([shown.paused, shown.revoked], [made === open ? undefined : why, false]);
+    }
+    // What works comes first.
+    assert.equal(invites[0].token, (why ? open : theirs).token);
+    for (const [id, made] of [[26, spent], [27, theirs]]) {
+      const reply = await enter(id, { invite: made.token, password: PASSWORD });
+      if (why) dead(reply);
+      else assert.equal(reply.status, 200, JSON.stringify(reply));
+    }
+  };
+  await stands();
+  await good({ op: "member.roles", userId: 2, roleIds: [] });
+  await stands("permission");
+  await good({ op: "member.roles", userId: 2, roleIds: [hosts.id] });
+  await stands();
+  await good({ op: "member.ban", userId: 2, reason: "Test" });
+  await stands("banned");
+  await good({ op: "member.unban", userId: 2 });
+  await stands();
+  // Gone from the server, as when removed for being inactive; back, but without the role.
+  const again = await connect(2, "ben");
+  assert.equal((await again.ask({ op: "member.leave" })).ok, true);
+  await stands("left");
+  await connect(2, "ben");
+  await stands("permission");
+  await good({ op: "member.roles", userId: 2, roleIds: [hosts.id] });
+  await stands();
+  console.log("Invites of someone banned, demoted or gone passed");
+
   // A full server stays full, and refusing someone spends no use.
   let last, id = 30;
   do last = await enter(id++, { invite: open.token }); while (last.status === 200 && id < 60);
@@ -193,7 +234,8 @@ try {
   const entries = audit.prepare("SELECT actor,action,detail FROM audit_log ORDER BY id").all().map(e => `${e.actor}|${e.action}|${e.detail}`);
   audit.close();
   assert.deepEqual(entries.filter(e => e.includes("invite")), ["ben|invite.create|Lobby, 24 h, up to 2 uses",
-    "ana|invite.create|the server, no end, any number of uses", "ana|invite.revoke|ben's invite, uses: 2"]);
+    "ana|invite.create|the server, no end, any number of uses", "ana|invite.revoke|ben's invite, uses: 2",
+    "ben|invite.create|the server, no end, up to 1 uses", "ben|invite.create|the server, no end, any number of uses"]);
   console.log("Invite checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

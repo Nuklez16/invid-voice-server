@@ -174,6 +174,28 @@ try {
   await shows(ana, 2, m => m.status?.text === "Raiding");
   assert.equal((await ben.ask({ op: "voice.state", status: null })).ok, true);
   await shows(ana, 2, m => m.status?.text === "On my phone");
+  // Timed out, it stays and can be cleared, but none can be set; a mute alone still goes through.
+  const status = (text, more = {}) => ({ op: "voice.state", status: { text }, ...more });
+  assert.equal((await ben.ask(status("Before"))).ok, true);
+  await shows(ana, 2, m => m.status?.text === "Before");
+  assert.equal((await ana.ask({ op: "member.timeout", userId: 2, minutes: 5 })).ok, true);
+  await shows(ana, 2, m => m.timeoutUntil);
+  const silenced = await refused(ben, status("Rude", { muted: true }), "timed_out", "You are timed out and can't set a status for now.");
+  assert(silenced.timeoutUntil > Date.now() && silenced.retryAfter > 0);
+  assert.equal((await ben.ask({ op: "voice.state", muted: true })).ok, true);
+  assert.equal((await shows(ana, 2, m => m.muted)).status.text, "Before");
+  // Connecting again works as ever, the mute the app sends included.
+  const tablet = await connect(2, "ben", makeDevice(2));
+  assert.equal((await tablet.ask({ op: "voice.state", muted: true })).ok, true);
+  await refused(tablet, status("Rude", { muted: true }), "timed_out", "You are timed out and can't set a status for now.");
+  assert.equal((await tablet.ask({ op: "activity" })).ok, true);
+  tablet.process.stdin.end();
+  assert.equal((await ben.ask({ op: "voice.state", status: null })).ok, true);
+  await shows(ana, 2, m => m.devices === 2 && m.status?.text === "On my phone");
+  assert.equal((await ana.ask({ op: "member.timeout", userId: 2, minutes: 0 })).ok, true);
+  assert.equal((await ben.ask(status("After"))).ok, true);
+  await shows(ana, 2, m => m.status?.text === "After");
+  assert.equal((await ben.ask({ op: "voice.state", status: null })).ok, true);
   // It is kept with the connection: gone with it.
   phone.process.stdin.end();
   await shows(ana, 2, m => m.devices === 1 && !("status" in m));

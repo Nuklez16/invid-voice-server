@@ -5,11 +5,12 @@
 use crate::{
     admin::{Actor, Applied, Request, audit, failed, now},
     device::Refused,
-    permissions::{Permission, read_access},
+    permissions::{Permission, Policy, read_access},
     structure::whole,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// How long an invite may last, in hours.
 const HOURS: [i64; 6] = [1, 6, 12, 24, 168, 720];
@@ -26,6 +27,48 @@ const HOUR: i64 = 3_600_000;
 /// Not revoked, not expired and with uses left at ?1 (ms).
 const LIVE: &str = "(i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?1)
     AND (i.max_uses IS NULL OR i.uses<i.max_uses))";
+/// Its maker is not among the `paused` makers given as ?2.
+const STANDS: &str = "i.creator NOT IN (SELECT value FROM json_each(?2))";
+
+/// The makers whose invites do not count now, and why: `banned`, `left` (the
+/// server, or removed as inactive) or `permission` (no `invite.create`). An
+/// invite is only as good as its maker's standing, so nothing is written
+/// down: it works again once they have it back. `only` looks at one maker.
+fn paused(tx: &Transaction<'_>, only: Option<i64>) -> Result<HashMap<i64, &'static str>, Refused> {
+    let makers: Vec<(i64, bool, bool)> = tx
+        .prepare_cached(
+            "SELECT c.creator,EXISTS (SELECT 1 FROM bans b WHERE b.member_id=c.creator),
+                EXISTS (SELECT 1 FROM members m WHERE m.id=c.creator AND m.left_server_at IS NULL)
+            FROM (SELECT DISTINCT creator FROM invites WHERE ?1 IS NULL OR creator=?1) c",
+        )
+        .and_then(|mut s| {
+            s.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let policy = Policy::load(tx).map_err(failed)?;
+    let mut paused = HashMap::new();
+    for (maker, banned, member) in makers {
+        let why = if banned {
+            "banned"
+        } else if !member {
+            "left"
+        } else if !(policy.access(maker).map_err(failed)?.server())
+            .contains(Permission::CreateInvites)
+        {
+            "permission"
+        } else {
+            continue;
+        };
+        paused.insert(maker, why);
+    }
+    Ok(paused)
+}
+
+/// Those makers as `STANDS` takes them.
+fn makers(paused: &HashMap<i64, &'static str>) -> String {
+    json!(paused.keys().collect::<Vec<_>>()).to_string()
+}
 
 pub(super) fn handles(op: &str) -> bool {
     matches!(op, "invite.create" | "invite.list" | "invite.revoke")
@@ -45,19 +88,25 @@ fn list(
     creator: Option<i64>,
     token: Option<&str>,
 ) -> Result<Vec<Value>, Refused> {
+    let paused = paused(tx, creator)?;
     tx.prepare_cached(&format!(
         "SELECT i.token,i.creator,COALESCE(m.username,''),i.channel_id,i.created_at,i.expires_at,i.max_uses,i.uses,i.revoked_at IS NOT NULL
         FROM invites i LEFT JOIN members m ON m.id=i.creator
-        WHERE (?2 IS NULL OR i.creator=?2) AND (?3 IS NULL OR i.token=?3)
-        ORDER BY {LIVE} DESC,i.created_at DESC,i.rowid DESC LIMIT ?4"
+        WHERE (?3 IS NULL OR i.creator=?3) AND (?4 IS NULL OR i.token=?4)
+        ORDER BY ({LIVE} AND {STANDS}) DESC,i.created_at DESC,i.rowid DESC LIMIT ?5"
     ))
     .and_then(|mut s| {
-        s.query_map(params![now(), creator, token, LISTED], |r| {
-            Ok(json!({"token":r.get::<_,String>(0)?,
-                "creator":{"id":r.get::<_,i64>(1)?,"username":r.get::<_,String>(2)?},
+        s.query_map(params![now(), makers(&paused), creator, token, LISTED], |r| {
+            let maker: i64 = r.get(1)?;
+            let mut invite = json!({"token":r.get::<_,String>(0)?,
+                "creator":{"id":maker,"username":r.get::<_,String>(2)?},
                 "channelId":r.get::<_,Option<String>>(3)?,"createdAt":r.get::<_,i64>(4)?,
                 "expiresAt":r.get::<_,Option<i64>>(5)?,"maxUses":r.get::<_,Option<i64>>(6)?,
-                "uses":r.get::<_,i64>(7)?,"revoked":r.get::<_,bool>(8)?}))
+                "uses":r.get::<_,i64>(7)?,"revoked":r.get::<_,bool>(8)?});
+            if let Some(why) = paused.get(&maker) {
+                invite["paused"] = (*why).into();
+            }
+            Ok(invite)
         })?
         .collect()
     })
@@ -105,12 +154,13 @@ fn create(
         Value::Null => None,
         value => Some(whole(value, 1, MAX_USES, "The number of uses")?),
     };
+    let paused = makers(&paused(tx, None)?);
     let live = |creator: Option<i64>| -> Result<i64, Refused> {
         tx.query_row(
             &format!(
-                "SELECT count(*) FROM invites i WHERE {LIVE} AND (?2 IS NULL OR i.creator=?2)"
+                "SELECT count(*) FROM invites i WHERE {LIVE} AND {STANDS} AND (?3 IS NULL OR i.creator=?3)"
             ),
-            params![at, creator],
+            params![at, paused, creator],
             |r| r.get(0),
         )
         .map_err(failed)
@@ -210,22 +260,27 @@ pub(super) fn apply(
 /// `invite.check` (may `userId` come in with `token`?) and `invite.use`,
 /// which asks again and counts it. An account that already used an invite
 /// may come back with it after its uses ran out, or a dropped connection
-/// would lock out whoever took the last one.
+/// would lock out whoever took the last one. Neither is let in while the
+/// invite's maker could not make it now, and neither is told why.
 pub(super) fn internal(tx: &Transaction<'_>, op: &str, record: &Value) -> Result<Value, Refused> {
     let (token, user) = (record["token"].as_str(), record["userId"].as_i64());
-    let channel: Option<Option<String>> = tx
+    let dead = || ("invite_invalid", INVALID.to_owned());
+    let (maker, channel): (i64, Option<String>) = tx
         .query_row(
             &format!(
-                "SELECT (SELECT id FROM channels WHERE id=i.channel_id) FROM invites i WHERE i.token=?2 AND ({LIVE}
+                "SELECT i.creator,(SELECT id FROM channels WHERE id=i.channel_id) FROM invites i WHERE i.token=?2 AND ({LIVE}
                 OR (i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?1)
                     AND EXISTS (SELECT 1 FROM invite_uses u WHERE u.token=i.token AND u.user_id=?3)))"
             ),
             params![now(), token, user],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(failed)?;
-    let channel = channel.ok_or(("invite_invalid", INVALID.to_owned()))?;
+        .map_err(failed)?
+        .ok_or_else(dead)?;
+    if paused(tx, Some(maker))?.contains_key(&maker) {
+        return Err(dead());
+    }
     if op == "invite.use" {
         let first = tx
             .execute(
@@ -276,6 +331,88 @@ mod tests {
     fn listed(db: &mut Connection, who: i64) -> Result<Vec<Value>, Refused> {
         let done = ask(db, &mut State::default(), who, json!({"op":"invite.list"}))?;
         Ok(done.reply["invites"].as_array().unwrap().clone())
+    }
+
+    fn ban(db: &Connection, who: i64) {
+        db.execute(
+            "INSERT INTO bans (member_id,username,banned_by,created_at) VALUES (?1,'','test',0)",
+            [who],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_invite_works_only_while_its_maker_could_make_it() {
+        let (dir, mut db) = server();
+        let bens = make(&mut db, 2, json!({"maxUses":1})).unwrap();
+        let anas = make(&mut db, 1, json!({})).unwrap();
+        let open = make(&mut db, 2, json!({})).unwrap();
+        // 20 used up Ben's first, and may come back with it; 21 is new.
+        step(&mut db, "invite.use", &bens, 20).unwrap();
+        let refused = Err(("invite_invalid", INVALID.to_owned()));
+        let expect = |db: &mut Connection, why: Option<&str>| {
+            for (invite, user) in [(&bens, 20), (&open, 21)] {
+                for op in ["invite.check", "invite.use"] {
+                    let answer = match why {
+                        Some(_) => refused.clone(),
+                        None => Ok(Value::Null),
+                    };
+                    assert_eq!(step(db, op, invite, user), answer, "{why:?} {op} {user}");
+                }
+            }
+            step(db, "invite.check", &anas, 22).unwrap();
+            // What still works comes first, though Ben's was made later.
+            let all = listed(db, 1).unwrap();
+            let first = if why.is_some() { &anas } else { &open };
+            assert_eq!(all[0]["token"], first["token"], "{why:?}");
+            for invite in &all {
+                let shown = (invite["creator"]["id"] == 2).then_some(why).flatten();
+                assert_eq!(invite.get("paused"), shown.map(Value::from).as_ref());
+                assert_eq!(invite["revoked"], false);
+            }
+        };
+        let mut change = |why: Option<&str>, sql: &str| {
+            db.execute_batch(sql).unwrap();
+            expect(&mut db, why);
+        };
+        change(None, "");
+        // Demoted, by their role or by what it allows, and promoted again.
+        let demote = "DELETE FROM member_roles WHERE member_id=2;";
+        let promote = "INSERT INTO member_roles (member_id,role_id,granted_at,granted_by)
+            VALUES (2,'mods',0,'test');";
+        change(Some("permission"), demote);
+        change(None, promote);
+        change(
+            Some("permission"),
+            "UPDATE roles SET permissions='[]' WHERE id='mods';",
+        );
+        // An Admin always may, whatever their other roles allow.
+        change(
+            None,
+            "INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (2,'admin',0,'test');",
+        );
+        change(
+            Some("permission"),
+            "DELETE FROM member_roles WHERE member_id=2 AND role_id='admin';",
+        );
+        // Everyone's role counts too.
+        change(
+            None,
+            "UPDATE roles SET permissions='[\"invite.create\"]' WHERE id='everyone';",
+        );
+        // Banned, even with the permission; then let back.
+        change(
+            Some("banned"),
+            "INSERT INTO bans (member_id,username,banned_by,created_at) VALUES (2,'ben','test',0);",
+        );
+        change(None, "DELETE FROM bans;");
+        // Left or pruned, which keeps the row; then back.
+        change(
+            Some("left"),
+            "UPDATE members SET left_server_at=1 WHERE id=2;",
+        );
+        change(None, "UPDATE members SET left_server_at=NULL WHERE id=2;");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -367,7 +504,7 @@ mod tests {
         // The server's own limit holds for someone with none.
         db.execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<449)
-            INSERT INTO invites (token,creator,created_at) SELECT 'filler'||i,1000+i,1 FROM n",
+            INSERT INTO invites (token,creator,created_at) SELECT 'filler'||i,5,1 FROM n",
             [],
         )
         .unwrap();
@@ -380,6 +517,9 @@ mod tests {
                 "This server can have up to 500 invites at once.".into()
             )
         );
+        // Those of someone banned leave their room to others.
+        ban(&db, 5);
+        make(&mut db, 1, json!({})).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

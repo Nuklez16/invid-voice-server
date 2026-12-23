@@ -251,10 +251,16 @@ try {
   store.close();
   const db = new (await import("node:sqlite")).DatabaseSync(join(data, "voice.db"));
   db.prepare("UPDATE members SET last_seen = ?, left_at = NULL WHERE id IN (1, 7)").run(Date.now() - 40 * 24 * 3600_000);
+  // One with an invite, whose link stops working once they are removed.
+  db.prepare("INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (7,?,0,'test')").run(mods.id);
+  db.prepare("INSERT INTO invites (token,creator,created_at) VALUES (?,7,1)").run("p".repeat(22));
   db.close();
+  const pausedNow = async () => (await good("GET", "/invites")).invites.find(i => i.token === "p".repeat(22)).paused;
+  assert.equal(await pausedNow(), undefined);
   assert.equal((await good("GET", "/members/inactive/30")).count, 1);
   assert.equal((await good("POST", "/members/prune", { days: 30 })).removed, 1);
   await ana.next(r => r.event === "member.forgotten" && r.userId === 7);
+  assert.equal(await pausedNow(), "left");
   assert.deepEqual((await good("GET", "/members")).members.map(m => m.id).sort(), [1, 2]);
 
   // Custom emoji and a category's own icon: checked by their bytes, told to

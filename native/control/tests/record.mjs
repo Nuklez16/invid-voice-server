@@ -29,10 +29,10 @@ try {
   const lobby = store.channels().find(c => c.kind === "voice");
   const studio = store.createChannel({ name: "Studio", kind: "voice" });
   const away = store.createChannel({ name: "Away", kind: "voice" });
-  for (const [id, name] of [[1, "ana"], [2, "ben"], [3, "cy"], [4, "dee"]]) store.touchMember(id, name, null);
+  for (const [id, name] of [[1, "ana"], [2, "ben"], [3, "cy"], [4, "dee"], [5, "fay"]]) store.touchMember(id, name, null);
   store.grantRole(1, ADMIN_ROLE, "fixture");
   const crew = store.createRole({ name: "Crew", colour: null, permissions: ["voice.record", "voice.priority"], mentionable: false, hoist: false });
-  store.grantRole(2, crew.id, "fixture");
+  for (const id of [2, 5]) store.grantRole(id, crew.id, "fixture");
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -166,11 +166,29 @@ try {
   await good(ben, { op: "channel.leave" });
   assert.equal(await stopped(ben), "left");
   await enter(ben, lobby.id);
-  await good(ben, record(ben, true));
+
+  // A sixth start in a minute is refused, with all that is beside it, and connecting again is no way round.
+  const slow = await refused(ben, record(ben, true, { muted: true }), "slow_down");
+  console.log("  too many:", JSON.stringify(slow));
+  assert(slow.retryAfter > 0 && slow.retryAfter <= 60_000);
+  assert(await ana.quiet(r => r.event === "presence" && r.members.some(m => m.id === 2 && (m.muted || m.recording) && m.channelId === lobby.id)));
+  // Stopping never is, nor a mute on its own.
+  for (let n = 0; n < 8; n++) await good(ben, record(ben, false, { muted: n % 2 === 0 }));
+  const other = await connect(2, "ben");
+  await enter(other, lobby.id);
+  await refused(other, record(other, true), "slow_down");
+  other.process.stdin.end();
+  await shows(ana, 2, m => m.devices === 1);
+  await enter(ben, lobby.id);
+
+  // Someone else has their own.
+  const fay = await connect(5, "fay");
+  await enter(fay, lobby.id);
+  await good(fay, record(fay, true));
   await good(ana, { op: "channel.permissions", channelId: lobby.id, target: crew.id, allow: [], deny: ["voice.record"] });
-  assert.equal(await stopped(ben), "permission");
-  await refused(ben, record(ben, true), "forbidden");
-  assert.equal((await shows(ana, 2, m => !m.recording)).channelId, lobby.id);
+  assert.equal(await stopped(fay), "permission");
+  await refused(fay, record(fay, true), "forbidden");
+  assert.equal((await shows(ana, 5, m => !m.recording)).channelId, lobby.id);
   await good(ana, { op: "channel.permissions", channelId: lobby.id, target: crew.id, allow: [], deny: [] });
   console.log("Recording checks passed");
 
@@ -222,13 +240,14 @@ try {
   await refused(ana, { op: "voice.priority", on: true }, "forbidden");
 
   // A connection that goes takes both with it, and the log says so.
-  await on();
-  await good(ben, record(ben, true));
-  ben.process.stdin.end();
-  await ana.next(r => r.event === "member.gone" && r.userId === 2);
-  const back = await connect(2, "ben", ["record.notice"], ben.device);
+  await good(fay, { op: "voice.priority", on: true });
+  await good(fay, record(fay, true));
+  await shows(ana, 5, m => m.recording && m.priority);
+  fay.process.stdin.end();
+  await ana.next(r => r.event === "member.gone" && r.userId === 5);
+  const back = await connect(5, "fay", ["record.notice"], fay.device);
   await enter(back, lobby.id);
-  const fresh = await shows(ana, 2, m => m.channelId === lobby.id);
+  const fresh = await shows(ana, 5, m => m.channelId === lobby.id);
   assert.deepEqual([fresh.recording, "priority" in fresh], [false, false]);
 
   child.kill();
@@ -240,7 +259,7 @@ try {
   const named = lobby.name;
   assert.deepEqual(entries, [start, `${stop}: someone's app can't show it`, start, `${stop}: someone's app can't show it`, start, stop,
     start, `${stop}: left the channel`, "ben|recording.start|Studio", "ben|recording.stop|Studio: left the channel",
-    start, `${stop}: no longer allowed`, start, `${stop}: disconnected`].map(e => e.replace("Lobby", named)));
+    ...["no longer allowed", "disconnected"].flatMap(why => ["fay|recording.start|Lobby", `fay|recording.stop|Lobby: ${why}`])].map(e => e.replace("Lobby", named)));
   console.log("Recording and priority speaker checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();
