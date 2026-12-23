@@ -74,7 +74,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 15;
+pub(crate) const SCHEMA_VERSION: i64 = 16;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")

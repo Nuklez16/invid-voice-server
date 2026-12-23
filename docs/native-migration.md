@@ -103,6 +103,7 @@ Each SCHEMA entry and user_version increment share one transaction. Preserve the
 | 13 | roles (everyone gets `watch.start`) |
 | 14 | nicknames |
 | 15 | invites, invite_uses |
+| 16 | invites (`kept`) |
 
 Before any real upgrade, validate signed input and installation ownership, stop writers, create a consistent database and files backup including certificates, settings, credentials and installation mode. Verify integrity, stage code, migrate a copy, then test identity, encrypted reads, authorisation and service health before switching. Keep writes gated until committed. Restore both code and data on failure before accepting writes. After writes, isolate and reconcile with explicit operator recovery. No automated rollback has been verified.
 

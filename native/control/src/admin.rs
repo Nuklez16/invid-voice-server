@@ -586,6 +586,7 @@ pub(super) fn apply(
                 }
                 // As member.leave does for each of them, with one rekey for all.
                 for id in &idle {
+                    crate::invite::leaving(tx, *id)?;
                     for sql in [
                         "DELETE FROM member_roles WHERE member_id=?1",
                         "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
@@ -684,7 +685,9 @@ pub(super) fn apply(
             | "member.unban"
             | "channel.permissions"
             | "category.image"
+            | "invite.create"
             | "invite.list"
+            | "invite.update"
             | "invite.revoke" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
@@ -719,6 +722,7 @@ pub(super) fn apply(
     }
     // Who can read each channel with text keys, to see whose readers change.
     let before = crate::keys::readers(tx)?;
+    crate::invite::settle(tx)?;
     match op {
         "member.roles" => {
             let wanted = strings(&record["roleIds"], "Roles", 1000)?;
@@ -877,6 +881,7 @@ pub(super) fn apply(
         }
         // Out of the member list until they sign in again: roles and devices go.
         "member.leave" => {
+            crate::invite::leaving(tx, id)?;
             for sql in [
                 "DELETE FROM member_roles WHERE member_id=?1",
                 "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
@@ -933,6 +938,7 @@ pub(super) fn apply(
         }
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
+    crate::invite::settle(tx)?;
     if out.rekey.is_none() && !before.is_empty() {
         let after = crate::keys::readers(tx)?;
         let changed: Vec<String> = (after.into_iter())

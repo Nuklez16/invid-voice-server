@@ -248,7 +248,8 @@ impl Panel {
                 (true, false) => held,
                 (true, true) => store::peek_secret(db, "initialPrivilegeKey").map_err(broken)?.unwrap_or_default(),
             };
-            let mut reachable = vec![setting("publicIp")?];
+            let public = setting("publicIp")?;
+            let mut reachable = vec![public.clone()];
             reachable.extend(addresses());
             reachable.retain(|address| !address.is_empty());
             let domain = if setting("tlsMode")? == "self-signed" { String::new() } else { setting("domain")? };
@@ -262,7 +263,7 @@ impl Panel {
                     "lastError": "", "enabled": setting("voiceEnabled")? == "1"},
                 "tls": {"mode": certificate.mode, "fingerprint": certificate.fingerprint,
                     "expiresAt": certificate.expires_at, "problem": certificate.problem},
-                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "domain": domain, "addresses": reachable},
+                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "domain": domain, "publicIp": public, "addresses": reachable},
                 "online": online,
                 "counts": {
                     "members": count("SELECT count(*) FROM members")?,
@@ -1135,6 +1136,11 @@ impl Panel {
             (&Method::GET, ["invites"]) => {
                 let found = self.change("invite.list", body).await?;
                 Ok(send(StatusCode::OK, &json!({"invites": found["invites"]})))
+            }
+            (&Method::POST, ["invites"]) => done(self.change("invite.create", body).await?),
+            (&Method::PATCH, ["invites", token]) => {
+                body.insert("token".into(), (*token).into());
+                done(self.change("invite.update", body).await?)
             }
             (&Method::DELETE, ["invites", token]) => {
                 body.insert("token".into(), (*token).into());

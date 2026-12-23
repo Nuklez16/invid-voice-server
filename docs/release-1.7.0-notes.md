@@ -4,7 +4,7 @@ Works with Invid Desktop 1.10.0. Older desktop apps keep working as before and i
 
 - **Nicknames.** People can give themselves a name on this server, up to 32 characters. No permission is needed for your own, except that someone who is timed out can't change it. Changing or removing someone else's takes **Manage nicknames** and a higher role than theirs, and is recorded in **Logs**. The panel shows the nickname with the account name after it.
 - **Custom status.** People can show a short text, an emoji or both, and have it end at a time up to 7 days ahead. No permission is needed, but someone who is timed out can't set one.
-- **Invite links.** An `invid://` link lets someone in without the server password. It does not get anyone past a ban, the device limit or a full server. A link can lead to a channel, expire after between 1 hour and 30 days or never, and be limited to 1 to 1000 accounts. There is no web page for it. The links are made in the desktop app. A link works only while the person who made it is on the server, is not banned and may still create invites; if that comes back, so does the link. In the panel, **People**, **Invites** lists all of them, says why one is not working, and can revoke them.
+- **Invite links.** An `invid://` link lets someone in without the server password. It does not get anyone past a ban, the device limit or a full server. A link can lead to a channel, expire after between 1 hour and 30 days or never, and be limited to 1 to 1000 accounts. There is no web page for it. Links are made in the desktop app or in the panel. A link keeps working after the person who made it leaves the server. It stops while they are banned or may no longer create invites; if that changes back, the link works again. In the panel, **People**, **Invites** lists all of them with the link to copy, makes new ones, changes when one ends and how often it can be used, says why one is not working, and can revoke them. Check the address the panel puts in its links: the server can't know how it is reached from outside.
 - **Recording.** Someone with **Record** can record a voice channel from their app, and everyone in the channel is shown who is recording. Recording refuses to start while anyone else in the channel runs an app that can't show that notice, and stops if such a person joins. It is never allowed in the AFK channel. Starting and stopping are recorded in **Logs**, and one person can start 5 recordings a minute.
 - **Priority speaker.** Someone with **Priority speaker** can turn it on, and apps then turn everyone else in the channel down while that person speaks.
 - **Whisper.** Someone with **Whisper** can hold a key and talk only to chosen people, a role or a channel, up to 32 people at once, whatever voice channel they are in. People who are not in voice, are in the AFK channel, or run an app that can't receive whispers are not reached.
@@ -23,13 +23,13 @@ No role is given any of the new permissions, on new servers or existing ones. Un
 | **Priority speaker** (`voice.priority`) | Channels | As for Record |
 | **Whisper** (`voice.whisper`) | Channels | As for Record |
 
-One existing permission does more than before: people with **Manage server** can see and revoke everyone's invites.
+One existing permission does more than before: people with **Manage server** can see, change and revoke everyone's invites.
 
 ## Limits to know about
 
 - **Recording** is made by the recorder's own app. The server decides who may start it and tells everyone in the channel; it can't stop someone recording by other means.
 - **Whispers** are end-to-end encrypted, with the key wrapped for each person's device. A new key is made when the set of people reached changes, when the person whispering reconnects, and after 30 minutes. Between those changes the same key is used, so a whisper has no forward secrecy beyond that re-keying. The server sees who whispers to whom and when, but not what is said.
-- **Invite links** let in whoever holds them, while they last. Revoking one stops it from working; people it already let in stay. An account that has used an invite can keep using it after its uses run out, until it is revoked or expires, or its maker is banned, leaves or may no longer create invites.
+- **Invite links** let in whoever holds them, while they last. Revoking one stops it from working; people it already let in stay. An account that has used an invite can keep using it after its uses run out, until it is revoked or expires, or its maker is banned or may no longer create invites. Someone who leaves while they may still create invites keeps their links working; if you don't trust them, revoke the links.
 
 ## Other changes
 
@@ -37,9 +37,9 @@ One existing permission does more than before: people with **Manage server** can
 
 ## Database and going back
 
-The database moves from schema 13 to schema 15, with new tables for nicknames and invites (`nicknames`, `invites`, `invite_uses`). Existing tables and roles are not changed.
+The database moves from schema 13 to schema 16, with new tables for nicknames and invites (`nicknames`, `invites`, `invite_uses`). Existing tables and roles are not changed.
 
-Server 1.6.0 can't open a schema 15 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, put that copy back as the data folder, and install 1.6.0. Everything written since the update is lost, and automatic updates have to be switched off under **Settings**, **Updates**, or the server will update again.
+Server 1.6.0 can't open a schema 16 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, put that copy back as the data folder, and install 1.6.0. Everything written since the update is lost, and automatic updates have to be switched off under **Settings**, **Updates**, or the server will update again.
 
 ## Protocol additions
 
@@ -49,7 +49,7 @@ Protocol stays 2. Each addition is an optional feature that the server lists in 
 | --- | --- |
 | `member.nickname` | `nickname` on members and the `nickname.set` request |
 | `member.status` | `status` in `voice.state` and on members |
-| `invite` | The `invite.create`, `invite.list` and `invite.revoke` requests, `invite` in `POST /api/session` and `inviteChannel` in its reply |
+| `invite` | The `invite.create`, `invite.list`, `invite.update` and `invite.revoke` requests, `invite` in `POST /api/session` and `inviteChannel` in its reply |
 | `voice.record` | `recording` in `voice.state` and on members, the `recording.stopped` event and the `record.notice` capability |
 | `voice.priority` | The `voice.priority` request and `priority` on members |
 | `voice.whisper` | The `whisper.targets`, `whisper.open` and `whisper.close` requests, the `whisper.key`, `whisper.closed` and `whisper.changed` events, media datagrams of kind 4 and the `whisper` capability |
@@ -58,7 +58,7 @@ New error codes are `limit`, `invite_invalid` and `unsupported`. Requests, event
 
 ## Not yet checked
 
-- The panel's new screens were not opened in a browser.
+- Of the panel's new screens, only **People**, **Invites** was opened in a browser (headless Chromium).
 - The upgrade rehearsal from the old bridge data was not run for the new schema steps.
 - Whisper has not been tested with real microphone audio, under packet loss, or for performance with many targets.
 - Nothing new has been run on a Windows server.
