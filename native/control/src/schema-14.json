@@ -1,0 +1,8 @@
+{
+  "nicknames": [
+    ["user_id","INTEGER",0,1],
+    ["name","TEXT",1,0],
+    ["set_by","INTEGER",0,0],
+    ["set_at","INTEGER",0,0]
+  ]
+}

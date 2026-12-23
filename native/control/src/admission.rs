@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
+    pin::Pin,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -91,6 +92,7 @@ pub enum Error {
     Full,
     PasswordRequired,
     WrongPassword,
+    InviteInvalid,
     SlowDown,
     Busy,
 }
@@ -102,12 +104,21 @@ struct Request {
     device_id: String,
     pass: String,
     password: Option<String>,
+    invite: Option<String>,
 }
 
 pub struct Checked {
     pub(crate) identity: Identity,
     pub(crate) device: [u8; 16],
+    /// The live invite they came with, whose use is still to be counted.
+    pub(crate) invite: Option<String>,
 }
+
+/// Asks whether an account may come in with an invite's token.
+pub type Invites<'a> = dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
 
 /// Supplied by the server, never deserialised from the request. None denotes
 /// an explicitly unprotected server. A failed settings read must abort login.
@@ -116,6 +127,8 @@ pub struct Policy<'a> {
     pub banned: &'a HashSet<u64>,
     pub password_record: Option<&'a str>,
     pub relay_available: bool,
+    /// How invites are looked up; none refuses every invite.
+    pub invites: Option<&'a Invites<'a>>,
 }
 
 pub struct Admission {
@@ -182,7 +195,19 @@ impl Admission {
         if policy.banned.contains(&identity.id) {
             return Err(Error::Banned);
         }
-        if let Some(record) = policy.password_record {
+        // A live invite stands in for the server password. A dead one is
+        // refused whatever password came with it, and counts as a wrong one.
+        if let Some(token) = &req.invite {
+            attempt.failed = true;
+            let live = match policy.invites {
+                Some(live) => live(token.clone(), identity.id).await,
+                None => Ok(false),
+            };
+            attempt.failed = live == Ok(false);
+            if !live? {
+                return Err(Error::InviteInvalid);
+            }
+        } else if let Some(record) = policy.password_record {
             let password = password
                 .filter(|p| !p.is_empty())
                 .ok_or(Error::PasswordRequired)?;
@@ -196,7 +221,11 @@ impl Admission {
                 }
             }
         }
-        Ok(Checked { identity, device })
+        Ok(Checked {
+            identity,
+            device,
+            invite: req.invite,
+        })
     }
 }
 

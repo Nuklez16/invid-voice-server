@@ -34,6 +34,8 @@ export interface Presence {
   deafened: boolean;
   serverMuted: boolean;
   admin: boolean;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
 }
 
 export interface Overview {
@@ -123,6 +125,21 @@ export interface Member {
   /** Devices connected now. */
   devices: number;
   timeoutUntil: number | null;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
+}
+
+/** An invite link's token and what it allows; the app builds the link. */
+export interface Invite {
+  token: string;
+  creator: { id: number; username: string };
+  /** The channel it leads to, or null for the server. */
+  channelId: string | null;
+  createdAt: number;
+  expiresAt: number | null;
+  maxUses: number | null;
+  uses: number;
+  revoked: boolean;
 }
 
 export interface Ban {

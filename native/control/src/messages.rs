@@ -63,6 +63,8 @@ pub(super) struct State {
     reacted: HashMap<String, Vec<i64>>,
     /// When each device last said it was typing.
     typed: HashMap<String, i64>,
+    /// When each person last changed nicknames.
+    pub(super) nicknames: crate::nickname::Recent,
 }
 
 /// A refusal; one with fields beside the message is recorded without
@@ -1270,14 +1272,7 @@ impl Work<'_, '_> {
         let record = &self.request.record;
         let current = self.current(&record["messageId"])?;
         let emoji = record["emoji"].as_str().unwrap_or("").trim();
-        let custom = (emoji
-            .strip_prefix(':')
-            .and_then(|rest| rest.strip_suffix(':')))
-        .filter(|name| (2..=32).contains(&name.len()))
-        .filter(|name| {
-            name.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        });
+        let custom = custom_emoji(emoji);
         // Taking a reaction back needs no check: one whose emoji was
         // deleted can still go.
         let known = match custom {
@@ -1983,8 +1978,20 @@ pub(super) fn delete_thread(
     Ok(true)
 }
 
+/// The name in `:name:`, written as a server emoji's name is.
+pub(super) fn custom_emoji(text: &str) -> Option<&str> {
+    (text
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':')))
+    .filter(|name| (2..=32).contains(&name.len()))
+    .filter(|name| {
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
 /// One emoji character with its modifiers and joiners.
-fn standard_emoji(text: &str) -> bool {
+pub(super) fn standard_emoji(text: &str) -> bool {
     let all: Vec<char> = text.chars().collect();
     let regional = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
     let keycap = |c: char| matches!(c, '#' | '*' | '0'..='9');

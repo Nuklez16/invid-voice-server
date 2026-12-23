@@ -37,6 +37,7 @@ try {
   {
     const db = new DatabaseSync(path);
     db.exec(`DROP TABLE poll_votes; DROP TABLE poll_answers; DROP TABLE polls;
+      DROP TABLE nicknames; DROP TABLE invite_uses; DROP TABLE invites;
       UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT IN ('poll.create', 'watch.start')) WHERE id = 'everyone';
       PRAGMA user_version = 11; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;`);
     db.close();

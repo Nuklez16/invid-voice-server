@@ -156,7 +156,7 @@ const SEAT: Duration = Duration::from_secs(120);
 const CHANGES: f64 = 10.0;
 const QUALITY: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(10 * 60);
-/// How often polls that ran out are looked for.
+/// How often polls and custom statuses that ran out are looked for.
 const POLL_CHECK: Duration = Duration::from_secs(15);
 
 /// How often housekeeping runs. A build for testing may shorten it.
@@ -1288,6 +1288,7 @@ impl Sessions {
             roles: state.member.roles.clone(),
             server_muted: state.member.server_muted,
             timeout_until: state.member.timeout_until,
+            nickname: state.member.nickname.clone(),
         });
         entry.manage = state.manage;
         entry.overseer = state.overseer;
@@ -2329,6 +2330,7 @@ impl Sessions {
         let mut owed = false;
         let mut polls_checked = Instant::now();
         let mut afk_checked = Instant::now();
+        let mut statuses_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
@@ -2337,6 +2339,10 @@ impl Sessions {
             if afk_checked.elapsed() >= crate::afk::every() {
                 afk_checked = Instant::now();
                 self.afk_sweep().await;
+            }
+            if statuses_checked.elapsed() >= POLL_CHECK {
+                statuses_checked = Instant::now();
+                self.expire_statuses();
             }
             let check = self.security.database.check_policy();
             match tokio::time::timeout(Duration::from_secs(5), check).await {
@@ -2384,6 +2390,19 @@ impl Sessions {
         }
         // A stale service must continue refusing logins until restart.
         std::future::pending::<()>().await;
+    }
+
+    /// Drops custom statuses whose time has passed, and announces it.
+    fn expire_statuses(&self) {
+        let now = now_ms() as i64;
+        let mut entries = self.entries.lock().expect("sessions");
+        let mut ended = false;
+        for entry in entries.values_mut() {
+            ended |= entry.status.expire(now);
+        }
+        if ended {
+            self.changed.notify_one();
+        }
     }
 
     /// Moves members whose every device has been idle past the AFK channel's
@@ -2491,6 +2510,12 @@ impl Sessions {
                             .max_by_key(|d| d.status.active)
                             .expect("nonempty");
                         let member = e.member.as_ref().expect("registered");
+                        let nickname = member.nickname.as_deref();
+                        // From the most recently active device that has one.
+                        let status = (devices.iter())
+                            .filter_map(|d| Some((d.status.active, d.status.shown(now)?)))
+                            .max_by_key(|(active, _)| *active)
+                            .map(|(_, status)| status);
                         let away=devices.iter().all(|d|d.status.away);
                         let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
                         let channel = devices.iter().find_map(|d| d.channel.as_deref());
@@ -2506,6 +2531,12 @@ impl Sessions {
                         "timeoutUntil":member.timeout_until.filter(|end|*end>now)});
                         if !caps.is_empty() {
                             member["caps"] = json!(caps);
+                        }
+                        if let Some(nickname) = nickname {
+                            member["nickname"] = nickname.into();
+                        }
+                        if let Some(status) = status {
+                            member["status"] = status;
                         }
                         member
                     })
@@ -2576,12 +2607,33 @@ impl Sessions {
             Err(Error::Banned) => failure(Code::FORBIDDEN, "banned"),
             Err(Error::PasswordRequired) => failure(Code::FORBIDDEN, "password_required"),
             Err(Error::WrongPassword) => failure(Code::FORBIDDEN, "wrong_password"),
+            Err(Error::InviteInvalid) => {
+                let body =
+                    json!({"ok":false,"error":"invite_invalid","message":crate::invite::INVALID});
+                (Code::FORBIDDEN, Bytes::from(body.to_string()))
+            }
             Err(Error::SlowDown) => failure(Code::TOO_MANY_REQUESTS, "slow_down"),
             Err(Error::Full) => failure(Code::SERVICE_UNAVAILABLE, "full"),
             Err(Error::Busy | Error::Unavailable | Error::Pass(Refusal::Busy)) => {
                 failure(Code::SERVICE_UNAVAILABLE, "unavailable")
             }
             Err(Error::Pass(_)) => failure(Code::UNAUTHORIZED, "bad_pass"),
+        }
+    }
+
+    /// Asks the database about the invite someone signs in with
+    /// (`invite.check`), or counts its use (`invite.use`). Returns the
+    /// channel it leads to, null for none.
+    async fn invited(&self, op: &str, token: &str, user: u64) -> Result<Value, Error> {
+        if !crate::invite::token_like(token) {
+            return Err(Error::InviteInvalid);
+        }
+        let record = json!({"op":op,"token":token,"userId":user});
+        match self.internal(None, record).await {
+            Ok(mut reply) => Ok(reply.remove("channelId").unwrap_or_default()),
+            Err(("invite_invalid", ..)) => Err(Error::InviteInvalid),
+            Err(("busy", ..)) => Err(Error::Busy),
+            Err(_) => Err(Error::Unavailable),
         }
     }
 
@@ -2611,6 +2663,19 @@ impl Sessions {
                 *self.security.keys.write().expect("keys") = keys.clone();
             }
         }
+        let invites = |token: String,
+                       user: u64|
+         -> std::pin::Pin<
+            Box<dyn Future<Output = Result<bool, Error>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                match self.invited("invite.check", &token, user).await {
+                    Ok(_) => Ok(true),
+                    Err(Error::InviteInvalid) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            })
+        };
         let checked = self
             .admission
             .check(
@@ -2621,6 +2686,7 @@ impl Sessions {
                     banned: &banned,
                     password_record: password.as_ref().map(|s| s.as_str()),
                     relay_available: self.enabled.load(Ordering::Acquire),
+                    invites: Some(&invites),
                 },
                 body,
             )
@@ -2640,76 +2706,93 @@ impl Sessions {
         let user = checked.identity().id;
         let name = checked.identity().username.clone();
         let avatar = checked.identity().avatar.clone();
-        let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
-        if self.invalid.load(Ordering::Acquire) {
-            return Err(Error::Unavailable);
+        let invite = checked.invite.clone();
+        let (session, sender, port, ticket, token) = {
+            let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
+            if self.invalid.load(Ordering::Acquire) {
+                return Err(Error::Unavailable);
+            }
+            let at = Instant::now();
+            entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
+            // Reserve capacity before issuing a ticket. Parallel requests cannot
+            // both take the final place, even before their QUIC connections arrive.
+            let held = entries.values().filter(|e| e.user == user).count();
+            if entries.len() >= 4096 || held >= 10 {
+                return Err(Error::Busy);
+            }
+            if held == 0
+                && entries
+                    .values()
+                    .map(|e| e.user)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    >= self.max_users.load(Ordering::Relaxed)
+            {
+                return Err(Error::Full);
+            }
+            let token = Zeroizing::new(random()?);
+            let challenge = random()?;
+            let port = self
+                .relay
+                .local_addr()
+                .map_err(|_| Error::Unavailable)?
+                .port();
+            let (lease, ticket) = checked
+                .issue(self.relay.clone())
+                .map_err(|_| Error::Unavailable)?;
+            let (session, sender) = (lease.session().to_owned(), lease.sender());
+            entries.insert(
+                session.clone(),
+                Entry {
+                    ping: None,
+                    token: digest(token.as_bytes()),
+                    user,
+                    name,
+                    avatar,
+                    challenge,
+                    device,
+                    joined: false,
+                    saving: false,
+                    deadline: Some(at + Duration::from_secs(30)),
+                    member: None,
+                    status: Default::default(),
+                    signing_key: String::new(),
+                    channel: None,
+                    voice: HashMap::new(),
+                    manage: false,
+                    overseer: false,
+                    seen: HashMap::new(),
+                    opened: Instant::now(),
+                    visible: HashSet::new(),
+                    stats: None,
+                    frame_ms: 10,
+                    order: 0,
+                    lease,
+                    wrong: Vec::new(),
+                    verifying: false,
+                    flight: Arc::new(()),
+                    caps: Vec::new(),
+                },
+            );
+            (session, sender, port, ticket, token)
+        };
+        // Counted only now that there is a session, in one step with a last
+        // look: of two people arriving for the last use, one is refused.
+        let mut channel = Value::Null;
+        if let Some(invite) = invite {
+            match self.invited("invite.use", &invite, user).await {
+                Ok(found) => channel = found,
+                Err(error) => {
+                    self.entries.lock().expect("sessions").remove(&session);
+                    return Err(error);
+                }
+            }
         }
-        let at = Instant::now();
-        entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
-        // Reserve capacity before issuing a ticket. Parallel requests cannot
-        // both take the final place, even before their QUIC connections arrive.
-        let held = entries.values().filter(|e| e.user == user).count();
-        if entries.len() >= 4096 || held >= 10 {
-            return Err(Error::Busy);
-        }
-        if held == 0
-            && entries
-                .values()
-                .map(|e| e.user)
-                .collect::<HashSet<_>>()
-                .len()
-                >= self.max_users.load(Ordering::Relaxed)
-        {
-            return Err(Error::Full);
-        }
-        let token = Zeroizing::new(random()?);
-        let challenge = random()?;
-        let port = self
-            .relay
-            .local_addr()
-            .map_err(|_| Error::Unavailable)?
-            .port();
-        let (lease, ticket) = checked
-            .issue(self.relay.clone())
-            .map_err(|_| Error::Unavailable)?;
         let payload = Zeroizing::new(
             serde_json::to_vec(&json!({"ok":true,"protocol":2,
-            "sender":lease.sender(),"port":port,"ticket":ticket.as_str(),"token":token.as_str(),
-            "expiresAt":now+120000}))
+            "sender":sender,"port":port,"ticket":ticket.as_str(),"token":token.as_str(),
+            "expiresAt":now+120000,"inviteChannel":channel}))
             .map_err(|_| Error::Unavailable)?,
-        );
-        entries.insert(
-            lease.session().to_owned(),
-            Entry {
-                ping: None,
-                token: digest(token.as_bytes()),
-                user,
-                name,
-                avatar,
-                challenge,
-                device,
-                joined: false,
-                saving: false,
-                deadline: Some(at + Duration::from_secs(30)),
-                member: None,
-                status: Default::default(),
-                signing_key: String::new(),
-                channel: None,
-                voice: HashMap::new(),
-                manage: false,
-                overseer: false,
-                seen: HashMap::new(),
-                opened: Instant::now(),
-                visible: HashSet::new(),
-                stats: None,
-                frame_ms: 10,
-                order: 0,
-                lease,
-                wrong: Vec::new(),
-                verifying: false,
-                flight: Arc::new(()),
-                caps: Vec::new(),
-            },
         );
         Ok(Bytes::from_owner(payload))
     }

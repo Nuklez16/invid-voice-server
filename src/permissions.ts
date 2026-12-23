@@ -17,6 +17,9 @@ export const CHANNEL_KEYS = [
   "thread.create",
   "poll.create",
   "watch.start",
+  "voice.record",
+  "voice.priority",
+  "voice.whisper",
 ] as const;
 
 /** Keys that only mean something server-wide. */
@@ -27,6 +30,8 @@ export const SERVER_KEYS = [
   "member.move",
   "member.mute",
   "member.ban",
+  "nickname.manage",
+  "invite.create",
   "role.manage",
   "server.manage",
 ] as const;

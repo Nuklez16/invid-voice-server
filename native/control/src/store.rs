@@ -74,7 +74,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -691,6 +691,54 @@ mod tests {
             ["channel.view", "voice.connect", "watch.start"]
         );
         drop(again);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nicknames_and_invites_come_to_an_older_server_without_touching_its_roles() {
+        let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("voice.db");
+        let old = Connection::open(&path).unwrap();
+        for sql in &steps()[..13] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO members (id,username,first_seen,last_seen) VALUES (7,'ana',0,0); PRAGMA user_version=13;",
+        )
+        .unwrap();
+        let roles = |db: &Connection| -> Vec<String> {
+            db.prepare("SELECT id||permissions FROM roles ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = roles(&old);
+        drop(old);
+        let mut db = open(&path).unwrap();
+        // Nobody is given the new permissions.
+        assert_eq!(roles(&db), before);
+        assert!(before.iter().all(|role| {
+            ["nickname.", "invite.", "record", "priority", "whisper"]
+                .iter()
+                .all(|key| !role.contains(key))
+        }));
+        for table in ["nicknames", "invites", "invite_uses"] {
+            let rows: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+        let tx = db.transaction().unwrap();
+        crate::validate_snapshot(&tx, SCHEMA_VERSION).unwrap();
+        // A new table with a column missing is noticed, as an old one is.
+        tx.execute_batch("ALTER TABLE invites DROP COLUMN max_uses")
+            .unwrap();
+        assert!(crate::validate_snapshot(&tx, SCHEMA_VERSION).is_err());
+        drop(tx);
+        drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

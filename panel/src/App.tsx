@@ -8,6 +8,7 @@ import {
   type Category,
   type Channel,
   type Emoji,
+  type Invite,
   type LogLine,
   type Member,
   type Override,
@@ -269,7 +270,7 @@ function OverviewTab({ onSignedOut }: TabProps) {
             <tbody>
               {data.online.map((person) => (
                 <tr key={person.id}>
-                  <td>{person.username}{person.admin && <span class="badge">Admin</span>}</td>
+                  <td><MemberName member={person} />{person.admin && <span class="badge">Admin</span>}</td>
                   <td>{channelName(person.channelId)}</td>
                   <td class="muted">{[person.serverMuted && "Server muted", person.muted && "Muted", person.deafened && "Deafened"].filter(Boolean).join(", ") || "Listening"}</td>
                 </tr>
@@ -591,8 +592,10 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "member.move": ["Move", "Move people below them between voice channels"],
   "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],
   "member.ban": ["Ban", "Ban and unban people below them"],
+  "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
+  "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
-  "server.manage": ["Manage server", "Anti-spam settings"],
+  "server.manage": ["Manage server", "Anti-spam settings; see and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
   "voice.connect": ["Connect", "Join the voice channel"],
   "voice.speak": ["Speak", "Use their microphone in voice"],
@@ -606,6 +609,9 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
   "poll.create": ["Create polls", "Post polls people can vote in"],
   "watch.start": ["Watch together", "Start a YouTube or SoundCloud session in a voice channel and control it while in charge"],
+  "voice.record": ["Record", "Record a voice channel; everyone in it is shown who is recording"],
+  "voice.priority": ["Priority speaker", "Turn everyone else in the channel down while they speak"],
+  "voice.whisper": ["Whisper", "Talk privately to chosen people in voice"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;
@@ -820,6 +826,47 @@ function MemberRoles({ member, roles, onClose, onSave }: { member: Member; roles
   );
 }
 
+/** A nickname with the account name after it, or the account name alone. */
+function MemberName({ member }: { member: { username: string; nickname?: string } }) {
+  return member.nickname ? <>{member.nickname} <span class="muted">({member.username})</span></> : <>{member.username}</>;
+}
+
+/** Everyone's invite links. They are made in the app, which knows the address to put in them. */
+function InvitesCard({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[] }>("/invites"), onSignedOut);
+  const [channels] = usePolled(() => api<{ channels: Channel[] }>("/channels"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  const state = (invite: Invite) => {
+    if (invite.revoked) return "Revoked";
+    if (invite.expiresAt !== null && invite.expiresAt <= Date.now()) return "Expired";
+    if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
+    return invite.expiresAt === null ? "Never expires" : `Until ${when(invite.expiresAt)}`;
+  };
+  return (
+    <Card title="Invites">
+      <Notice>{loadError || error}</Notice>
+      <p class="muted">Links made in the app that let people in without the server password.</p>
+      {!data?.invites.length ? <p class="muted">No invites.</p> : (
+        <table class="table">
+          <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>State</th><th /></tr></thead>
+          <tbody>
+            {data.invites.map((invite) => (
+              <tr key={invite.token}>
+                <td>{invite.creator.username || invite.creator.id}</td>
+                <td class="muted">{channels?.channels.find((channel) => channel.id === invite.channelId)?.name ?? "The server"}</td>
+                <td class="muted">{when(invite.createdAt)}</td>
+                <td class="muted">{invite.uses}{invite.maxUses !== null && ` of ${invite.maxUses}`}</td>
+                <td class="muted">{state(invite)}</td>
+                <td class="table__actions">{!invite.revoked && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Revoke this invite from ${invite.creator.username}? Its link stops working.`)) void act(() => api(`/invites/${invite.token}`, { method: "DELETE" })); }}>Revoke</button>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
 function PeopleTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ members: Member[] }>("/members"), onSignedOut);
   const [bans, , refreshBans] = usePolled(() => api<{ bans: Ban[] }>("/bans"), onSignedOut);
@@ -834,7 +881,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
     <>
       <Notice>{loadError || error}</Notice>
       <Card title="People">
-        <p class="muted">Everyone who has connected. Names come from their Invid account.</p>
+        <p class="muted">Everyone who has connected. Names come from their Invid account; a nickname on this server is shown first, with the account name after it.</p>
         {data.members.length === 0 ? <p class="muted">Nobody has connected yet.</p> : (
           <table class="table">
             <thead><tr><th>Name</th><th>Roles</th><th>Last seen</th><th /></tr></thead>
@@ -842,7 +889,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
               {data.members.map((member) => (
                 <tr key={member.id}>
                   <td>
-                    {member.username}
+                    <MemberName member={member} />
                     {member.serverMuted && <span class="badge badge--warn">Server muted</span>}
                     {member.timeoutUntil !== null && member.timeoutUntil > Date.now() && <span class="badge badge--warn">Timed out until {when(member.timeoutUntil)}</span>}
                   </td>
@@ -861,6 +908,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
         )}
       </Card>
       <PruneInactive busy={busy} act={act} />
+      <InvitesCard onSignedOut={onSignedOut} />
       {editing && roles && (
         <MemberRoles
           member={editing}
