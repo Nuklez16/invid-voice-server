@@ -3498,7 +3498,8 @@ impl Sessions {
         if event["event"] == "record"
             && event["text"] == false
             && entry.member.is_some()
-            && let Some(reply) = entry.status.handle(&event["record"], veto)
+            && let timeout = entry.member.as_ref().and_then(|m| m.timeout_until)
+            && let Some(reply) = entry.status.handle(&event["record"], veto, timeout)
         {
             let state = reply["ok"] == true && event["record"]["op"] == "voice.state";
             if state {

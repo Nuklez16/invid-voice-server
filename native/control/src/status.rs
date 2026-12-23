@@ -152,7 +152,14 @@ impl State {
 
     /// Answers `activity` and `voice.state`. `veto` is why the session refuses
     /// what a `voice.state` asks of it (to record); nothing is kept then.
-    pub fn handle(&mut self, record: &Value, veto: Option<Value>) -> Option<Value> {
+    /// `timeout` is when this person's time-out ends (ms), if they have one:
+    /// until then they may clear their status or leave it, but not set one.
+    pub fn handle(
+        &mut self,
+        record: &Value,
+        veto: Option<Value>,
+        timeout: Option<i64>,
+    ) -> Option<Value> {
         let re = &record["id"];
         if !matches!(record["op"].as_str(), Some("activity" | "voice.state")) {
             return None;
@@ -173,9 +180,10 @@ impl State {
                 };
                 // Every part is read before any is kept. Left out (as by
                 // older apps), `status` stays as it was.
+                let at = crate::admin::now();
                 let status = match record.get("status") {
                     None => None,
-                    Some(value) => match Custom::read(value, crate::admin::now()) {
+                    Some(value) => match Custom::read(value, at) {
                         Ok(status) => Some(status),
                         Err(message) => {
                             return Some(
@@ -184,6 +192,14 @@ impl State {
                         }
                     },
                 };
+                if let Some(Some(_)) = &status
+                    && let Some(until) = timeout.filter(|until| *until > at)
+                {
+                    return Some(
+                        json!({"re":re,"ok":false,"error":"timed_out","message":"You are timed out and can't set a status for now.",
+                        "timeoutUntil":until,"retryAfter":until - at}),
+                    );
+                }
                 if state.recording == Some(true) && veto.is_some() {
                     return veto;
                 }
@@ -222,15 +238,18 @@ fn bounded_and_atomic() {
     let mut state = State::default();
     let mut request =
         json!({"id":1,"op":"voice.state","away":true,"awayMessage":" 🦀 ","muted":true});
-    assert_eq!(state.handle(&request, None).unwrap()["ok"], true);
+    assert_eq!(state.handle(&request, None, None).unwrap()["ok"], true);
     request["awayMessage"] = Value::String("🦀".repeat(41));
     request["muted"] = Value::Bool(false);
-    assert_eq!(state.handle(&request, None).unwrap()["error"], "invalid");
+    assert_eq!(
+        state.handle(&request, None, None).unwrap()["error"],
+        "invalid"
+    );
     assert!(state.muted);
     assert_eq!(state.message, "🦀");
     assert!(
         state
-            .handle(&json!({"id":2,"op":"channel.join"}), None)
+            .handle(&json!({"id":2,"op":"channel.join"}), None, None)
             .is_none()
     );
 }
@@ -247,6 +266,7 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
         let reply = state
             .handle(
                 &json!({"id":1,"op":"voice.state","muted":true,"status":status}),
+                None,
                 None,
             )
             .unwrap();
@@ -305,7 +325,7 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
         json!({"id":3,"op":"voice.state","away":true,"awayMessage":"Out"}),
         json!({"id":4,"op":"voice.state","away":false}),
     ] {
-        assert_eq!(state.handle(&record, None).unwrap()["ok"], true);
+        assert_eq!(state.handle(&record, None, None).unwrap()["ok"], true);
         assert!(state.shown(now).is_some());
     }
     // Hidden from the moment it ends, and dropped once.
@@ -319,15 +339,42 @@ fn a_refused_recording_changes_nothing_beside_it() {
     let mut state = State::default();
     let veto = || Some(json!({"ok":false,"error":"forbidden"}));
     let ask = json!({"id":1,"op":"voice.state","muted":true,"away":true,"recording":true});
-    assert_eq!(state.handle(&ask, veto()).unwrap()["error"], "forbidden");
+    assert_eq!(
+        state.handle(&ask, veto(), None).unwrap()["error"],
+        "forbidden"
+    );
     assert!(!state.muted && !state.away);
     // Only true or false; left out or false, the veto does not matter.
     let odd = json!({"id":2,"op":"voice.state","muted":true,"recording":"yes"});
-    assert_eq!(state.handle(&odd, None).unwrap()["error"], "invalid");
+    assert_eq!(state.handle(&odd, None, None).unwrap()["error"], "invalid");
     assert!(!state.muted);
     let stop = json!({"id":3,"op":"voice.state","muted":true,"recording":false});
-    assert_eq!(state.handle(&stop, veto()).unwrap()["ok"], true);
+    assert_eq!(state.handle(&stop, veto(), None).unwrap()["ok"], true);
     assert!(state.muted);
-    assert_eq!(state.handle(&ask, None).unwrap()["ok"], true);
+    assert_eq!(state.handle(&ask, None, None).unwrap()["ok"], true);
     assert!(state.away);
+}
+
+#[test]
+fn someone_timed_out_can_clear_a_status_but_not_set_one() {
+    let mut state = State::default();
+    let until = crate::admin::now() + 60_000;
+    let hi = json!({"id":1,"op":"voice.state","muted":true,"status":{"text":"Hi"}});
+    let refused = state.handle(&hi, None, Some(until)).unwrap();
+    assert_eq!(refused["error"], "timed_out");
+    assert_eq!(refused["timeoutUntil"], until);
+    let wait = refused["retryAfter"].as_i64().unwrap();
+    assert!((1..=60_000).contains(&wait));
+    // Refused whole, as for any other part of it.
+    assert!(!state.muted && state.shown(until).is_none());
+    // One that is over refuses nothing.
+    let past = Some(crate::admin::now() - 1);
+    assert_eq!(state.handle(&hi, None, past).unwrap()["ok"], true);
+    // One set before stays, beside a mute and an away message.
+    let mute = json!({"id":2,"op":"voice.state","muted":false,"away":true});
+    assert_eq!(state.handle(&mute, None, Some(until)).unwrap()["ok"], true);
+    assert!(!state.muted && state.away && state.shown(until).is_some());
+    let clear = json!({"id":3,"op":"voice.state","status":null});
+    assert_eq!(state.handle(&clear, None, Some(until)).unwrap()["ok"], true);
+    assert!(state.shown(until).is_none());
 }
