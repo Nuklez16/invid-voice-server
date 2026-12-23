@@ -149,6 +149,8 @@ A target's app accepts the commit in `whisper.key` only if the signature verifie
 
 A new key is made when the set of target devices changes (`whisper.changed`), when the whisperer reconnects (as a new whisper), and after 30 minutes. A device that stops being a target gets no later key, and the relay stops sending to it at once, before there is one. The server keeps no whisper commit. It sees who can whisper to whom, and when they do, but not what is said.
 
+Limits: the same key is used until the next one is made, so there is no forward secrecy within that time, and someone who later obtains a target device's long-term wrap keys can open any whisper they captured together with its key messages. Every target holds the same key, so a target working with the relay could pose as the whisperer to another target. Apps remember the whisper keys they have taken only while connected, so a malicious server could replay an old whisper to a device that has reconnected. The independent cryptographic audit, still pending, covers whispers too.
+
 ## History for newcomers
 
 Someone who was away reads what they missed without help: every epoch made while they were offline was wrapped for their devices. A **newcomer** (or a new install) has no wraps for older epochs. By default another member's app shares them (`e2ee.need`), so a newcomer waits only if nobody else is online.
