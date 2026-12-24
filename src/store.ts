@@ -560,6 +560,44 @@ export const SCHEMA = [
   // everyone role may start them unless a role or channel says not.
   `UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'watch.start')
    WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'watch.start');`,
+  // Nicknames (native server only): a person's name on this server.
+  `CREATE TABLE nicknames (
+     user_id INTEGER PRIMARY KEY,
+     name TEXT NOT NULL,
+     set_by INTEGER,
+     set_at INTEGER
+   ) STRICT;`,
+  // Invite links (native server only), and which accounts used each.
+  `CREATE TABLE invites (
+     token TEXT PRIMARY KEY,
+     creator INTEGER NOT NULL,
+     channel_id TEXT,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER,
+     max_uses INTEGER,
+     uses INTEGER NOT NULL DEFAULT 0,
+     revoked_at INTEGER
+   ) STRICT;
+   CREATE TABLE invite_uses (
+     token TEXT NOT NULL REFERENCES invites(token) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL,
+     PRIMARY KEY (token, user_id)
+   ) STRICT;`,
+  // Invites that no longer depend on what their maker may do: the maker left
+  // while they could make them, or the panel made them.
+  `ALTER TABLE invites ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
+  // Short web links to invites (native server only).
+  `CREATE TABLE invite_links (
+     token TEXT NOT NULL REFERENCES invites(token) ON DELETE CASCADE,
+     site TEXT NOT NULL,
+     address TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     url TEXT NOT NULL,
+     secret TEXT,
+     ends INTEGER,
+     asked_at INTEGER NOT NULL,
+     PRIMARY KEY (token, site, address, fingerprint)
+   ) STRICT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

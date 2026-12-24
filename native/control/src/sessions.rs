@@ -87,6 +87,11 @@ struct Entry {
     flight: Arc<()>,
     /// What its app said it can do (`client.caps`), as given.
     caps: Vec<String>,
+    /// Set while it records its voice channel.
+    recording: Option<crate::recording::Active>,
+    /// The channel it is a priority speaker in.
+    priority: Option<String>,
+    whispers: crate::whisper::Whispers,
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -142,6 +147,39 @@ impl Gone {
 }
 
 impl Entry {
+    /// What it may do in the voice channel it is in.
+    fn rights(&self) -> Option<&crate::device::Voice> {
+        self.voice.get(self.channel.as_ref()?)
+    }
+
+    /// Whether its microphone is open to that channel.
+    fn speaks(&self) -> bool {
+        self.rights().is_some_and(|rights| rights.speak)
+            && self.member.as_ref().is_some_and(|m| !m.server_muted)
+            && !self.status.muted
+            && !self.status.deafened
+    }
+
+    /// Why it may not whisper now, if it may not. A time-out stops it as it
+    /// stops messages and pokes.
+    fn no_whispers(&self) -> Option<Value> {
+        let refuse = |code: &str, message: &str| json!({"error":code,"message":message});
+        let Some(rights) = self.rights() else {
+            return Some(refuse("not_found", "You aren't in a voice channel."));
+        };
+        if !rights.whisper {
+            return Some(refuse("forbidden", "You can't whisper from this channel."));
+        }
+        let now = now_ms() as i64;
+        let until = (self.member.as_ref()).and_then(|m| m.timeout_until.filter(|end| *end > now));
+        until.map(|until| {
+            let mut refused = refuse("timed_out", "You are timed out and can't whisper for now.");
+            refused["timeoutUntil"] = until.into();
+            refused["retryAfter"] = (until - now).into();
+            refused
+        })
+    }
+
     /// Count a wrong channel password, forgetting those past the window.
     fn wrong(&mut self, now: Instant) {
         (self.wrong).retain(|at| now.saturating_duration_since(*at) < WRONG_WINDOW);
@@ -156,11 +194,11 @@ const SEAT: Duration = Duration::from_secs(120);
 const CHANGES: f64 = 10.0;
 const QUALITY: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(10 * 60);
-/// How often polls that ran out are looked for.
+/// How often polls and custom statuses that ran out are looked for.
 const POLL_CHECK: Duration = Duration::from_secs(15);
 
 /// How often housekeeping runs. A build for testing may shorten it.
-fn sweep_every() -> Duration {
+pub(crate) fn sweep_every() -> Duration {
     let asked = cfg!(debug_assertions)
         .then(|| std::env::var("INVID_VOICE_SWEEP_MS").ok())
         .flatten();
@@ -183,6 +221,29 @@ fn too_many(re: &Value) -> Value {
 
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// Changes to invites one person may ask for in a window: each is written
+/// down in the audit log, and may have the website told of it.
+const INVITE_BURST: usize = 10;
+const INVITE_WINDOW: Duration = Duration::from_secs(60);
+/// Recordings one person may start in a window: each start, and its stop, is
+/// an entry in the audit log.
+const RECORD_BURST: usize = 5;
+const RECORD_WINDOW: Duration = Duration::from_secs(60);
+/// How long until someone who did something at each of `recent` may do it
+/// again, in ms, if they have to wait. Forgets what is past the window.
+fn too_soon(
+    recent: &mut Vec<Instant>,
+    burst: usize,
+    window: Duration,
+    now: Instant,
+) -> Option<u64> {
+    recent.retain(|at| now.saturating_duration_since(*at) < window);
+    (recent.len() >= burst).then(|| {
+        (recent[0] + window)
+            .saturating_duration_since(now)
+            .as_millis() as u64
+    })
+}
 /// Wrong channel passwords one session may give in a window.
 const WRONG_BURST: usize = 5;
 const WRONG_WINDOW: Duration = Duration::from_secs(60);
@@ -240,6 +301,11 @@ struct Voice {
     texts: crate::texts::Texts,
     /// When each person last poked someone, to keep pokes from flooding.
     pokes: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change an invite.
+    invites: HashMap<u64, Vec<Instant>>,
+    /// When each person last started a recording. By person and not by
+    /// connection, or connecting again would start the count over.
+    recordings: HashMap<u64, Vec<Instant>>,
     /// Channels owed a new text epoch, and which device was asked for it.
     rekeys: HashMap<String, Pending>,
     /// Set when who is connected changed while an epoch is owed.
@@ -293,6 +359,9 @@ pub(super) struct Sessions {
     swept: Mutex<Instant>,
     /// Keyframe requests and reports on screen shares (`share.feedback`).
     feedback: Mutex<crate::feedback::Feedback>,
+    /// The next whisper's id. It starts at the clock, so a commit signed for
+    /// a whisper before a restart never fits one after it.
+    whisper: std::sync::atomic::AtomicU64,
 }
 
 /// The most entries in `client.caps`, and the longest entry.
@@ -355,6 +424,7 @@ impl Sessions {
             incoming: Default::default(),
             swept: Mutex::new(Instant::now()),
             feedback: Mutex::default(),
+            whisper: now_ms().into(),
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -501,6 +571,241 @@ impl Sessions {
         self.text_tells(out);
         self.viewers(entries, &mut voice);
         self.together(entries, &mut voice, Vec::new());
+        drop(voice);
+        self.settle(entries);
+    }
+
+    /// Everyone in voice, as the recording rules see them.
+    fn inside(entries: &HashMap<String, Entry>) -> Vec<crate::recording::Inside<'_>> {
+        (entries.values())
+            .filter_map(|e| {
+                Some(crate::recording::Inside {
+                    user: e.member.as_ref().and(Some(e.user))?,
+                    channel: e.channel.as_deref()?,
+                    notice: e.caps.iter().any(|cap| cap == crate::recording::NOTICE),
+                })
+            })
+            .collect()
+    }
+
+    /// End what a device does in voice once it may no longer: recording and
+    /// speaking with priority; and bring its whispers in line. Call with the sessions lock held, after
+    /// anything that changes who is where, what they may do or what their
+    /// apps can do.
+    fn settle(&self, entries: &mut HashMap<String, Entry>) {
+        let mut stopped = Vec::new();
+        if entries.values().any(|e| e.recording.is_some()) {
+            let inside = Self::inside(entries);
+            for (id, e) in entries.iter() {
+                let allowed = e.rights().is_some_and(|rights| rights.record);
+                let reason = e.recording.as_ref().and_then(|active| {
+                    crate::recording::ended(active, e.channel.as_deref(), allowed, &inside, e.user)
+                });
+                stopped.extend(reason.map(|reason| (id.clone(), reason)));
+            }
+        }
+        for (id, reason) in stopped {
+            let entry = entries.get_mut(&id).expect("listed session");
+            self.stop_recording(entry, reason);
+            self.tell(&id, json!({"event":"recording.stopped","reason":reason}));
+        }
+        for entry in entries.values_mut().filter(|e| e.priority.is_some()) {
+            let keeps = entry.priority == entry.channel
+                && entry.speaks()
+                && entry.rights().is_some_and(|rights| rights.priority);
+            if !keeps {
+                entry.priority = None;
+                self.changed.notify_one();
+            }
+        }
+        // Taken out while they are compared with everyone's entries.
+        let open: Vec<(String, crate::whisper::Whispers)> = (entries.iter_mut())
+            .filter(|(_, e)| !e.whispers.is_empty())
+            .map(|(id, e)| (id.clone(), std::mem::take(&mut e.whispers)))
+            .collect();
+        for (id, mut whispers) in open {
+            let mut out = Vec::new();
+            let entry = &entries[&id];
+            match entry.no_whispers() {
+                Some(_) => whispers.clear(entry.user, &mut out),
+                None => whispers.settle(entry.user, &id, &Self::people(entries), &mut out),
+            }
+            self.carry_out(&id, out);
+            entries.get_mut(&id).expect("listed session").whispers = whispers;
+        }
+    }
+
+    /// Everyone connected, by user id, as whispers see them.
+    fn people(entries: &HashMap<String, Entry>) -> Vec<crate::whisper::Person<'_>> {
+        let mut people = std::collections::BTreeMap::new();
+        for (id, e) in entries {
+            let Some(member) = &e.member else {
+                continue;
+            };
+            let person = (people.entry(e.user)).or_insert_with(|| crate::whisper::Person {
+                user: e.user,
+                roles: &member.roles,
+                voice: None,
+            });
+            if let (Some(channel), Some(rights)) = (&e.channel, e.rights()) {
+                person.voice = Some(crate::whisper::Spot {
+                    session: id,
+                    device: &e.device,
+                    channel,
+                    afk: rights.afk.is_some(),
+                    capable: e.caps.iter().any(|cap| cap == crate::whisper::CAPABILITY),
+                });
+            }
+        }
+        people.into_values().collect()
+    }
+
+    /// What `session`'s whispers came to: records to send, and who the
+    /// relay may send its whispered audio to.
+    fn carry_out(&self, session: &str, out: Vec<crate::whisper::Act>) {
+        for act in out {
+            match act {
+                crate::whisper::Act::Tell(to, record) => {
+                    self.tell(&to, record);
+                }
+                crate::whisper::Act::Relay(media_epoch, to) => {
+                    let _ = self.relay.apply(Command::Whisper {
+                        session: session.to_owned(),
+                        media_epoch,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `whisper.targets`, `whisper.open` and `whisper.close`.
+    fn whisper_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
+        let re = &record["id"];
+        let op = record["op"].as_str().unwrap_or("");
+        let entry = entries.get_mut(id).expect("current session");
+        if op != "whisper.close"
+            && let Some(mut refused) = entry.no_whispers()
+        {
+            refused["re"] = re.clone();
+            refused["ok"] = false.into();
+            return refused;
+        }
+        let mut whispers = std::mem::take(&mut entry.whispers);
+        let entry = &entries[id];
+        let mut out = Vec::new();
+        let result = match op {
+            "whisper.targets" => whispers.targets(
+                self.whisper.fetch_add(1, Ordering::Relaxed),
+                record,
+                entry.user,
+                &Self::people(entries),
+                |channel| entry.voice.contains_key(channel),
+            ),
+            "whisper.open" => {
+                let me = crate::whisper::Caller {
+                    user: entry.user,
+                    device: &entry.device,
+                    sender: entry.lease.sender(),
+                    key: &entry.signing_key,
+                };
+                whispers.open(
+                    record,
+                    &me,
+                    &Self::people(entries),
+                    Instant::now(),
+                    &mut out,
+                )
+            }
+            _ => whispers.close(record, entry.user, &mut out),
+        };
+        self.carry_out(id, out);
+        entries.get_mut(id).expect("current session").whispers = whispers;
+        result.unwrap_or_else(|refusal| refusal.reply(re))
+    }
+
+    /// Why this device may not record its channel now, if it may not.
+    fn may_record(&self, entries: &HashMap<String, Entry>, id: &str, re: &Value) -> Option<Value> {
+        let entry = entries.get(id)?;
+        let refusal = crate::recording::refusal(
+            re,
+            entry.channel.as_deref(),
+            entry.rights().is_some_and(|rights| rights.record),
+            &Self::inside(entries),
+            entry.user,
+        );
+        // Going on with one it already makes starts nothing.
+        if refusal.is_some() || entry.recording.is_some() {
+            return refusal;
+        }
+        let mut voice = self.voice.lock().expect("voice");
+        let recent = voice.recordings.entry(entry.user).or_default();
+        too_soon(recent, RECORD_BURST, RECORD_WINDOW, Instant::now()).map(|wait| {
+            json!({"re":re,"ok":false,"error":"slow_down","message":"You're starting recordings too quickly. Try again in a minute.","retryAfter":wait})
+        })
+    }
+
+    /// Sets the recording flag, with its audit entry; asked again while it
+    /// records, nothing changes.
+    fn start_recording(&self, entry: &mut Entry) {
+        if entry.recording.is_some() {
+            return;
+        }
+        let (Some(channel), Some(rights)) = (&entry.channel, entry.rights()) else {
+            return;
+        };
+        let active = crate::recording::Active {
+            channel: channel.clone(),
+            name: rights.name.clone(),
+        };
+        let mut voice = self.voice.lock().expect("voice");
+        (voice.recordings.entry(entry.user).or_default()).push(Instant::now());
+        drop(voice);
+        (self.security.database).audit(&entry.name, "recording.start", active.name.clone());
+        entry.recording = Some(active);
+    }
+
+    /// Clears the recording flag, with its audit entry. An empty `reason` is
+    /// the recorder's own doing.
+    fn stop_recording(&self, entry: &mut Entry, reason: &str) {
+        let Some(active) = entry.recording.take() else {
+            return;
+        };
+        let detail = match reason {
+            "" => active.name,
+            "left" => format!("{}: left the channel", active.name),
+            "permission" => format!("{}: no longer allowed", active.name),
+            "notice" => format!("{}: someone's app can't show it", active.name),
+            other => format!("{}: {other}", active.name),
+        };
+        (self.security.database).audit(&entry.name, "recording.stop", detail);
+        self.changed.notify_one();
+    }
+
+    /// `voice.priority`: this device speaks over the others in its channel.
+    fn priority(entry: &mut Entry, record: &Value) -> Value {
+        let re = &record["id"];
+        let refuse =
+            |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
+        let Some(on) = record["on"].as_bool() else {
+            return refuse("invalid", "Say whether priority is on.");
+        };
+        if on {
+            let Some(rights) = entry.rights() else {
+                return refuse("not_found", "You aren't in a voice channel.");
+            };
+            if !rights.priority || !rights.speak {
+                return refuse(
+                    "forbidden",
+                    "You can't be a priority speaker in this channel.",
+                );
+            }
+            if !entry.speaks() {
+                return refuse("forbidden", "You can't be a priority speaker while muted.");
+            }
+        }
+        entry.priority = entry.channel.clone().filter(|_| on);
+        json!({"re":re,"ok":true})
     }
 
     /// Bring each channel's watch together session in line with who is in
@@ -768,10 +1073,7 @@ impl Sessions {
                         sender: e.lease.sender(),
                         user: e.user,
                         channel: channel.clone(),
-                        microphone: rights.speak
-                            && !member.server_muted
-                            && !e.status.muted
-                            && !e.status.deafened,
+                        microphone: e.speaks(),
                         screenshare: rights.share && !member.server_muted,
                         bitrate: rights.bitrate,
                         frame_ms: e.frame_ms,
@@ -873,9 +1175,13 @@ impl Sessions {
         keep_seat: bool,
         gone: Gone,
     ) {
-        let Some(entry) = entries.remove(id) else {
+        let Some(mut entry) = entries.remove(id) else {
             return;
         };
+        self.stop_recording(&mut entry, "disconnected");
+        let mut out = Vec::new();
+        entry.whispers.clear(entry.user, &mut out);
+        self.carry_out(id, out);
         // One announcement for each registered device that goes.
         if entry.member.is_some() {
             self.changed.notify_one();
@@ -937,13 +1243,22 @@ impl Sessions {
             let now = Instant::now();
             let mut voice = self.voice.lock().expect("voice");
             let recent = voice.pokes.entry(entry.user).or_default();
-            recent.retain(|at| now.saturating_duration_since(*at) < POKE_WINDOW);
-            if recent.len() >= POKE_BURST {
-                let wait = (recent[0] + POKE_WINDOW).saturating_duration_since(now);
+            if let Some(wait) = too_soon(recent, POKE_BURST, POKE_WINDOW, now) {
                 return Some(
-                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait.as_millis() as u64}),
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait}),
                 );
             }
+        }
+        if record["op"] == "invite.update" {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.invites.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, INVITE_BURST, INVITE_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing invites too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
         }
         // Each of these can send everyone a channel list, so one person
         // looping them would flood every connection.
@@ -1288,6 +1603,7 @@ impl Sessions {
             roles: state.member.roles.clone(),
             server_muted: state.member.server_muted,
             timeout_until: state.member.timeout_until,
+            nickname: state.member.nickname.clone(),
         });
         entry.manage = state.manage;
         entry.overseer = state.overseer;
@@ -1863,6 +2179,16 @@ impl Sessions {
         Ok(match record["op"].as_str() {
             Some("channel.join") => return self.join(entries, id, record, None),
             Some("share.watch") => self.watch(entries, id, record),
+            Some("voice.priority") => {
+                let entry = entries.get_mut(id).expect("current session");
+                let before = entry.priority.clone();
+                let reply = Self::priority(entry, record);
+                if entry.priority != before {
+                    self.changed.notify_one();
+                }
+                reply
+            }
+            Some(op) if op.starts_with("whisper.") => self.whisper_op(entries, id, record),
             Some(op) if op.starts_with("watch.") => self.watch_together(entries, id, record),
             Some("channel.leave") => {
                 let entry = entries.get_mut(id).expect("current session");
@@ -2192,6 +2518,7 @@ impl Sessions {
             if entry.caps != caps {
                 entry.caps = caps;
                 self.changed.notify_one();
+                self.settle(entries);
             }
             let _ = self.relay.apply(Command::Caps {
                 session: id.to_owned(),
@@ -2329,6 +2656,7 @@ impl Sessions {
         let mut owed = false;
         let mut polls_checked = Instant::now();
         let mut afk_checked = Instant::now();
+        let mut statuses_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
@@ -2337,6 +2665,10 @@ impl Sessions {
             if afk_checked.elapsed() >= crate::afk::every() {
                 afk_checked = Instant::now();
                 self.afk_sweep().await;
+            }
+            if statuses_checked.elapsed() >= POLL_CHECK {
+                statuses_checked = Instant::now();
+                self.expire_statuses();
             }
             let check = self.security.database.check_policy();
             match tokio::time::timeout(Duration::from_secs(5), check).await {
@@ -2384,6 +2716,19 @@ impl Sessions {
         }
         // A stale service must continue refusing logins until restart.
         std::future::pending::<()>().await;
+    }
+
+    /// Drops custom statuses whose time has passed, and announces it.
+    fn expire_statuses(&self) {
+        let now = now_ms() as i64;
+        let mut entries = self.entries.lock().expect("sessions");
+        let mut ended = false;
+        for entry in entries.values_mut() {
+            ended |= entry.status.expire(now);
+        }
+        if ended {
+            self.changed.notify_one();
+        }
     }
 
     /// Moves members whose every device has been idle past the AFK channel's
@@ -2491,6 +2836,12 @@ impl Sessions {
                             .max_by_key(|d| d.status.active)
                             .expect("nonempty");
                         let member = e.member.as_ref().expect("registered");
+                        let nickname = member.nickname.as_deref();
+                        // From the most recently active device that has one.
+                        let status = (devices.iter())
+                            .filter_map(|d| Some((d.status.active, d.status.shown(now)?)))
+                            .max_by_key(|(active, _)| *active)
+                            .map(|(_, status)| status);
                         let away=devices.iter().all(|d|d.status.away);
                         let message=if away {devices.iter().find(|d|!d.status.message.is_empty()).map_or("",|d|d.status.message.as_str())} else {""};
                         let channel = devices.iter().find_map(|d| d.channel.as_deref());
@@ -2503,9 +2854,19 @@ impl Sessions {
                         "muted":e.status.muted,"deafened":e.status.deafened,"serverMuted":member.server_muted,
                         "admin":member.roles.iter().any(|role|role=="admin"),"away":away,
                         "awayMessage":message,"roles":member.roles,"devices":devices.len(),
-                        "timeoutUntil":member.timeout_until.filter(|end|*end>now)});
+                        "timeoutUntil":member.timeout_until.filter(|end|*end>now),
+                        "recording":devices.iter().any(|d|d.recording.is_some())});
+                        if devices.iter().any(|d| d.priority.is_some()) {
+                            member["priority"] = true.into();
+                        }
                         if !caps.is_empty() {
                             member["caps"] = json!(caps);
+                        }
+                        if let Some(nickname) = nickname {
+                            member["nickname"] = nickname.into();
+                        }
+                        if let Some(status) = status {
+                            member["status"] = status;
                         }
                         member
                     })
@@ -2576,12 +2937,33 @@ impl Sessions {
             Err(Error::Banned) => failure(Code::FORBIDDEN, "banned"),
             Err(Error::PasswordRequired) => failure(Code::FORBIDDEN, "password_required"),
             Err(Error::WrongPassword) => failure(Code::FORBIDDEN, "wrong_password"),
+            Err(Error::InviteInvalid) => {
+                let body =
+                    json!({"ok":false,"error":"invite_invalid","message":crate::invite::INVALID});
+                (Code::FORBIDDEN, Bytes::from(body.to_string()))
+            }
             Err(Error::SlowDown) => failure(Code::TOO_MANY_REQUESTS, "slow_down"),
             Err(Error::Full) => failure(Code::SERVICE_UNAVAILABLE, "full"),
             Err(Error::Busy | Error::Unavailable | Error::Pass(Refusal::Busy)) => {
                 failure(Code::SERVICE_UNAVAILABLE, "unavailable")
             }
             Err(Error::Pass(_)) => failure(Code::UNAUTHORIZED, "bad_pass"),
+        }
+    }
+
+    /// Asks the database about the invite someone signs in with
+    /// (`invite.check`), or counts its use (`invite.use`). Returns the
+    /// channel it leads to, null for none.
+    async fn invited(&self, op: &str, token: &str, user: u64) -> Result<Value, Error> {
+        if !crate::invite::token_like(token) {
+            return Err(Error::InviteInvalid);
+        }
+        let record = json!({"op":op,"token":token,"userId":user});
+        match self.internal(None, record).await {
+            Ok(mut reply) => Ok(reply.remove("channelId").unwrap_or_default()),
+            Err(("invite_invalid", ..)) => Err(Error::InviteInvalid),
+            Err(("busy", ..)) => Err(Error::Busy),
+            Err(_) => Err(Error::Unavailable),
         }
     }
 
@@ -2611,6 +2993,19 @@ impl Sessions {
                 *self.security.keys.write().expect("keys") = keys.clone();
             }
         }
+        let invites = |token: String,
+                       user: u64|
+         -> std::pin::Pin<
+            Box<dyn Future<Output = Result<bool, Error>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                match self.invited("invite.check", &token, user).await {
+                    Ok(_) => Ok(true),
+                    Err(Error::InviteInvalid) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            })
+        };
         let checked = self
             .admission
             .check(
@@ -2621,6 +3016,7 @@ impl Sessions {
                     banned: &banned,
                     password_record: password.as_ref().map(|s| s.as_str()),
                     relay_available: self.enabled.load(Ordering::Acquire),
+                    invites: Some(&invites),
                 },
                 body,
             )
@@ -2640,76 +3036,96 @@ impl Sessions {
         let user = checked.identity().id;
         let name = checked.identity().username.clone();
         let avatar = checked.identity().avatar.clone();
-        let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
-        if self.invalid.load(Ordering::Acquire) {
-            return Err(Error::Unavailable);
+        let invite = checked.invite.clone();
+        let (session, sender, port, ticket, token) = {
+            let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
+            if self.invalid.load(Ordering::Acquire) {
+                return Err(Error::Unavailable);
+            }
+            let at = Instant::now();
+            entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
+            // Reserve capacity before issuing a ticket. Parallel requests cannot
+            // both take the final place, even before their QUIC connections arrive.
+            let held = entries.values().filter(|e| e.user == user).count();
+            if entries.len() >= 4096 || held >= 10 {
+                return Err(Error::Busy);
+            }
+            if held == 0
+                && entries
+                    .values()
+                    .map(|e| e.user)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    >= self.max_users.load(Ordering::Relaxed)
+            {
+                return Err(Error::Full);
+            }
+            let token = Zeroizing::new(random()?);
+            let challenge = random()?;
+            let port = self
+                .relay
+                .local_addr()
+                .map_err(|_| Error::Unavailable)?
+                .port();
+            let (lease, ticket) = checked
+                .issue(self.relay.clone())
+                .map_err(|_| Error::Unavailable)?;
+            let (session, sender) = (lease.session().to_owned(), lease.sender());
+            entries.insert(
+                session.clone(),
+                Entry {
+                    ping: None,
+                    token: digest(token.as_bytes()),
+                    user,
+                    name,
+                    avatar,
+                    challenge,
+                    device,
+                    joined: false,
+                    saving: false,
+                    deadline: Some(at + Duration::from_secs(30)),
+                    member: None,
+                    status: Default::default(),
+                    signing_key: String::new(),
+                    channel: None,
+                    voice: HashMap::new(),
+                    manage: false,
+                    overseer: false,
+                    seen: HashMap::new(),
+                    opened: Instant::now(),
+                    visible: HashSet::new(),
+                    stats: None,
+                    frame_ms: 10,
+                    order: 0,
+                    lease,
+                    wrong: Vec::new(),
+                    verifying: false,
+                    flight: Arc::new(()),
+                    caps: Vec::new(),
+                    recording: None,
+                    priority: None,
+                    whispers: Default::default(),
+                },
+            );
+            (session, sender, port, ticket, token)
+        };
+        // Counted only now that there is a session, in one step with a last
+        // look: of two people arriving for the last use, one is refused.
+        let mut channel = Value::Null;
+        if let Some(invite) = invite {
+            match self.invited("invite.use", &invite, user).await {
+                Ok(found) => channel = found,
+                Err(error) => {
+                    self.entries.lock().expect("sessions").remove(&session);
+                    return Err(error);
+                }
+            }
         }
-        let at = Instant::now();
-        entries.retain(|_, entry| entry.deadline.is_none_or(|d| d > at));
-        // Reserve capacity before issuing a ticket. Parallel requests cannot
-        // both take the final place, even before their QUIC connections arrive.
-        let held = entries.values().filter(|e| e.user == user).count();
-        if entries.len() >= 4096 || held >= 10 {
-            return Err(Error::Busy);
-        }
-        if held == 0
-            && entries
-                .values()
-                .map(|e| e.user)
-                .collect::<HashSet<_>>()
-                .len()
-                >= self.max_users.load(Ordering::Relaxed)
-        {
-            return Err(Error::Full);
-        }
-        let token = Zeroizing::new(random()?);
-        let challenge = random()?;
-        let port = self
-            .relay
-            .local_addr()
-            .map_err(|_| Error::Unavailable)?
-            .port();
-        let (lease, ticket) = checked
-            .issue(self.relay.clone())
-            .map_err(|_| Error::Unavailable)?;
         let payload = Zeroizing::new(
             serde_json::to_vec(&json!({"ok":true,"protocol":2,
-            "sender":lease.sender(),"port":port,"ticket":ticket.as_str(),"token":token.as_str(),
-            "expiresAt":now+120000}))
+            "sender":sender,"port":port,"ticket":ticket.as_str(),"token":token.as_str(),
+            "expiresAt":now+120000,"inviteChannel":channel}))
             .map_err(|_| Error::Unavailable)?,
-        );
-        entries.insert(
-            lease.session().to_owned(),
-            Entry {
-                ping: None,
-                token: digest(token.as_bytes()),
-                user,
-                name,
-                avatar,
-                challenge,
-                device,
-                joined: false,
-                saving: false,
-                deadline: Some(at + Duration::from_secs(30)),
-                member: None,
-                status: Default::default(),
-                signing_key: String::new(),
-                channel: None,
-                voice: HashMap::new(),
-                manage: false,
-                overseer: false,
-                seen: HashMap::new(),
-                opened: Instant::now(),
-                visible: HashSet::new(),
-                stats: None,
-                frame_ms: 10,
-                order: 0,
-                lease,
-                wrong: Vec::new(),
-                verifying: false,
-                flight: Arc::new(()),
-                caps: Vec::new(),
-            },
         );
         Ok(Bytes::from_owner(payload))
     }
@@ -2966,6 +3382,10 @@ impl Sessions {
                         | "voice.welcome"
                         | "voice.confirm"
                         | "voice.reject"
+                        | "voice.priority"
+                        | "whisper.targets"
+                        | "whisper.open"
+                        | "whisper.close"
                 )
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
@@ -2979,10 +3399,14 @@ impl Sessions {
                 }
                 Err(busy) => busy,
             };
-            if self.tell(id, reply) {
-                return;
+            let opened = event["record"]["op"] == "whisper.open" && reply["ok"] == true;
+            if !self.tell(id, reply) {
+                self.drop_entry(&mut entries, id, true, Gone::Lost);
+            } else if opened {
+                // Whoever came since the targets were asked for is told of
+                // once the app knows the whisper's id.
+                self.settle(&mut entries);
             }
-            self.drop_entry(&mut entries, id, true, Gone::Lost);
             return;
         }
         let Some(entry) = entries.get_mut(id) else {
@@ -3078,16 +3502,29 @@ impl Sessions {
             }
             return;
         }
+        // Whether a voice.state asks to record, and what stands in its way.
+        let wanted = (event["record"]["op"] == "voice.state")
+            .then(|| event["record"]["recording"].as_bool())
+            .flatten();
+        let veto = (wanted == Some(true))
+            .then(|| self.may_record(&entries, id, &event["record"]["id"]))
+            .flatten();
         let Some(entry) = entries.get_mut(id) else {
             return;
         };
         if event["event"] == "record"
             && event["text"] == false
             && entry.member.is_some()
-            && let Some(reply) = entry.status.handle(&event["record"])
+            && let timeout = entry.member.as_ref().and_then(|m| m.timeout_until)
+            && let Some(reply) = entry.status.handle(&event["record"], veto, timeout)
         {
             let state = reply["ok"] == true && event["record"]["op"] == "voice.state";
             if state {
+                match wanted {
+                    Some(true) => self.start_recording(entry),
+                    Some(false) => self.stop_recording(entry, ""),
+                    _ => {}
+                }
                 self.changed.notify_one();
             }
             let sent = self.tell(id, reply);
@@ -3270,5 +3707,29 @@ mod tests {
         held.pop();
         let again = hold(&flight);
         assert!(again.is_some() && hold(&flight).is_none());
+    }
+
+    #[test]
+    fn the_wait_for_another_start_counts_from_the_oldest_in_the_window() {
+        let (start, second) = (Instant::now(), Duration::from_secs(1));
+        let mut recent = Vec::new();
+        for n in 0..RECORD_BURST as u32 {
+            let now = start + n * second;
+            assert_eq!(
+                too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, now),
+                None
+            );
+            recent.push(now);
+        }
+        let mut wait = |after| too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, start + after);
+        assert_eq!(wait(10 * second), Some(50_000));
+        assert_eq!(wait(RECORD_WINDOW), None);
+        // One is past the window; the next to go is a second behind it.
+        recent.push(start + RECORD_WINDOW);
+        let now = start + RECORD_WINDOW;
+        assert_eq!(
+            too_soon(&mut recent, RECORD_BURST, RECORD_WINDOW, now),
+            Some(1000)
+        );
     }
 }

@@ -89,6 +89,8 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::structure::handles(op)
         || crate::messages::handles(op)
         || crate::files::handles(op)
+        || crate::nickname::handles(op)
+        || crate::invite::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -159,7 +161,7 @@ impl Actor<'_> {
     }
 }
 
-fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
     let id = id
         .as_u64()
         .and_then(|id| i64::try_from(id).ok())
@@ -278,8 +280,11 @@ pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refu
         .prepare("SELECT role_id FROM member_roles JOIN roles ON roles.id=role_id WHERE member_id=?1 AND role_id!='everyone'")
         .and_then(|mut s| s.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
         .map_err(failed)?;
-    Ok(Some(json!({"event":"member.known",
-        "member":{"userId":id,"name":name,"roleIds":roles,"lastSeen":last_seen}})))
+    let mut member = json!({"userId":id,"name":name,"roleIds":roles,"lastSeen":last_seen});
+    if let Some(nickname) = crate::nickname::of(tx, id).map_err(failed)? {
+        member["nickname"] = nickname.into();
+    }
+    Ok(Some(json!({"event":"member.known","member":member})))
 }
 
 fn bans(tx: &Transaction<'_>) -> Result<Value, Refused> {
@@ -524,6 +529,13 @@ pub(super) fn apply(
     if op == "sweep" {
         crate::files::apply(tx, request, &mut out)?;
         crate::messages::expire_polls(tx, &mut out)?;
+        crate::invite::sweep(tx)?;
+        return Ok(out);
+    }
+    // Someone signing in with an invite, before they are anyone here.
+    if matches!(op, "invite.check" | "invite.use") {
+        let channel = crate::invite::internal(tx, op, record)?;
+        out.reply.insert("channelId".into(), channel);
         return Ok(out);
     }
     // Polls that ran out are told of as they end, not only at the next sweep.
@@ -574,6 +586,7 @@ pub(super) fn apply(
                 }
                 // As member.leave does for each of them, with one rekey for all.
                 for id in &idle {
+                    crate::invite::leaving(tx, *id)?;
                     for sql in [
                         "DELETE FROM member_roles WHERE member_id=?1",
                         "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
@@ -671,7 +684,13 @@ pub(super) fn apply(
             | "member.admin"
             | "member.unban"
             | "channel.permissions"
-            | "category.image" => {}
+            | "category.image"
+            | "invite.create"
+            | "invite.list"
+            | "invite.update"
+            | "invite.revoke"
+            | "invite.linked"
+            | "invite.unlinked" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -682,6 +701,14 @@ pub(super) fn apply(
     }
     if matches!(op, "e2ee.keys" | "e2ee.commit") {
         crate::keys::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::nickname::handles(op) {
+        crate::nickname::apply(tx, &mut state.nicknames, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::invite::handles(op) {
+        crate::invite::apply(tx, &actor, request, &mut out)?;
         return Ok(out);
     }
     if crate::messages::handles(op) {
@@ -697,6 +724,7 @@ pub(super) fn apply(
     }
     // Who can read each channel with text keys, to see whose readers change.
     let before = crate::keys::readers(tx)?;
+    crate::invite::settle(tx)?;
     match op {
         "member.roles" => {
             let wanted = strings(&record["roleIds"], "Roles", 1000)?;
@@ -778,8 +806,12 @@ pub(super) fn apply(
             page.truncate(MEMBER_PAGE);
             let mut members = Vec::new();
             for (member, name, last_seen) in page {
-                members.push(json!({"userId":member,"name":name,
-                    "roleIds":held(tx, member)?,"lastSeen":last_seen}));
+                let mut entry = json!({"userId":member,"name":name,
+                    "roleIds":held(tx, member)?,"lastSeen":last_seen});
+                if let Some(nickname) = crate::nickname::of(tx, member).map_err(failed)? {
+                    entry["nickname"] = nickname.into();
+                }
+                members.push(entry);
             }
             out.reply.insert("members".into(), members.into());
             out.reply.insert("more".into(), more.into());
@@ -851,6 +883,7 @@ pub(super) fn apply(
         }
         // Out of the member list until they sign in again: roles and devices go.
         "member.leave" => {
+            crate::invite::leaving(tx, id)?;
             for sql in [
                 "DELETE FROM member_roles WHERE member_id=?1",
                 "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
@@ -907,6 +940,7 @@ pub(super) fn apply(
         }
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
+    crate::invite::settle(tx)?;
     if out.rekey.is_none() && !before.is_empty() {
         let after = crate::keys::readers(tx)?;
         let changed: Vec<String> = (after.into_iter())
@@ -925,8 +959,82 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use rusqlite::Connection;
+
+    /// A server with ana (1, Admin), ben (2) and eve (5) as moderators who
+    /// may manage nicknames and make invites, and cy (3) and dee (4) with
+    /// only everyone's rights.
+    pub(crate) fn server() -> (std::path::PathBuf, Connection) {
+        let dir =
+            std::env::temp_dir().join(format!("invid-admin-{}", crate::store::token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = crate::store::open(&dir.join("voice.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO members (id,username,first_seen,last_seen) VALUES
+            (1,'ana',0,0),(2,'ben',0,0),(3,'cy',0,0),(4,'dee',0,0),(5,'eve',0,0);
+            INSERT INTO roles (id,name,permissions,position) VALUES
+            ('mods','Mods','[\"nickname.manage\",\"invite.create\"]',1);
+            INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES
+            (1,'admin',0,'test'),(2,'mods',0,'test'),(5,'mods',0,'test');",
+        )
+        .unwrap();
+        (dir, db)
+    }
+
+    /// What a request answered, and what it told everyone.
+    #[derive(Debug)]
+    pub(crate) struct Done {
+        pub reply: Map<String, Value>,
+        pub everyone: Vec<Value>,
+    }
+
+    /// One request from `actor`, committed unless refused.
+    pub(crate) fn ask(
+        db: &mut Connection,
+        state: &mut crate::messages::State,
+        actor: i64,
+        record: Value,
+    ) -> Result<Done, Refused> {
+        let tx = db.transaction().unwrap();
+        let actor_name = tx
+            .query_row("SELECT username FROM members WHERE id=?1", [actor], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let request = Request {
+            actor: actor as u64,
+            actor_name,
+            panel: false,
+            record,
+            online: vec![1, 2, 3, 4, 5],
+            device: format!("device{actor}"),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: HashMap::new(),
+        };
+        let mut done = apply(&tx, state, &request)?;
+        if let Some((code, message, _)) = done.refusal.take() {
+            return Err((code, message));
+        }
+        tx.commit().unwrap();
+        Ok(Done {
+            reply: done.reply,
+            everyone: done.everyone,
+        })
+    }
+
+    /// The audit log, oldest first.
+    pub(crate) fn audited(db: &Connection) -> Vec<String> {
+        db.prepare("SELECT actor||'|'||action||'|'||detail FROM audit_log ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
 
     #[test]
     fn a_channel_override_can_name_every_channel_key() {
@@ -950,7 +1058,7 @@ mod tests {
         };
         let every = crate::structure::tests::every_permission();
         let channel = &every[..crate::permissions::CHANNEL_PERMISSIONS];
-        assert_eq!(channel.last().unwrap(), "watch.start");
+        assert_eq!(channel.last().unwrap(), "voice.whisper");
         let set = |allow: &[String], deny: &[String]| {
             let record = json!({"channelId":lobby,"target":"everyone","allow":allow,"deny":deny});
             overrides(&tx, &actor, &record, &mut Applied::default())

@@ -445,6 +445,40 @@ input[type="checkbox"] {
   padding-right: 0 !important;
 }
 
+/* An invite, with its link and what changes it on a line of their own */
+.table tr.has-more td {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.table tr.has-more + tr td {
+  padding-top: 8px;
+  padding-right: 0;
+}
+
+.invite-link .input {
+  min-width: 0;
+  font-family: var(--ui-font-mono);
+  font-size: 12px;
+}
+
+.invite-links > * + * {
+  margin-top: 8px;
+}
+
+.invite-edit {
+  align-items: flex-start;
+  margin: 8px 0;
+}
+
+.invite-edit > .field {
+  flex: 1 1 160px;
+}
+
+.invite-edit > .button {
+  margin-top: 23px;
+}
+
 /* Dialog */
 .dialog-back {
   position: fixed;

@@ -41,6 +41,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("spamNewMemberMinutes", "0"),
     ("afkChannel", ""),
     ("afkMinutes", "15"),
+    ("inviteSite", "https://voice.invid.au"),
 ];
 
 /// Settings that take effect without a restart.
@@ -63,6 +64,7 @@ const LIVE: &[&str] = &[
     "spamNewMemberMinutes",
     "afkChannel",
     "afkMinutes",
+    "inviteSite",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -74,7 +76,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 17;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -319,7 +321,9 @@ pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
             "panelPassword" | "voiceEnabled" => continue,
             "historyEscrow" | "autoUpdate" => (*key, json!(value == "1")),
             "serverName" | "nameColour" | "panelHost" | "tlsMode" | "domain" | "acmeEmail"
-            | "certFile" | "keyFile" | "publicIp" | "afkChannel" => (*key, json!(value)),
+            | "certFile" | "keyFile" | "publicIp" | "afkChannel" | "inviteSite" => {
+                (*key, json!(value))
+            }
             _ => (
                 *key,
                 value
@@ -500,6 +504,12 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             return Err("That domain does not look right.".into());
         }
         next.push(("domain", domain));
+    }
+    if let Some(value) = given("inviteSite") {
+        let site = crate::short_links::site(&text(value)).ok_or(
+            "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
+        )?;
+        next.push(("inviteSite", site));
     }
     if let Some(value) = given("publicIp") {
         let ip = text(value).trim().to_owned();
@@ -695,6 +705,54 @@ mod tests {
     }
 
     #[test]
+    fn nicknames_and_invites_come_to_an_older_server_without_touching_its_roles() {
+        let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("voice.db");
+        let old = Connection::open(&path).unwrap();
+        for sql in &steps()[..13] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO members (id,username,first_seen,last_seen) VALUES (7,'ana',0,0); PRAGMA user_version=13;",
+        )
+        .unwrap();
+        let roles = |db: &Connection| -> Vec<String> {
+            db.prepare("SELECT id||permissions FROM roles ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = roles(&old);
+        drop(old);
+        let mut db = open(&path).unwrap();
+        // Nobody is given the new permissions.
+        assert_eq!(roles(&db), before);
+        assert!(before.iter().all(|role| {
+            ["nickname.", "invite.", "record", "priority", "whisper"]
+                .iter()
+                .all(|key| !role.contains(key))
+        }));
+        for table in ["nicknames", "invites", "invite_uses"] {
+            let rows: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+        let tx = db.transaction().unwrap();
+        crate::validate_snapshot(&tx, SCHEMA_VERSION).unwrap();
+        // A new table with a column missing is noticed, as an old one is.
+        tx.execute_batch("ALTER TABLE invites DROP COLUMN max_uses")
+            .unwrap();
+        assert!(crate::validate_snapshot(&tx, SCHEMA_VERSION).is_err());
+        drop(tx);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_are_checked_before_they_are_saved() {
         let (dir, db) = fresh();
         let save = |input: Value| {
@@ -742,6 +800,10 @@ mod tests {
                 "That domain does not look right.",
             ),
             (json!({"autoUpdate":"yes"}), "autoUpdate is on or off."),
+            (
+                json!({"inviteSite":"http://voice.invid.au"}),
+                "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
+            ),
             (
                 json!({"panelPassword":"short"}),
                 "The panel password must be at least 10 characters.",

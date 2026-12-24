@@ -74,6 +74,15 @@ fn broken<E: std::fmt::Display>(problem: E) -> Refusal {
     )
 }
 
+fn no_link(refused: crate::short_links::Refused) -> Refusal {
+    use crate::short_links::Refused;
+    match refused {
+        Refused::Invalid(why) => invalid(why),
+        Refused::Unavailable(why) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", &why),
+        Refused::Broken(problem) => broken(problem),
+    }
+}
+
 fn send(status: StatusCode, body: &Value) -> Reply {
     let mut reply = Response::new(Full::new(Bytes::from(body.to_string())));
     *reply.status_mut() = status;
@@ -95,8 +104,12 @@ fn ok(mut fields: Value) -> Reply {
     send(StatusCode::OK, &fields)
 }
 
+/// Whether `host` is this computer: `localhost`, or a loopback address, with
+/// or without the brackets an address in a URL has. Never by how a name
+/// begins: `127.0.0.1.example.org` can be anyone's.
 pub(crate) fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host == "::1" || host.starts_with("127.")
+    let bare = host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
+    host == "localhost" || (bare.unwrap_or(host).parse::<IpAddr>()).is_ok_and(|ip| ip.is_loopback())
 }
 
 /// This machine's addresses on its networks, for the operator to hand out.
@@ -136,6 +149,7 @@ pub(crate) struct Panel {
     /// The first-start privilege key, moved out of the database at setup so
     /// it is not kept at rest. Shown until used or the server restarts.
     initial_key: Mutex<String>,
+    pub links: Arc<crate::short_links::ShortLinks>,
     /// Told when the operator asks for a restart.
     pub restart: tokio::sync::Notify,
 }
@@ -148,8 +162,11 @@ impl Panel {
         host: &str,
         data: PathBuf,
     ) -> Arc<Self> {
+        let db = Arc::new(Mutex::new(db));
+        let links =
+            crate::short_links::ShortLinks::new(db.clone(), sessions.clone(), certificate.clone());
         Arc::new(Self {
-            db: Arc::new(Mutex::new(db)),
+            db,
             sessions,
             certificate,
             assets: assets(),
@@ -160,6 +177,7 @@ impl Panel {
             tokens: Mutex::default(),
             failures: Mutex::default(),
             initial_key: Mutex::default(),
+            links: Arc::new(links),
             restart: tokio::sync::Notify::new(),
         })
     }
@@ -248,7 +266,8 @@ impl Panel {
                 (true, false) => held,
                 (true, true) => store::peek_secret(db, "initialPrivilegeKey").map_err(broken)?.unwrap_or_default(),
             };
-            let mut reachable = vec![setting("publicIp")?];
+            let public = setting("publicIp")?;
+            let mut reachable = vec![public.clone()];
             reachable.extend(addresses());
             reachable.retain(|address| !address.is_empty());
             let domain = if setting("tlsMode")? == "self-signed" { String::new() } else { setting("domain")? };
@@ -262,7 +281,7 @@ impl Panel {
                     "lastError": "", "enabled": setting("voiceEnabled")? == "1"},
                 "tls": {"mode": certificate.mode, "fingerprint": certificate.fingerprint,
                     "expiresAt": certificate.expires_at, "problem": certificate.problem},
-                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "domain": domain, "addresses": reachable},
+                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "domain": domain, "publicIp": public, "addresses": reachable},
                 "online": online,
                 "counts": {
                     "members": count("SELECT count(*) FROM members")?,
@@ -641,6 +660,9 @@ impl Panel {
             }
             (&Method::PUT, "/settings") => {
                 let mut body = body;
+                if let Some(site) = body.get("inviteSite").and_then(Value::as_str) {
+                    self.links.check(site).await.map_err(no_link)?;
+                }
                 self.set_afk(&mut body).await?;
                 let (restart, settings, auto) = self
                     .with(move |db| {
@@ -1132,6 +1154,34 @@ impl Panel {
                 }
                 Ok(ok(json!({})))
             }
+            (&Method::GET, ["invites"]) => {
+                let mut found = self.change("invite.list", body).await?;
+                let mut invites = found.remove("invites").unwrap_or_default();
+                let short = self.links.show(&mut invites).await.map_err(no_link)?;
+                Ok(send(
+                    StatusCode::OK,
+                    &json!({"invites": invites, "short": short}),
+                ))
+            }
+            // The invite's short web link, made if there is none.
+            (&Method::POST, ["invites", token, "link"]) => {
+                let address = body.get("address").and_then(Value::as_str).unwrap_or("");
+                let url = self.links.make(token, address).await.map_err(no_link)?;
+                Ok(ok(json!({"url": url})))
+            }
+            (&Method::POST, ["invites"]) => done(self.change("invite.create", body).await?),
+            (&Method::PATCH, ["invites", token]) => {
+                body.insert("token".into(), (*token).into());
+                let changed = self.change("invite.update", body).await?;
+                self.links.changed.notify_one();
+                done(changed)
+            }
+            (&Method::DELETE, ["invites", token]) => {
+                body.insert("token".into(), (*token).into());
+                let revoked = self.change("invite.revoke", body).await?;
+                self.links.changed.notify_one();
+                done(revoked)
+            }
             (&Method::GET, ["roles"]) => {
                 let roles = self
                     .with(|db| crate::panel_data::roles(db).map_err(broken))
@@ -1327,4 +1377,29 @@ pub(crate) fn listen(host: &str, port: u16) -> io::Result<TcpListener> {
     let listener = std::net::TcpListener::bind((address, port))?;
     listener.set_nonblocking(true)?;
     TcpListener::from_std(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_is_loopback() {
+        for host in ["localhost", "127.0.0.1", "127.8.9.1", "::1", "[::1]"] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in [
+            "",
+            "127.0.0.1.nip.io",
+            "127.example.org",
+            "127.",
+            "localhost.example.org",
+            "0.0.0.0",
+            "::",
+            "[2001:db8::1]",
+            "192.168.1.5",
+        ] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
 }

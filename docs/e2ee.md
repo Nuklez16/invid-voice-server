@@ -136,6 +136,21 @@ A poke's note (1 to 100 characters) is for one person: their devices only, with 
 
 The **sealed poke** is `{ v: 1, from, to, device, sentAt, wraps, iv, ct }`. The recipient unwraps its own wrap, decrypts, and shows the note only if `sig` verifies against the pinned bundle of `device`, which must be one of `from`'s. Anything else shows "a note came but couldn't be opened". The server checks only the outside (see `member.poke` in protocol.md). A poke without a note carries no `sealed`; that it happened, who to whom and when are visible to the server, as for every message.
 
+## Whispers
+
+A whisper (feature `voice.whisper`) is live speech to chosen people in voice, whatever channel they are in. It has one speaker and must be ready before the key is pressed, so it uses device wraps and not an MLS group. For whisper `w` (the `id` from `whisper.targets`), the whisperer's device `D`:
+
+1. Makes a fresh 32-byte secret `s`.
+2. Wraps it for each target device `Ri` as above, with scope `whisper`, `channelId = "whisper:" + w`, `epoch = n` (1, then one more for each new key of this whisper).
+3. Signs a commit exactly as a text commit: `{ scope: "whisper", channelId, epoch, sender: D.deviceId, createdAt, pairs, wraps, sig }`, and sends it with `whisper.open`, which answers with `mediaEpoch`.
+4. Media key: `HKDF-SHA-384(ikm = s, salt = empty, info = bytes("invid/2/whisper/media\0") ‖ u64be(sender) ‖ u32be(mediaEpoch), length = 32)`, `sender` being `D`'s media sender number. It is the SFrame base key for that sender, as a voice key is, and seals datagrams of kind 4 (docs/native-communications.md).
+
+A target's app accepts the commit in `whisper.key` only if the signature verifies against a pinned device of `from`, `scope` and `channelId` are this whisper's, and its own wrap opens. Anything else is ignored.
+
+A new key is made when the set of target devices changes (`whisper.changed`), when the whisperer reconnects (as a new whisper), and after 30 minutes. A device that stops being a target gets no later key, and the relay stops sending to it at once, before there is one. The server keeps no whisper commit. It sees who can whisper to whom, and when they do, but not what is said.
+
+Limits: the same key is used until the next one is made, so there is no forward secrecy within that time, and someone who later obtains a target device's long-term wrap keys can open any whisper they captured together with its key messages. Every target holds the same key, so a target working with the relay could pose as the whisperer to another target. Apps remember the whisper keys they have taken only while connected, so a malicious server could replay an old whisper to a device that has reconnected. The independent cryptographic audit, still pending, covers whispers too.
+
 ## History for newcomers
 
 Someone who was away reads what they missed without help: every epoch made while they were offline was wrapped for their devices. A **newcomer** (or a new install) has no wraps for older epochs. By default another member's app shares them (`e2ee.need`), so a newcomer waits only if nobody else is online.
@@ -166,6 +181,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `text.send`, `text.edit` | `sealed` instead of `body`, `mentions?` | `body` must be absent or empty. `mentions` is the plaintext's v2 `mentions`, as metadata |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
 | `text.send` | `previewIds?` | A link preview's thumbnail: an encrypted image upload like an attachment, stored and served as one but listed in the message's `previews`, apart from the `attachments` checked against the plaintext. The card's text is only in the sealed plaintext |
+| `whisper.open`, `whisper.key` event | `commit` | A whisper's commit (see Whispers); the server checks its signature and recipients and passes each its own wrap |
 | `member.poke`, `poke` event | `sealed?` | A sealed poke (see Pokes); the server checks its outside and relays it to the recipient's connections |
 
 ## Local storage

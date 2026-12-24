@@ -1,4 +1,4 @@
-import type { ComponentChildren } from "preact";
+import { Fragment, type ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   api,
@@ -8,6 +8,7 @@ import {
   type Category,
   type Channel,
   type Emoji,
+  type Invite,
   type LogLine,
   type Member,
   type Override,
@@ -19,6 +20,7 @@ import {
   type UpdateInfo,
   type Settings,
 } from "./api";
+import { guessAddress, inviteLink, isLocal, linkAddress } from "./link";
 import logo from "./logo.svg";
 
 const POLL_MS = 4000;
@@ -269,7 +271,7 @@ function OverviewTab({ onSignedOut }: TabProps) {
             <tbody>
               {data.online.map((person) => (
                 <tr key={person.id}>
-                  <td>{person.username}{person.admin && <span class="badge">Admin</span>}</td>
+                  <td><MemberName member={person} />{person.admin && <span class="badge">Admin</span>}</td>
                   <td>{channelName(person.channelId)}</td>
                   <td class="muted">{[person.serverMuted && "Server muted", person.muted && "Muted", person.deafened && "Deafened"].filter(Boolean).join(", ") || "Listening"}</td>
                 </tr>
@@ -591,8 +593,10 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "member.move": ["Move", "Move people below them between voice channels"],
   "member.mute": ["Server mute and time out", "Silence people below them, or keep them from posting for a while"],
   "member.ban": ["Ban", "Ban and unban people below them"],
+  "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
+  "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
-  "server.manage": ["Manage server", "Anti-spam settings"],
+  "server.manage": ["Manage server", "Anti-spam settings; see, change and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
   "voice.connect": ["Connect", "Join the voice channel"],
   "voice.speak": ["Speak", "Use their microphone in voice"],
@@ -606,6 +610,9 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
   "poll.create": ["Create polls", "Post polls people can vote in"],
   "watch.start": ["Watch together", "Start a YouTube or SoundCloud session in a voice channel and control it while in charge"],
+  "voice.record": ["Record", "Record a voice channel; everyone in it is shown who is recording"],
+  "voice.priority": ["Priority speaker", "Turn everyone else in the channel down while they speak"],
+  "voice.whisper": ["Whisper", "Talk privately to chosen people in voice"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;
@@ -820,6 +827,192 @@ function MemberRoles({ member, roles, onClose, onSave }: { member: Member; roles
   );
 }
 
+/** A nickname with the account name after it, or the account name alone. */
+function MemberName({ member }: { member: { username: string; nickname?: string } }) {
+  return member.nickname ? <>{member.nickname} <span class="muted">({member.username})</span></> : <>{member.username}</>;
+}
+
+/** Why an invite doesn't work for now, by its maker's standing. */
+const PAUSED: Record<NonNullable<Invite["paused"]>, string> = {
+  banned: "Not working: its maker is banned",
+  permission: "Not working: its maker can't create invites",
+};
+
+/** How long an invite can last, in hours; "" is for ever. */
+const LASTS: [string, string][] = [["1", "1 hour"], ["6", "6 hours"], ["12", "12 hours"], ["24", "1 day"], ["168", "7 days"], ["720", "30 days"], ["", "Never"]];
+const LINK_ADDRESS = "invid.inviteAddress";
+
+/** What is sent for how long an invite lasts and how often it can be used. */
+const inviteHours = (choice: string) => (choice ? Number(choice) : null);
+const inviteUses = (text: string) => (text.trim() ? Number(text) : null);
+
+function UsesInput({ value, onInput }: { value: string; onInput: (value: string) => void }) {
+  return <input class="input" type="number" min={1} max={1000} step={1} placeholder="No limit" value={value} onInput={(event) => onInput(event.currentTarget.value)} />;
+}
+
+function CopyLink({ link, label }: { link: string; label: string }) {
+  const field = useRef<HTMLInputElement>(null);
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    field.current?.select();
+    // Without a secure page there is no clipboard to write to, only the older way.
+    const done = await (navigator.clipboard?.writeText(link).then(() => true, () => false) ?? false) || document.execCommand("copy");
+    setCopied(done);
+    if (done) setTimeout(() => setCopied(false), 2000);
+  }
+  return (
+    <div class="row invite-link">
+      <input ref={field} class="input" readOnly aria-label={label} value={link} onFocus={(event) => event.currentTarget.select()} />
+      <button type="button" class="button button--sm" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
+    </div>
+  );
+}
+
+/**
+ * A working invite's links: the short one to share, made when asked for, and
+ * the direct one, which leaves the website out, behind a button. `trouble` is
+ * why the short one couldn't be made; the direct one then takes its place.
+ */
+function InviteLinks({ short, direct, site, trouble, busy, onMake }: { short: string | undefined; direct: string; site: boolean; trouble: string | undefined; busy: boolean; onMake: () => void }) {
+  const [open, setOpen] = useState(false);
+  if (!site && !short) return <CopyLink link={direct} label="Invite link" />;
+  const only = !short && Boolean(trouble);
+  return (
+    <div class="invite-links">
+      {short && <CopyLink link={short} label="Invite link" />}
+      {only && <p class="muted">{trouble} This direct link works too, for people who have Invid Desktop.</p>}
+      {(open || only) && <CopyLink link={direct} label="Direct link" />}
+      <div class="row">
+        {!short && <button type="button" class="button button--sm button--primary" disabled={busy} onClick={onMake}>{only ? "Try again" : "Get link"}</button>}
+        {!only && <button type="button" class="button button--sm" aria-expanded={open} onClick={() => setOpen(!open)}>Direct link</button>}
+      </div>
+    </div>
+  );
+}
+
+/** Changes when an invite ends and how often it can be used. */
+function InviteEditor({ invite, busy, onClose, onSave }: { invite: Invite; busy: boolean; onClose: () => void; onSave: (change: object) => void }) {
+  const before = invite.maxUses === null ? "" : String(invite.maxUses);
+  const [lasts, setLasts] = useState("keep");
+  const [uses, setUses] = useState(before);
+  const change = { ...(lasts !== "keep" && { hours: inviteHours(lasts) }), ...(uses.trim() !== before && { maxUses: inviteUses(uses) }) };
+  return (
+    <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); onSave(change); }}>
+      <Field label="Ends" hint="Counted from now.">
+        <select class="input" value={lasts} onChange={(event) => setLasts(event.currentTarget.value)}>
+          <option value="keep">{invite.expiresAt === null ? "Never (as now)" : `${when(invite.expiresAt)} (as now)`}</option>
+          {LASTS.filter(([hours]) => hours || invite.expiresAt !== null).map(([hours, label]) => <option key={hours} value={hours}>{hours ? `In ${label}` : label}</option>)}
+        </select>
+      </Field>
+      <Field label="Most uses" hint={`Used ${invite.uses} so far. Empty is no limit.`}><UsesInput value={uses} onInput={setUses} /></Field>
+      <button type="button" class="button button--ghost button--sm" onClick={onClose}>Cancel</button>
+      <button class="button button--primary button--sm" disabled={busy || !Object.keys(change).length}>Save</button>
+    </form>
+  );
+}
+
+/** Everyone's invite links, and the panel's own. */
+function InvitesCard({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[]; short: boolean }>("/invites"), onSignedOut);
+  const [channels] = usePolled(() => api<{ channels: Channel[] }>("/channels"), onSignedOut);
+  const [server] = usePolled(() => api<Overview>("/overview"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  const blank = { channelId: "", lasts: "168", uses: "" };
+  const [form, setForm] = useState(blank);
+  const [editing, setEditing] = useState("");
+  const [typed, setTyped] = useState(() => localStorage.getItem(LINK_ADDRESS) ?? "");
+  const guess = server ? guessAddress(server.connect, location.hostname) : "";
+  const address = typed.trim() || guess;
+  const link = (token: string) => (server ? inviteLink(address, server.tls.fingerprint, token) : null);
+  const state = (invite: Invite) => {
+    if (invite.revoked) return "Revoked";
+    if (invite.expiresAt !== null && invite.expiresAt <= Date.now()) return "Expired";
+    if (invite.paused) return PAUSED[invite.paused];
+    if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
+    return "";
+  };
+  // Why an invite has no short link at an address, by both.
+  const [trouble, setTrouble] = useState<Record<string, string>>({});
+  const at = linkAddress(address);
+  const shorten = (token: string) => act(async () => {
+    const key = `${token} ${at}`;
+    const failure = await api(`/invites/${token}/link`, { body: { address } }).then(() => "", (problem) => {
+      if (problem instanceof ApiError && problem.status === 401) onSignedOut();
+      return message(problem);
+    });
+    setTrouble((before) => ({ ...before, [key]: failure }));
+  });
+  const make = () => api<{ invite: Invite }>("/invites", { body: { channelId: form.channelId || null, hours: inviteHours(form.lasts), maxUses: inviteUses(form.uses) } });
+  // A new one gets its short link at once.
+  async function create() {
+    let token = "";
+    if (!await act(async () => { token = (await make()).invite.token; })) return;
+    setForm(blank);
+    if (at && data?.short) await shorten(token);
+  }
+  return (
+    <Card title="Invites">
+      <Notice>{loadError || error}</Notice>
+      <p class="muted">Links that let people in without the server password. One keeps working after its maker leaves the server, until it ends or is revoked. It stops while its maker is banned or may no longer create invites. Those made here belong to the panel.{data?.short && " Getting a link gives the invite and this server's address to the Invid website, which opens it in the app. A direct link leaves the website out."}</p>
+      <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); void create(); }}>
+        <Field label="Leads to">
+          <select class="input" value={form.channelId} onChange={(event) => setForm({ ...form, channelId: event.currentTarget.value })}>
+            <option value="">The server</option>
+            {channels?.channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Ends after">
+          <select class="input" value={form.lasts} onChange={(event) => setForm({ ...form, lasts: event.currentTarget.value })}>
+            {LASTS.map(([hours, label]) => <option key={hours} value={hours}>{label}</option>)}
+          </select>
+        </Field>
+        <Field label="Most uses"><UsesInput value={form.uses} onInput={(uses) => setForm({ ...form, uses })} /></Field>
+        <button class="button button--primary" disabled={busy}>Create invite</button>
+      </form>
+      <Field label="Address in these links" hint="Where people reach this server from outside. The server can't check this, so make sure it is right. Kept in this browser.">
+        <input class="input" placeholder={guess || "voice.example.org"} value={typed} onInput={(event) => { const next = event.currentTarget.value; setTyped(next); localStorage.setItem(LINK_ADDRESS, next); }} />
+      </Field>
+      {server && !link("") && <Notice>{address ? "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987." : "Enter the address people reach this server at to get links."}</Notice>}
+      {server && link("") && isLocal(address.replace(/:\d+$/, "")) && <Notice tone="warn">Links with {address} only work on this server's own network. Enter its public address or domain for people elsewhere.</Notice>}
+      {!data?.invites.length ? <p class="muted">No invites.</p> : (
+        <table class="table">
+          <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>Ends</th><th /></tr></thead>
+          <tbody>
+            {data.invites.map((invite) => {
+              const dead = state(invite);
+              const url = dead ? null : link(invite.token);
+              const open = editing === invite.token;
+              return (
+                <Fragment key={invite.token}>
+                  <tr class={url || open ? "has-more" : undefined}>
+                    <td>{invite.creator.id === 0 ? "The panel" : invite.creator.username || invite.creator.id}</td>
+                    <td class="muted">{channels?.channels.find((channel) => channel.id === invite.channelId)?.name ?? "The server"}</td>
+                    <td class="muted">{when(invite.createdAt)}</td>
+                    <td class="muted">{invite.uses}{invite.maxUses !== null && ` of ${invite.maxUses}`}</td>
+                    <td class="muted">{dead || (invite.expiresAt === null ? "Never" : when(invite.expiresAt))}</td>
+                    <td class="table__actions">
+                      {!invite.revoked && <button class="button button--sm" aria-expanded={open} onClick={() => setEditing(open ? "" : invite.token)}>Change</button>}
+                      {!invite.revoked && <button class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm("Revoke this invite? Its link stops working for good. People it let in stay.")) void act(() => api(`/invites/${invite.token}`, { method: "DELETE" })); }}>Revoke</button>}
+                    </td>
+                  </tr>
+                  {(url || open) && !invite.revoked && (
+                    <tr>
+                      <td colSpan={6}>
+                        {url && at && <InviteLinks key={at} short={invite.links?.[at]} direct={url} site={data.short} trouble={trouble[`${invite.token} ${at}`]} busy={busy} onMake={() => void shorten(invite.token)} />}
+                        {open && <InviteEditor invite={invite} busy={busy} onClose={() => setEditing("")} onSave={(change) => void act(() => api(`/invites/${invite.token}`, { method: "PATCH", body: change })).then((ok) => { if (ok) setEditing(""); })} />}
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
 function PeopleTab({ onSignedOut }: TabProps) {
   const [data, loadError, refresh] = usePolled(() => api<{ members: Member[] }>("/members"), onSignedOut);
   const [bans, , refreshBans] = usePolled(() => api<{ bans: Ban[] }>("/bans"), onSignedOut);
@@ -834,7 +1027,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
     <>
       <Notice>{loadError || error}</Notice>
       <Card title="People">
-        <p class="muted">Everyone who has connected. Names come from their Invid account.</p>
+        <p class="muted">Everyone who has connected. Names come from their Invid account; a nickname on this server is shown first, with the account name after it.</p>
         {data.members.length === 0 ? <p class="muted">Nobody has connected yet.</p> : (
           <table class="table">
             <thead><tr><th>Name</th><th>Roles</th><th>Last seen</th><th /></tr></thead>
@@ -842,7 +1035,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
               {data.members.map((member) => (
                 <tr key={member.id}>
                   <td>
-                    {member.username}
+                    <MemberName member={member} />
                     {member.serverMuted && <span class="badge badge--warn">Server muted</span>}
                     {member.timeoutUntil !== null && member.timeoutUntil > Date.now() && <span class="badge badge--warn">Timed out until {when(member.timeoutUntil)}</span>}
                   </td>
@@ -861,6 +1054,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
         )}
       </Card>
       <PruneInactive busy={busy} act={act} />
+      <InvitesCard onSignedOut={onSignedOut} />
       {editing && roles && (
         <MemberRoles
           member={editing}
@@ -1214,6 +1408,12 @@ function SettingsTab({ onSignedOut }: TabProps) {
         </div>
         <Field label="Public IP address" hint="Optional address for the server certificate and connection details.">
           <input class="input" placeholder="Detected automatically" {...text("publicIp")} />
+        </Field>
+      </Card>
+
+      <Card title="Invite links">
+        <Field label="Website for short links" hint="It keeps the address and invite behind each link you get under People. Leave it empty to use direct links only.">
+          <input class="input" placeholder="Direct links only" {...text("inviteSite")} />
         </Field>
       </Card>
 

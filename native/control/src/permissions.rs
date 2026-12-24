@@ -31,6 +31,12 @@ pub enum Permission {
     CreatePoll,
     #[serde(rename = "watch.start")]
     StartWatch,
+    #[serde(rename = "voice.record")]
+    Record,
+    #[serde(rename = "voice.priority")]
+    Priority,
+    #[serde(rename = "voice.whisper")]
+    Whisper,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -43,6 +49,10 @@ pub enum Permission {
     Mute,
     #[serde(rename = "member.ban")]
     Ban,
+    #[serde(rename = "nickname.manage")]
+    ManageNicknames,
+    #[serde(rename = "invite.create")]
+    CreateInvites,
     #[serde(rename = "role.manage")]
     ManageRoles,
     #[serde(rename = "server.manage")]
@@ -228,12 +238,17 @@ impl Access {
             CreateThread,
             CreatePoll,
             StartWatch,
+            Record,
+            Priority,
+            Whisper,
             ManageChannels,
             Poke,
             Kick,
             Move,
             Mute,
             Ban,
+            ManageNicknames,
+            CreateInvites,
             ManageRoles,
             ManageServer,
         ]
@@ -412,7 +427,7 @@ pub(crate) fn voice(
         if !grants.contains(View) {
             continue;
         }
-        // In the AFK channel nobody talks, shares or starts watch together.
+        // In the AFK channel nobody talks, shares, records or starts watch together.
         let afk = (afk.as_ref())
             .filter(|(afk, _)| *afk == id)
             .map(|(_, minutes)| *minutes);
@@ -429,6 +444,9 @@ pub(crate) fn voice(
                 password: r.get(6)?,
                 name: r.get(4)?,
                 watch: open && grants.contains(StartWatch),
+                record: open && grants.contains(Record),
+                priority: open && grants.contains(Priority),
+                whisper: open && grants.contains(Whisper),
                 moderate,
                 afk,
             },
@@ -474,13 +492,16 @@ pub(crate) fn sidebar(
             CreateThread,
             CreatePoll,
             StartWatch,
+            Record,
+            Priority,
+            Whisper,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))
-        // Nobody talks, shares or starts watch together in the AFK channel.
+        // Nobody talks, shares, records or starts watch together in the AFK channel.
         .filter(|p| {
             !(afk.as_ref().is_some_and(|(afk, _)| *afk == id)
-                && matches!(p, Speak | Share | StartWatch))
+                && matches!(p, Speak | Share | StartWatch | Record | Priority | Whisper))
         })
         .collect();
         permissions.insert(id.clone(), serde_json::to_value(allowed)?);

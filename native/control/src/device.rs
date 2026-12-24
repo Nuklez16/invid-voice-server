@@ -75,6 +75,8 @@ pub(super) struct Member {
     pub roles: Vec<String>,
     pub server_muted: bool,
     pub timeout_until: Option<i64>,
+    /// What they are called on this server, when not their account name.
+    pub nickname: Option<String>,
 }
 
 /// One visible voice channel's rights for one member, as of registration.
@@ -95,6 +97,12 @@ pub(crate) struct Voice {
     pub name: String,
     /// May start a watch together session, and use it while in control.
     pub watch: bool,
+    /// May record what is said there, with everyone shown that they do.
+    pub record: bool,
+    /// May be a priority speaker there.
+    pub priority: bool,
+    /// May whisper, to anyone in voice here, while in that channel.
+    pub whisper: bool,
     /// May take control of watch together from someone else (with `watch`):
     /// holds `member.mute`, the server permission that silences others.
     pub moderate: bool,
@@ -323,6 +331,7 @@ pub(super) fn snapshot(
             roles,
             server_muted,
             timeout_until,
+            nickname: crate::nickname::of(tx, user)?,
         },
         voice,
         manage,
@@ -591,6 +600,13 @@ enum Work {
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
     /// Someone's last session ended: they were last seen now.
     Left(u64),
+    /// Something the sessions themselves decided, for the audit log.
+    Audit {
+        at: i64,
+        actor: String,
+        action: &'static str,
+        detail: String,
+    },
     Rekeys(
         Box<RekeyRequest>,
         oneshot::Sender<Option<crate::keys::Rekeys>>,
@@ -599,6 +615,39 @@ enum Work {
         Box<crate::admin::Request>,
         oneshot::Sender<Result<crate::admin::Applied, Refused>>,
     ),
+}
+
+/// Nobody is connected when the server starts. Anyone who connected after
+/// they were last recorded leaving was still on when it stopped (a restart,
+/// an update or a crash), so no leave was recorded: they left about now.
+/// Without this the member list would show an older "Last seen", or none.
+fn settle_left(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE members SET left_at=?1 WHERE left_server_at IS NULL
+        AND (left_at IS NULL OR left_at<last_seen)",
+        [now],
+    )
+}
+
+#[test]
+fn a_restart_records_a_leave_for_whoever_was_still_connected() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE members(id INTEGER PRIMARY KEY,last_seen INTEGER,left_at INTEGER,left_server_at INTEGER);
+        INSERT INTO members VALUES (1,100,NULL,NULL),(2,100,50,NULL),(3,100,150,NULL),(4,100,NULL,120);",
+    )
+    .unwrap();
+    assert_eq!(settle_left(&db, 200).unwrap(), 2);
+    let left = |id: i64| -> Option<i64> {
+        db.query_row("SELECT left_at FROM members WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    // Never recorded leaving, and reconnected after the last leave: now.
+    assert_eq!((left(1), left(2)), (Some(200), Some(200)));
+    // Left properly after connecting: kept. Gone from the server: untouched.
+    assert_eq!((left(3), left(4)), (Some(150), None));
 }
 
 /// Only this worker owns the staged SQLite handle. Its bounded inbox cannot
@@ -611,6 +660,10 @@ impl Worker {
             .name("voice-db".into())
             .spawn(move || {
                 let mut texts = crate::messages::State::default();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                let _ = settle_left(&db, now);
                 while let Some(work) = rx.blocking_recv() {
                     match work {
                         Work::Policy(done) => {
@@ -652,6 +705,17 @@ impl Worker {
                             let _ = db.execute(
                                 "UPDATE members SET left_at=?1 WHERE id=?2",
                                 params![now, user as i64],
+                            );
+                        }
+                        Work::Audit {
+                            at,
+                            actor,
+                            action,
+                            detail,
+                        } => {
+                            let _ = db.execute(
+                                "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,?3,?4)",
+                                params![at, actor, action, detail],
                             );
                         }
                         Work::Administer(request, done) => {
@@ -702,6 +766,22 @@ impl Worker {
     /// Best effort: a full queue only leaves an older time in the list.
     pub fn left(&self, user: u64) {
         let _ = self.0.try_send(Work::Left(user));
+    }
+    /// An audit entry. With the queue full it waits its turn elsewhere, so
+    /// the caller, who holds the sessions lock, never does.
+    pub fn audit(&self, actor: &str, action: &'static str, detail: String) {
+        let work = Work::Audit {
+            at: crate::admin::now(),
+            actor: actor.to_owned(),
+            action,
+            detail,
+        };
+        if let Err(mpsc::error::TrySendError::Full(work)) = self.0.try_send(work) {
+            let queue = self.0.clone();
+            tokio::spawn(async move {
+                let _ = queue.send(work).await;
+            });
+        }
     }
     pub fn administer(
         &self,

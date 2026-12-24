@@ -40,6 +40,9 @@ if (action === 'seed') {
   try {
     const channel = store.createChannel({ name: 'upgrade', kind: 'text' });
     const member = store.touchMember(91, 'fixture', null);
+    store.markLeft(member.id);
+    // Still connected when the old server stopped, so no leave is recorded.
+    store.touchMember(92, 'connected', null);
     const role = store.createRole({ name: 'Readers', permissions: [], colour: '#123456', mentionable: false, hoist: false });
     store.grantRole(member.id, role.id, 'fixture');
     store.setOverride(channel.id, role.id, [], ['text.send']);
@@ -64,6 +67,14 @@ for (const table of ['channels', 'members', 'roles', 'member_roles', 'channel_ov
   // Create polls and Watch together permissions by adding them to the everyone
   // role; nothing else may change.
   if (table === 'roles') rows = rows.map(row => ({ ...row, permissions: JSON.stringify(JSON.parse(row.permissions).filter(key => key !== 'poll.create' && key !== 'watch.start')) }));
+  // From 1.7.0 the server records a leave at startup for whoever was still
+  // connected when it stopped. Member 92 may gain that time and nothing else;
+  // member 91, who left before, has to stay exactly as stored.
+  if (table === 'members') rows = rows.map(row => {
+    if (row.id !== 92 || row.left_at === null) return row;
+    if (row.left_at < row.last_seen) throw Error('A leave was recorded before the last connection');
+    return { ...row, left_at: null };
+  });
   hash.update(JSON.stringify(rows));
 }
 const id = db.prepare("SELECT value FROM settings WHERE key='serverId'").get().value;

@@ -12,10 +12,17 @@ type Column = (String, String, i64, i64);
 pub(crate) fn check(tx: &Transaction<'_>, version: i64) -> Result<(), Box<dyn std::error::Error>> {
     let mut tables: BTreeMap<String, Vec<Column>> =
         serde_json::from_str(include_str!("schema-11.json"))?;
-    if version >= 12 {
-        let polls: BTreeMap<String, Vec<Column>> =
-            serde_json::from_str(include_str!("schema-12.json"))?;
-        tables.extend(polls);
+    for (step, shape) in [
+        (12, include_str!("schema-12.json")),
+        (14, include_str!("schema-14.json")),
+        (15, include_str!("schema-15.json")),
+        (16, include_str!("schema-16.json")),
+        (17, include_str!("schema-17.json")),
+    ] {
+        if version >= step {
+            let added: BTreeMap<String, Vec<Column>> = serde_json::from_str(shape)?;
+            tables.extend(added);
+        }
     }
     let mut table = tx.prepare(
         "SELECT ncol FROM pragma_table_list WHERE schema='main' AND name=?1

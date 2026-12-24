@@ -173,12 +173,24 @@ pub enum Command {
         session: String,
         red: bool,
     },
+    /// Who receives a session's whispers under `media_epoch`, by session;
+    /// nobody closes it. Each session has its own media epochs, from
+    /// `WHISPER_EPOCHS` up.
+    Whisper {
+        session: String,
+        media_epoch: u32,
+        to: Vec<String>,
+    },
     // A renewed certificate for new connections; existing ones continue.
     Renew {
         cert: String,
         key: String,
     },
 }
+
+/// Whispers' media epochs start here. A room's epoch is only ever 0 or 1
+/// (`Grant::media`), so the two never meet.
+pub const WHISPER_EPOCHS: u32 = 0x8000_0000;
 
 struct Budget {
     credit: f64,
@@ -213,6 +225,8 @@ struct Peer {
     /// Declared `voice.red`: its voice datagrams may carry the previous
     /// frame too.
     red: bool,
+    /// Its open whispers: the sessions each media epoch is sent to.
+    whispers: HashMap<u32, Vec<String>>,
 }
 #[derive(Default)]
 struct Rooms {
@@ -359,6 +373,22 @@ impl Rooms {
                     p.red = red;
                 }
             }
+            Command::Whisper {
+                session,
+                media_epoch,
+                to,
+            } => {
+                if media_epoch < WHISPER_EPOCHS {
+                    return Err("not a whisper's media epoch".into());
+                }
+                if let Some(p) = self.peers.get_mut(&session) {
+                    if to.is_empty() {
+                        p.whispers.remove(&media_epoch);
+                    } else {
+                        p.whispers.insert(media_epoch, to);
+                    }
+                }
+            }
             // Handled by the accept loop, which owns the endpoint.
             Command::Renew { .. } => {}
         }
@@ -370,14 +400,22 @@ impl Rooms {
             return;
         };
         let g = &source.grant;
-        if source.conn.stable_id() != connection
-            || g.room.is_empty()
-            || g.epoch == 0
-            || data[8..16] != g.sender.to_be_bytes()
-            || data[16..20] != g.epoch.to_be_bytes()
-        {
+        if source.conn.stable_id() != connection || data[8..16] != g.sender.to_be_bytes() {
             return;
         }
+        let epoch = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let whisper = kind == 4;
+        // A whisper goes by its own epoch and needs only the microphone
+        // right: while a room changes generation, a held grant keeps it.
+        let open = match whisper {
+            true => source.whispers.contains_key(&epoch),
+            false => !g.room.is_empty() && g.epoch != 0 && epoch == g.epoch,
+        };
+        if !open {
+            return;
+        }
+        // Whispered speech is microphone audio: the same limits and budget.
+        let kind = if whisper { 1 } else { kind };
         let rate = match kind {
             1 if g.microphone => g.bitrate.clamp(16000, 128000),
             2 if g.screenshare => 128000,
@@ -418,16 +456,16 @@ impl Rooms {
             ..
         } = self;
         let source = &peers[id].grant;
-        let Some(room) = members.get(&source.room) else {
-            return;
-        };
-        for (member, peer) in room
-            .iter()
+        // Never both: a whisper is not heard in the room.
+        let room = (members.get(&source.room)).filter(|_| !whisper);
+        let chosen = peers[id].whispers.get(&epoch).filter(|_| whisper);
+        for (member, peer) in (room.into_iter().flatten())
+            .chain(chosen.into_iter().flatten())
             .filter_map(|member| Some((member, peers.get(member)?)))
         {
             if peer.grant.user == source.user
-                || peer.grant.room != source.room
-                || peer.grant.epoch != source.epoch
+                || (!whisper
+                    && (peer.grant.room != source.room || peer.grant.epoch != source.epoch))
             {
                 continue;
             }
@@ -492,7 +530,7 @@ fn header(data: &[u8]) -> Option<u8> {
     let kind = data[0];
     let part = u16::from_be_bytes([data[2], data[3]]);
     let count = u16::from_be_bytes([data[4], data[5]]);
-    if !(1..=3).contains(&kind)
+    if !(1..=4).contains(&kind)
         || part >= count
         || count > 2048
         || (part + 1 < count && data.len() != 1152)
@@ -631,6 +669,7 @@ async fn serve(
                 reliable: [tx, text_tx],
                 budgets: std::array::from_fn(|_| Budget::new()),
                 red: false,
+                whispers: HashMap::new(),
             },
         );
         id
@@ -979,8 +1018,19 @@ mod tests {
         data[0] = 1;
         data[5] = 1;
         assert_eq!(header(&data), Some(1));
+        // Whispered audio has the microphone's shape: one part, no flags.
         data[0] = 4;
+        assert_eq!(header(&data), Some(4));
+        data[1] = 1;
         assert_eq!(header(&data), None);
+        data[1] = 0;
+        data[5] = 2;
+        assert_eq!(header(&data), None);
+        data[5] = 1;
+        for kind in [0, 5] {
+            data[0] = kind;
+            assert_eq!(header(&data), None);
+        }
         assert_eq!(header(&[1u8; 20]), None);
     }
 
@@ -1024,6 +1074,25 @@ mod tests {
             serde_json::from_value(json!({"op":"caps","session":"s","red":true})).unwrap();
         assert!(matches!(caps, Command::Caps { red: true, .. }));
         assert!(rooms.dropped.is_empty());
+    }
+
+    #[test]
+    fn a_whisper_never_shares_a_rooms_epoch() {
+        let grant = Grant::initial("s".into(), "d".into(), 7, 8);
+        for room in [None, Some(String::new()), Some("g".to_owned())] {
+            let epoch = grant.clone().media(room, true, true, 64000, 10).epoch;
+            assert!(epoch <= 1 && epoch < WHISPER_EPOCHS);
+        }
+        let mut rooms = Rooms::default();
+        let mut whisper = |media_epoch| {
+            rooms.command(Command::Whisper {
+                session: "nobody".into(),
+                media_epoch,
+                to: vec!["t".into()],
+            })
+        };
+        assert!(whisper(1).is_err() && whisper(WHISPER_EPOCHS - 1).is_err());
+        assert!(whisper(WHISPER_EPOCHS).is_ok());
     }
 
     #[test]

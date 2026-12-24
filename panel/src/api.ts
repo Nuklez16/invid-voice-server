@@ -34,13 +34,15 @@ export interface Presence {
   deafened: boolean;
   serverMuted: boolean;
   admin: boolean;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
 }
 
 export interface Overview {
   server: { id: string; name: string; version: string };
   voice: { state: "stopped" | "starting" | "running" | "failed"; startedAt: number; lastError: string; enabled: boolean };
   tls: { mode: string; fingerprint: string; expiresAt: number; problem: string };
-  connect: { port: number; domain: string; addresses: string[] };
+  connect: { port: number; domain: string; /** As set under Settings; "" when not. */ publicIp: string; addresses: string[] };
   online: Presence[];
   counts: { members: number; admins: number; channels: number; bans: number };
   initialKey: string;
@@ -123,6 +125,26 @@ export interface Member {
   /** Devices connected now. */
   devices: number;
   timeoutUntil: number | null;
+  /** What they are called on this server; left out when it is their account name. */
+  nickname?: string;
+}
+
+/** An invite link's token and what it allows. `link.ts` builds the link. */
+export interface Invite {
+  token: string;
+  /** Id 0 is the panel. */
+  creator: { id: number; username: string };
+  /** The channel it leads to, or null for the server. */
+  channelId: string | null;
+  createdAt: number;
+  expiresAt: number | null;
+  maxUses: number | null;
+  uses: number;
+  revoked: boolean;
+  /** Why it doesn't work for now: its maker is banned, or may no longer make invites. */
+  paused?: "banned" | "permission";
+  /** Its short web links by the address they lead to, as `host:port`; left out when none was made. */
+  links?: Record<string, string>;
 }
 
 export interface Ban {
@@ -157,6 +179,8 @@ export interface Settings {
   certFile: string;
   keyFile: string;
   publicIp: string;
+  /** The website that makes short invite links; "" to make none. */
+  inviteSite: string;
   maxFileMb: number;
   filesQuotaMb: number;
   maxImageMb: number;
