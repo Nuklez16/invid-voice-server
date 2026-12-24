@@ -105,6 +105,10 @@ pub(super) fn settle(tx: &Transaction<'_>) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Whether account ?3 is on the server now. A new account only becomes a
+/// member as it registers its device, after its invite was used.
+const MEMBER: &str = "EXISTS (SELECT 1 FROM members WHERE id=?3 AND left_server_at IS NULL)";
+
 /// Those makers as `STANDS` takes them.
 fn makers(paused: &HashMap<i64, &'static str>) -> String {
     let named = paused.iter().map(|(maker, why)| (maker.to_string(), *why));
@@ -446,20 +450,21 @@ pub(super) fn apply(
 /// `invite.check` (may `userId` come in with `token`?) and `invite.use`,
 /// which asks again and counts it. An account that already used an invite
 /// may come back with it after its uses ran out, or a dropped connection
-/// would lock out whoever took the last one. Neither is let in while the
-/// invite is paused, and neither is told why.
+/// would lock out whoever took the last one. A member (feature
+/// `invite.member`) spends no use, so may send one that has none left. None
+/// of them is let in while the invite is paused, and none is told why.
 pub(super) fn internal(tx: &Transaction<'_>, op: &str, record: &Value) -> Result<Value, Refused> {
     let (token, user) = (record["token"].as_str(), record["userId"].as_i64());
     let dead = || ("invite_invalid", INVALID.to_owned());
-    let (maker, kept, channel): (i64, bool, Option<String>) = tx
+    let (maker, kept, channel, member): (i64, bool, Option<String>, bool) = tx
         .query_row(
             &format!(
-                "SELECT i.creator,i.kept,(SELECT id FROM channels WHERE id=i.channel_id) FROM invites i WHERE i.token=?2 AND ({LIVE}
+                "SELECT i.creator,i.kept,(SELECT id FROM channels WHERE id=i.channel_id),{MEMBER} FROM invites i WHERE i.token=?2 AND ({LIVE}
                 OR (i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?1)
-                    AND EXISTS (SELECT 1 FROM invite_uses u WHERE u.token=i.token AND u.user_id=?3)))"
+                    AND ({MEMBER} OR EXISTS (SELECT 1 FROM invite_uses u WHERE u.token=i.token AND u.user_id=?3))))"
             ),
             params![now(), token, user],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(failed)?
@@ -475,7 +480,7 @@ pub(super) fn internal(tx: &Transaction<'_>, op: &str, record: &Value) -> Result
                 params![token, user],
             )
             .map_err(failed)?;
-        if first > 0 {
+        if first > 0 && !member {
             tx.execute("UPDATE invites SET uses=uses+1 WHERE token=?1", [token])
                 .map_err(failed)?;
         }
@@ -927,6 +932,67 @@ mod tests {
         db.execute("UPDATE invites SET expires_at=?1", [now()])
             .unwrap();
         assert_eq!(step(&mut db, "invite.check", &invite, 20), refused);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_member_spends_no_use() {
+        let (dir, mut db) = server();
+        let gaming: String = db
+            .query_row("SELECT id FROM channels WHERE name='Gaming'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let invite = make(&mut db, 2, json!({"channelId":gaming,"maxUses":1})).unwrap();
+        let state = |db: &Connection| -> (i64, i64) {
+            db.query_row(
+                "SELECT uses,(SELECT count(*) FROM invite_uses) FROM invites",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let refused = Err(("invite_invalid", INVALID.to_owned()));
+        let leads = Ok(json!(gaming));
+        // Noted as someone who used it, but not counted.
+        for _ in 0..2 {
+            assert_eq!(step(&mut db, "invite.use", &invite, 3), leads);
+        }
+        assert_eq!(state(&db), (0, 1));
+        // An account that is new here counts, as does one that left.
+        db.execute("UPDATE members SET left_server_at=1 WHERE id=4", [])
+            .unwrap();
+        assert_eq!(step(&mut db, "invite.use", &invite, 4), leads);
+        assert_eq!(state(&db), (1, 2));
+        assert_eq!(step(&mut db, "invite.use", &invite, 20), refused);
+        // Used up, it still leads a member there, one who never sent it too.
+        for op in ["invite.check", "invite.use"] {
+            assert_eq!(step(&mut db, op, &invite, 5), leads, "{op}");
+        }
+        assert_eq!(state(&db), (1, 3));
+        // Not while it is paused, nor once it expired or was revoked.
+        for (sql, back) in [
+            (
+                DEMOTE,
+                "INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (2,'mods',0,'test');",
+            ),
+            (
+                "UPDATE invites SET expires_at=1;",
+                "UPDATE invites SET expires_at=NULL;",
+            ),
+            (
+                "UPDATE invites SET revoked_at=1;",
+                "UPDATE invites SET revoked_at=NULL;",
+            ),
+        ] {
+            db.execute_batch(sql).unwrap();
+            for op in ["invite.check", "invite.use"] {
+                assert_eq!(step(&mut db, op, &invite, 1), refused, "{op} {sql}");
+            }
+            db.execute_batch(back).unwrap();
+            assert_eq!(step(&mut db, "invite.check", &invite, 1), leads, "{back}");
+        }
+        assert_eq!(state(&db), (1, 3));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

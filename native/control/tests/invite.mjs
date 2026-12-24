@@ -112,7 +112,7 @@ try {
   const ana = await connect(1, "ana");
   const ben = await connect(2, "ben");
   const cy = await connect(3, "cy");
-  assert(ana.hello.features.includes("invite"));
+  assert(ana.hello.features.includes("invite") && ana.hello.features.includes("invite.member"));
   const make = async (fields = {}, client = ben) => {
     const reply = await client.ask({ op: "invite.create", ...fields });
     assert.equal(reply.ok, true, JSON.stringify(reply));
@@ -158,6 +158,18 @@ try {
   dead(await enter(25, { invite: invite.token, password: PASSWORD }));
   assert.equal((await enter(21, { invite: invite.token })).status, 200);
   assert.equal(await uses(invite), 2);
+
+  // A member spends nothing, so one that is used up still takes them to its channel.
+  const only = await make({ channelId: lobby.id, maxUses: 1 });
+  assert.equal((await enter(3, { invite: only.token })).inviteChannel, lobby.id);
+  assert.equal(await uses(only), 0);
+  assert.equal((await enter(26, { invite: only.token })).status, 200);
+  assert.equal(await uses(only), 1);
+  dead(await enter(25, { invite: only.token }));
+  assert.equal((await enter(2, { invite: only.token })).inviteChannel, lobby.id);
+  assert.equal(await uses(only), 1);
+  assert.equal((await ana.ask({ op: "invite.revoke", token: only.token })).ok, true);
+  dead(await enter(3, { invite: only.token }));
 
   // Never for someone banned; an unknown one is a dead one.
   denied(await enter(9, { invite: open.token }), 403, "banned");
@@ -270,7 +282,8 @@ try {
   const entries = audit.prepare("SELECT actor,action,detail FROM audit_log ORDER BY id").all().map(e => `${e.actor}|${e.action}|${e.detail}`);
   audit.close();
   assert.deepEqual(entries.filter(e => e.includes("invite")), ["ben|invite.create|Lobby, 24 h, up to 2 uses",
-    "ana|invite.create|the server, no end, any number of uses", "ana|invite.revoke|ben's invite, uses: 2",
+    "ana|invite.create|the server, no end, any number of uses", "ben|invite.create|Lobby, no end, up to 1 uses",
+    "ana|invite.revoke|ben's invite, uses: 1", "ana|invite.revoke|ben's invite, uses: 2",
     "ben|invite.create|the server, no end, up to 1 uses", "ben|invite.create|the server, no end, any number of uses",
     "ana|invite.create|the server, 1 h, up to 1 uses", "ana|invite.update|ana's invite: no end", "ana|invite.update|ana's invite: up to 2 uses",
     "ana|invite.revoke|ana's invite, uses: 2"]);

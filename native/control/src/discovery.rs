@@ -49,6 +49,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "member.nickname",
     "member.status",
     "invite",
+    "invite.member",
     "voice.record",
     "voice.priority",
     "voice.whisper",
