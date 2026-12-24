@@ -221,6 +221,10 @@ fn too_many(re: &Value) -> Value {
 
 const POKE_BURST: usize = 5;
 const POKE_WINDOW: Duration = Duration::from_secs(30);
+/// Changes to invites one person may ask for in a window: each is written
+/// down in the audit log, and may have the website told of it.
+const INVITE_BURST: usize = 10;
+const INVITE_WINDOW: Duration = Duration::from_secs(60);
 /// Recordings one person may start in a window: each start, and its stop, is
 /// an entry in the audit log.
 const RECORD_BURST: usize = 5;
@@ -297,6 +301,8 @@ struct Voice {
     texts: crate::texts::Texts,
     /// When each person last poked someone, to keep pokes from flooding.
     pokes: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change an invite.
+    invites: HashMap<u64, Vec<Instant>>,
     /// When each person last started a recording. By person and not by
     /// connection, or connecting again would start the count over.
     recordings: HashMap<u64, Vec<Instant>>,
@@ -1242,6 +1248,17 @@ impl Sessions {
                     json!({"re":re,"ok":false,"error":"slow_down","message":"You're poking too quickly.","retryAfter":wait}),
                 );
             }
+        }
+        if record["op"] == "invite.update" {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.invites.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, INVITE_BURST, INVITE_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing invites too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
         }
         // Each of these can send everyone a channel list, so one person
         // looping them would flood every connection.

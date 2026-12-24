@@ -104,8 +104,12 @@ fn ok(mut fields: Value) -> Reply {
     send(StatusCode::OK, &fields)
 }
 
+/// Whether `host` is this computer: `localhost`, or a loopback address, with
+/// or without the brackets an address in a URL has. Never by how a name
+/// begins: `127.0.0.1.example.org` can be anyone's.
 pub(crate) fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host == "::1" || host.starts_with("127.")
+    let bare = host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
+    host == "localhost" || (bare.unwrap_or(host).parse::<IpAddr>()).is_ok_and(|ip| ip.is_loopback())
 }
 
 /// This machine's addresses on its networks, for the operator to hand out.
@@ -656,6 +660,9 @@ impl Panel {
             }
             (&Method::PUT, "/settings") => {
                 let mut body = body;
+                if let Some(site) = body.get("inviteSite").and_then(Value::as_str) {
+                    self.links.check(site).await.map_err(no_link)?;
+                }
                 self.set_afk(&mut body).await?;
                 let (restart, settings, auto) = self
                     .with(move |db| {
@@ -1370,4 +1377,29 @@ pub(crate) fn listen(host: &str, port: u16) -> io::Result<TcpListener> {
     let listener = std::net::TcpListener::bind((address, port))?;
     listener.set_nonblocking(true)?;
     TcpListener::from_std(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_is_loopback() {
+        for host in ["localhost", "127.0.0.1", "127.8.9.1", "::1", "[::1]"] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in [
+            "",
+            "127.0.0.1.nip.io",
+            "127.example.org",
+            "127.",
+            "localhost.example.org",
+            "0.0.0.0",
+            "::",
+            "[2001:db8::1]",
+            "192.168.1.5",
+        ] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
 }

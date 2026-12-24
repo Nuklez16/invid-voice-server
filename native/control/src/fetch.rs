@@ -12,7 +12,10 @@ use rustls::{
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
@@ -24,6 +27,23 @@ const KEYS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// An unknown key id triggers a refetch, but not more often than this.
 const KEYS_RETRY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Put in a request's extensions, tells whether any of it may have been sent:
+/// until then a failure means the other side never saw it.
+#[derive(Clone, Default)]
+pub(crate) struct Sent(Arc<AtomicBool>);
+
+impl Sent {
+    fn mark(ask: &Request<Full<Bytes>>) {
+        if let Some(Self(sent)) = ask.extensions().get() {
+            sent.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn maybe(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 /// Sends one request to the address in its URI and returns the reply with
 /// its body still to read. `trusted` adds a certificate authority to the web's.
@@ -71,11 +91,13 @@ async fn open(
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
+        Sent::mark(&ask);
         sender.send_request(ask).await?
     } else {
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
         tokio::spawn(connection);
+        Sent::mark(&ask);
         sender.send_request(ask).await?
     };
     Ok(response)
