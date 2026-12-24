@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { guessAddress, inviteLink, isLocal } from "../panel/src/link.ts";
+import { guessAddress, inviteLink, isLocal, linkAddress } from "../panel/src/link.ts";
 
 const TOKEN = "AbCdEfGhIjKlMnOpQrSt-_";
 const FP = "AB".repeat(32).match(/../g)!.join(":");
@@ -19,6 +19,10 @@ test("the panel's invite link is the one the app makes", () => {
     assert.equal(inviteLink(bad, FP, TOKEN), null, bad);
   }
   assert.equal(inviteLink("voice.example.org", "", TOKEN), null);
+  // The server names the address of a short link this way.
+  assert.equal(linkAddress(" Voice.Example.org "), "voice.example.org:9987");
+  assert.equal(linkAddress("[2001:DB8::7]:9000"), "[2001:db8::7]:9000");
+  assert.equal(linkAddress("a_b"), null);
 });
 
 test("links use what is configured before what the panel was opened at", () => {

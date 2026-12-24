@@ -4,7 +4,7 @@ Works with Invid Desktop 1.10.0. Older desktop apps keep working as before and i
 
 - **Nicknames.** People can give themselves a name on this server, up to 32 characters. No permission is needed for your own, except that someone who is timed out can't change it. Changing or removing someone else's takes **Manage nicknames** and a higher role than theirs, and is recorded in **Logs**. The panel shows the nickname with the account name after it.
 - **Custom status.** People can show a short text, an emoji or both, and have it end at a time up to 7 days ahead. No permission is needed, but someone who is timed out can't set one.
-- **Invite links.** An `invid://` link lets someone in without the server password. It does not get anyone past a ban, the device limit or a full server. A link can lead to a channel, expire after between 1 hour and 30 days or never, and be limited to 1 to 1000 accounts. There is no web page for it. Links are made in the desktop app or in the panel. A link keeps working after the person who made it leaves the server or is removed as inactive. It stops while they are banned or may no longer create invites; if that changes back, the link works again, unless it was revoked or ended meanwhile. Someone who had already lost the permission does not get their links back by leaving. Links made in the panel belong to the panel, not to a person, so nobody's leaving or ban affects them. In the panel, **People**, **Invites** lists all of them with the link to copy, makes new ones, changes when one ends and how often it can be used, says why one is not working, and can revoke them. A new end counts from the moment of the change, and makes a link that had expired work again; a revoked link stays revoked. Check the address the panel puts in its links: the server can't know how it is reached from outside.
+- **Invite links.** A link lets someone in without the server password. It does not get anyone past a ban, the device limit or a full server. A link can lead to a channel, expire after between 1 hour and 30 days or never, and be limited to 1 to 1000 accounts. The link to share is short, such as `https://voice.invid.au/invite/hT7kQm4x`, and opens a page with a button that opens Invid Desktop. The longer `invid://` link behind it also works and leaves the website out. Links are made in the desktop app or in the panel. A link keeps working after the person who made it leaves the server or is removed as inactive. It stops while they are banned or may no longer create invites; if that changes back, the link works again, unless it was revoked or ended meanwhile. Someone who had already lost the permission does not get their links back by leaving. Links made in the panel belong to the panel, not to a person, so nobody's leaving or ban affects them. In the panel, **People**, **Invites** lists all of them, gives the short link of each with **Get link** and the other with **Direct link**, makes new ones, changes when one ends and how often it can be used, says why one is not working, and can revoke them. A new end counts from the moment of the change, and makes a link that had expired work again; a revoked link stays revoked. Check the address the panel puts in its links: the server can't know how it is reached from outside.
 - **Recording.** Someone with **Record** can record a voice channel from their app, and everyone in the channel is shown who is recording. Recording refuses to start while anyone else in the channel runs an app that can't show that notice, and stops if such a person joins. It is never allowed in the AFK channel. Starting and stopping are recorded in **Logs**, and one person can start 5 recordings a minute.
 - **Priority speaker.** Someone with **Priority speaker** can turn it on, and apps then turn everyone else in the channel down while that person speaks.
 - **Whisper.** Someone with **Whisper** can hold a key and talk only to chosen people, a role or a channel, up to 32 people at once, whatever voice channel they are in. People who are not in voice, are in the AFK channel, or run an app that can't receive whispers are not reached.
@@ -30,6 +30,7 @@ One existing permission does more than before: people with **Manage server** can
 - **Recording** is made by the recorder's own app. The server decides who may start it and tells everyone in the channel; it can't stop someone recording by other means.
 - **Whispers** are end-to-end encrypted, with the key wrapped for each person's device. A new key is made when the set of people reached changes, when the person whispering reconnects, and after 30 minutes. Between those changes the same key is used, so a whisper has no forward secrecy beyond that re-keying. The server sees who whispers to whom and when, but not what is said.
 - **Invite links** let in whoever holds them, while they last. Revoking one stops it from working; people it already let in stay. An account that has used an invite can keep using it after its uses run out, until it is revoked or expires, or its maker is banned or may no longer create invites. Someone who leaves while they may still create invites keeps their links working; if you don't trust them, revoke the links.
+- **Short invite links** give the Invid website your server's address, its certificate fingerprint and the invite, which it keeps while the link lasts. Someone who broke into the website could join as a guest with those invites until they end or are revoked. Use direct links if you don't want that; emptying **Website for short links** under **Settings** makes the panel use only those.
 
 ## Other changes
 
@@ -37,17 +38,18 @@ One existing permission does more than before: people with **Manage server** can
 
 ## Database and going back
 
-The database moves from schema 13 to schema 16 when the new server first starts:
+The database moves from schema 13 to schema 17 when the new server first starts:
 
 | Step | Change |
 | --- | --- |
 | 14 | New table `nicknames` |
 | 15 | New tables `invites` and `invite_uses` |
 | 16 | New column `kept` in `invites`: whether an invite goes on working without its maker |
+| 17 | New table `invite_links`: the short links the panel made |
 
 Existing tables and roles are not changed.
 
-Server 1.6.0 can't open a schema 16 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, put that copy back as the data folder, and install 1.6.0. Everything written since the update is lost, and automatic updates have to be switched off under **Settings**, **Updates**, or the server will update again.
+Server 1.6.0 can't open a schema 17 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, put that copy back as the data folder, and install 1.6.0. Everything written since the update is lost, and automatic updates have to be switched off under **Settings**, **Updates**, or the server will update again.
 
 ## Protocol additions
 
@@ -66,6 +68,7 @@ New error codes are `limit`, `invite_invalid` and `unsupported`. Requests, event
 
 ## Not yet checked
 
+- Short links have been tried with the development website, not with `voice.invid.au`, which has to be set up first. Until it is, the panel falls back to direct links.
 - Of the panel's new screens, only **People**, **Invites** was opened in a browser (headless Chromium).
 - The upgrade rehearsal from the old bridge data was not run for the new schema steps.
 - Whisper has not been tested with real microphone audio, under packet loss, or for performance with many targets.

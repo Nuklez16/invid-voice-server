@@ -143,6 +143,8 @@ export interface Invite {
   revoked: boolean;
   /** Why it doesn't work for now: its maker is banned, or may no longer make invites. */
   paused?: "banned" | "permission";
+  /** Its short web links by the address they lead to, as `host:port`; left out when none was made. */
+  links?: Record<string, string>;
 }
 
 export interface Ban {
@@ -177,6 +179,8 @@ export interface Settings {
   certFile: string;
   keyFile: string;
   publicIp: string;
+  /** The website that makes short invite links; "" to make none. */
+  inviteSite: string;
   maxFileMb: number;
   filesQuotaMb: number;
   maxImageMb: number;

@@ -586,6 +586,18 @@ export const SCHEMA = [
   // Invites that no longer depend on what their maker may do: the maker left
   // while they could make them, or the panel made them.
   `ALTER TABLE invites ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
+  // Short web links to invites (native server only).
+  `CREATE TABLE invite_links (
+     token TEXT NOT NULL REFERENCES invites(token) ON DELETE CASCADE,
+     site TEXT NOT NULL,
+     address TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     url TEXT NOT NULL,
+     secret TEXT,
+     ends INTEGER,
+     asked_at INTEGER NOT NULL,
+     PRIMARY KEY (token, site, address, fingerprint)
+   ) STRICT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

@@ -14,5 +14,6 @@
  "UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'watch.start')\n   WHERE id = 'everyone' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'watch.start');",
  "CREATE TABLE nicknames (\n     user_id INTEGER PRIMARY KEY,\n     name TEXT NOT NULL,\n     set_by INTEGER,\n     set_at INTEGER\n   ) STRICT;",
  "CREATE TABLE invites (\n     token TEXT PRIMARY KEY,\n     creator INTEGER NOT NULL,\n     channel_id TEXT,\n     created_at INTEGER NOT NULL,\n     expires_at INTEGER,\n     max_uses INTEGER,\n     uses INTEGER NOT NULL DEFAULT 0,\n     revoked_at INTEGER\n   ) STRICT;\n   CREATE TABLE invite_uses (\n     token TEXT NOT NULL REFERENCES invites(token) ON DELETE CASCADE,\n     user_id INTEGER NOT NULL,\n     PRIMARY KEY (token, user_id)\n   ) STRICT;",
- "ALTER TABLE invites ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;"
+ "ALTER TABLE invites ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;",
+ "CREATE TABLE invite_links (\n     token TEXT NOT NULL REFERENCES invites(token) ON DELETE CASCADE,\n     site TEXT NOT NULL,\n     address TEXT NOT NULL,\n     fingerprint TEXT NOT NULL,\n     url TEXT NOT NULL,\n     secret TEXT,\n     ends INTEGER,\n     asked_at INTEGER NOT NULL,\n     PRIMARY KEY (token, site, address, fingerprint)\n   ) STRICT;"
 ]

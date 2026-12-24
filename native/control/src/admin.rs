@@ -688,7 +688,9 @@ pub(super) fn apply(
             | "invite.create"
             | "invite.list"
             | "invite.update"
-            | "invite.revoke" => {}
+            | "invite.revoke"
+            | "invite.linked"
+            | "invite.unlinked" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
