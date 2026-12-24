@@ -660,6 +660,9 @@ impl Panel {
             }
             (&Method::PUT, "/settings") => {
                 let mut body = body;
+                if let Some(site) = body.get("inviteSite").and_then(Value::as_str) {
+                    self.links.check(site).await.map_err(no_link)?;
+                }
                 self.set_afk(&mut body).await?;
                 let (restart, settings, auto) = self
                     .with(move |db| {

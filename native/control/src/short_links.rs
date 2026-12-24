@@ -24,6 +24,10 @@ use std::{
 /// nobody opened (it does after 90 days).
 const REFRESH_MS: i64 = 30 * 24 * 3_600_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The waits before trying again to keep a new link, and to take one down.
+/// The secret that deletes it is given once, and only this holds it.
+const KEEP: [u64; 4] = [0, 100, 400, 1500];
+const DISCARD: [u64; 2] = [0, 500];
 /// How often revoked and changed invites are looked for, and the longest
 /// wait after the site could not be reached.
 const TIDY: Duration = Duration::from_secs(60);
@@ -32,8 +36,8 @@ const TIDY_MAX: Duration = Duration::from_secs(3600);
 /// Why there is no link: what to tell the operator.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refused {
-    /// The address or the invite can't have one.
-    Invalid(&'static str),
+    /// The address, the invite or the site can't have one.
+    Invalid(String),
     /// The site can't be used now, or at all.
     Unavailable(String),
     Broken(String),
@@ -43,22 +47,41 @@ fn broken(problem: impl std::fmt::Display) -> Refused {
     Refused::Broken(problem.to_string())
 }
 
-/// `inviteSite` as it is kept: an https origin, or "" to make no short
-/// links. Plain http is taken only for this computer, for development.
+/// `inviteSite` as it is kept: an https origin written the one way a site
+/// writes its own, or "" to make no short links. Plain http is taken only for
+/// this computer, for development.
 pub(crate) fn site(text: &str) -> Option<String> {
     let text = text.trim().trim_end_matches('/').to_ascii_lowercase();
     if text.is_empty() {
         return Some(text);
     }
     let uri: hyper::Uri = text.parse().ok()?;
-    let host = uri.host()?;
-    let known = match uri.scheme_str()? {
-        "https" => true,
-        "http" => crate::panel::is_loopback(host),
-        _ => false,
+    let (scheme, host, given) = (uri.scheme_str()?, uri.host()?, uri.authority()?.as_str());
+    let usual = match scheme {
+        "https" => 443,
+        "http" if crate::panel::is_loopback(host) => 80,
+        _ => return None,
     };
-    let origin = format!("{}://{}", uri.scheme_str()?, uri.authority()?);
-    (known && origin == text && !text.contains('@') && text.len() <= 200).then_some(text)
+    // Nothing but a scheme, a host and a port.
+    if given.contains('@') || text != format!("{scheme}://{given}") || text.len() > 200 {
+        return None;
+    }
+    let port = match given.strip_prefix(host)? {
+        "" => usual,
+        port => port.strip_prefix(':')?.parse::<u16>().ok()?,
+    };
+    let host = match host.strip_prefix('[') {
+        Some(ip) => {
+            let ip: std::net::Ipv6Addr = ip.strip_suffix(']')?.parse().ok()?;
+            format!("[{ip}]")
+        }
+        None => host.to_owned(),
+    };
+    match port {
+        0 => None,
+        port if port == usual => Some(format!("{scheme}://{host}")),
+        port => Some(format!("{scheme}://{host}:{port}")),
+    }
 }
 
 /// `host[:port]` as links have it, by the desktop app's rules
@@ -91,15 +114,105 @@ fn address(text: &str) -> Option<String> {
 /// The code of a link `site` gave, if it is that site's own invite page.
 fn code<'a>(site: &str, url: &'a str) -> Option<&'a str> {
     let code = url.strip_prefix(site)?.strip_prefix("/invite/")?;
-    let word = (4..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
-    word.then_some(code)
+    code_like(code).then_some(code)
+}
+
+fn code_like(code: &str) -> bool {
+    (4..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Why the link in a reply can't be handed out. Links are taken only at the
+/// very origin that was entered: whoever opens one trusts that name, and
+/// which other names belong to the same people can't be told from here.
+fn elsewhere(site: &str, reply: &Value) -> String {
+    let origin = reply["url"].as_str().and_then(|url| {
+        let uri: hyper::Uri = url.parse().ok()?;
+        self::site(&format!("{}://{}", uri.scheme_str()?, uri.authority()?))
+    });
+    match origin.filter(|origin| origin != site) {
+        Some(origin) => format!(
+            "{} makes its links at {origin}. Enter that as the website for short links under Settings.",
+            name(site)
+        ),
+        None => format!(
+            "{} answered with something that is not one of its invite links.",
+            name(site)
+        ),
+    }
+}
+
+/// Takes a link down at its site. One that is gone already is as good.
+async fn take_down(site: &str, code: &str, secret: &str) -> Result<(), Refused> {
+    let ask = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("{site}/api/voice/invites/{code}"))
+        .header("Authorization", format!("Bearer {secret}"))
+        .body(Full::default())
+        .map_err(broken)?;
+    match send(site, ask).await? {
+        (200..=299 | 404 | 410, _) => Ok(()),
+        (status, _) => Err(Refused::Unavailable(format!(
+            "{} did not take a link down (HTTP {status}).",
+            name(site)
+        ))),
+    }
+}
+
+/// Takes down a link just made that won't be handed out, while its secret is
+/// at hand. Does nothing if the reply made none.
+async fn discard(site: &str, reply: &Value) {
+    let Some(secret) = reply["secret"].as_str() else {
+        return;
+    };
+    let last = || reply["url"].as_str().and_then(|url| url.rsplit('/').next());
+    let code = (reply["code"].as_str().filter(|code| code_like(code)))
+        .or_else(|| last().filter(|code| code_like(code)));
+    let mut why = "its reply has no code.".to_owned();
+    for wait in DISCARD {
+        let Some(code) = code else { break };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        match take_down(site, code, secret).await {
+            Ok(()) => return,
+            Err(
+                Refused::Invalid(problem)
+                | Refused::Unavailable(problem)
+                | Refused::Broken(problem),
+            ) => {
+                why = problem;
+            }
+        }
+    }
+    log::warn(
+        "invites",
+        format!(
+            "A short link that was made but not used could not be taken down, and stays at {} until it ends: {why}",
+            name(site)
+        ),
+    );
+}
+
+/// Asks a site for the link of an invite.
+async fn post(site: &str, body: &Value) -> Result<(u16, Value), Refused> {
+    let ask = Request::post(format!("{site}/api/voice/invites"))
+        .header("Content-Type", "application/json")
+        .body(Full::from(body.to_string()))
+        .map_err(broken)?;
+    send(site, ask).await
+}
+
+/// Where what is kept of links is written.
+enum Keeper {
+    Service(Arc<Sessions>),
+    /// Straight into the test's database, after this many refusals.
+    #[cfg(test)]
+    Test(Arc<Mutex<Connection>>, std::sync::atomic::AtomicUsize),
 }
 
 pub(crate) struct ShortLinks {
     /// Only read here. What it writes goes through the service, which takes
     /// anyone else's write for another program's.
     db: Arc<Mutex<Connection>>,
-    sessions: Arc<Sessions>,
+    keeper: Keeper,
     certificate: Arc<RwLock<Certificate>>,
     /// One request to the site at a time.
     one: tokio::sync::Mutex<()>,
@@ -113,9 +226,17 @@ impl ShortLinks {
         sessions: Arc<Sessions>,
         certificate: Arc<RwLock<Certificate>>,
     ) -> Self {
+        Self::kept_by(Keeper::Service(sessions), db, certificate)
+    }
+
+    fn kept_by(
+        keeper: Keeper,
+        db: Arc<Mutex<Connection>>,
+        certificate: Arc<RwLock<Certificate>>,
+    ) -> Self {
         Self {
             db,
-            sessions,
+            keeper,
             certificate,
             one: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
@@ -141,8 +262,44 @@ impl ShortLinks {
     }
 
     async fn save(&self, record: Value) -> Result<(), Refused> {
-        let done = self.sessions.panel(record).await;
-        done.map(|_| ()).map_err(|(_, why, _)| Refused::Broken(why))
+        let done = match &self.keeper {
+            Keeper::Service(sessions) => sessions.panel(record).await.map(|_| ()),
+            #[cfg(test)]
+            Keeper::Test(db, refusals) => tests::keep(db, refusals, record),
+        };
+        done.map_err(|(_, why, _)| Refused::Broken(why))
+    }
+
+    /// Whether `given`, about to be saved as `inviteSite`, gives out links
+    /// this server can use: asks it for one that leads nowhere, and takes
+    /// that down again. A site that can't be asked now is taken as it is;
+    /// making a link says what is wrong then.
+    pub async fn check(&self, given: &str) -> Result<(), Refused> {
+        // What is no origin at all is refused where it is saved.
+        let Some(site) = site(given).filter(|site| !site.is_empty()) else {
+            return Ok(());
+        };
+        if site == self.site().await? {
+            return Ok(());
+        }
+        let token = store::token(16).map_err(broken)?;
+        let body = json!({"address":"check.invalid:9987","fingerprint":"0".repeat(64),
+            "token":token,"expiresAt":now() + 3_600_000});
+        let _one = self.one.lock().await;
+        let Ok((status, reply)) = post(&site, &body).await else {
+            return Ok(());
+        };
+        discard(&site, &reply).await;
+        let url = reply["url"].as_str().and_then(|url| code(&site, url));
+        match status {
+            200 | 201 if url.is_some() => Ok(()),
+            200 | 201 => Err(Refused::Invalid(elsewhere(&site, &reply))),
+            429 | 500.. => Ok(()),
+            _ => Err(Refused::Invalid(format!(
+                "{} does not make short invite links (HTTP {status}).",
+                name(&site)
+            ))),
+        }
     }
 
     async fn site(&self) -> Result<String, Refused> {
@@ -178,10 +335,19 @@ impl ShortLinks {
     }
 
     /// The short link of a live invite at `typed`, made if there is none yet.
-    pub async fn make(&self, token: &str, typed: &str) -> Result<String, Refused> {
-        let address = address(typed).ok_or(Refused::Invalid(
-            "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987.",
+    /// Goes on to the end if whoever asked hangs up, or a link just made and
+    /// its secret would be lost.
+    pub async fn make(self: &Arc<Self>, token: &str, typed: &str) -> Result<String, Refused> {
+        let address = address(typed).ok_or_else(|| Refused::Invalid(
+            "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987.".into(),
         ))?;
+        let (links, token) = (self.clone(), token.to_owned());
+        tokio::spawn(async move { links.find(&token, address).await })
+            .await
+            .map_err(broken)?
+    }
+
+    async fn find(&self, token: &str, address: String) -> Result<String, Refused> {
         let _one = self.one.lock().await;
         let site = self.site().await?;
         if site.is_empty() {
@@ -210,7 +376,7 @@ impl ShortLinks {
             })
             .await?;
         match found {
-            None => Err(Refused::Invalid("That invite no longer works.")),
+            None => Err(Refused::Invalid("That invite no longer works.".into())),
             Some((_, Some(url))) => Ok(url),
             Some((ends, None)) => self.ask(token, &site, &address, &fingerprint, ends).await,
         }
@@ -230,37 +396,32 @@ impl ShortLinks {
         if let Some(ends) = ends {
             body["expiresAt"] = ends.into();
         }
-        let ask = Request::post(format!("{site}/api/voice/invites"))
-            .header("Content-Type", "application/json")
-            .body(Full::from(body.to_string()))
-            .map_err(broken)?;
-        let (status, reply) = send(site, ask).await?;
-        let url = reply["url"]
-            .as_str()
-            .filter(|url| code(site, url).is_some());
-        let url = match (status, url) {
-            (200 | 201, Some(url)) => url.to_owned(),
-            (429, _) => {
-                return Err(Refused::Unavailable(format!(
-                    "{} takes no more links from this server for now. Try again in an hour.",
-                    name(site)
-                )));
+        let (status, reply) = post(site, &body).await?;
+        let url = reply["url"].as_str();
+        let problem = match (status, url.filter(|url| code(site, url).is_some())) {
+            (200 | 201, Some(url)) => {
+                // The secret comes only with a new link. An invite forgotten
+                // meanwhile takes no row, and its link ends by itself.
+                let record = json!({"op":"invite.linked","token":token,"site":site,
+                    "address":address,"fingerprint":fingerprint,"url":url,
+                    "secret":reply["secret"].as_str(),"ends":ends});
+                for wait in KEEP {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    if self.save(record.clone()).await.is_ok() {
+                        return Ok(url.to_owned());
+                    }
+                }
+                "The server could not save the short link, so it is not used. Try again.".into()
             }
-            _ => {
-                return Err(Refused::Unavailable(format!(
-                    "{} did not make a link (HTTP {status}).",
-                    name(site)
-                )));
-            }
+            (200 | 201, None) => elsewhere(site, &reply),
+            (429, _) => format!(
+                "{} takes no more links from this server for now. Try again in an hour.",
+                name(site)
+            ),
+            _ => format!("{} did not make a link (HTTP {status}).", name(site)),
         };
-        // The secret comes only with a new link. An invite forgotten
-        // meanwhile takes no row, and its link ends by itself.
-        self.save(
-            json!({"op":"invite.linked","token":token,"site":site,"address":address,
-            "fingerprint":fingerprint,"url":url,"secret":reply["secret"].as_str(),"ends":ends}),
-        )
-        .await?;
-        Ok(url)
+        discard(site, &reply).await;
+        Err(Refused::Unavailable(problem))
     }
 
     /// Takes down the links of revoked invites, and tells the site of those
@@ -282,17 +443,7 @@ impl ShortLinks {
             // Without the secret someone else made the link first, usually
             // the desktop app, which deletes it itself.
             if let (Some(secret), Some(code)) = (secret, code(&site, &url)) {
-                let ask = Request::builder()
-                    .method(Method::DELETE)
-                    .uri(format!("{site}/api/voice/invites/{code}"))
-                    .header("Authorization", format!("Bearer {secret}"))
-                    .body(Full::default())
-                    .map_err(broken)?;
-                let (status, _) = send(&site, ask).await?;
-                // Any other refusal (404: it is gone already) would not change by asking again.
-                if status == 429 || status >= 500 {
-                    return Err(Refused::Unavailable(format!("HTTP {status}")));
-                }
+                take_down(&site, code, &secret).await?;
             }
             self.save(json!({"op":"invite.unlinked","row":row})).await?;
         }
@@ -336,8 +487,9 @@ impl ShortLinks {
                 Err(problem) => {
                     if wait == every {
                         let why = match problem {
-                            Refused::Invalid(why) => why.to_owned(),
-                            Refused::Unavailable(why) | Refused::Broken(why) => why,
+                            Refused::Invalid(why)
+                            | Refused::Unavailable(why)
+                            | Refused::Broken(why) => why,
                         };
                         log::warn(
                             "invites",
@@ -373,12 +525,326 @@ async fn send(site: &str, ask: Request<Full<Bytes>>) -> Result<(u16, Value), Ref
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    /// `Keeper::Test`: what the service does with a record from the panel.
+    pub(super) fn keep(
+        db: &Mutex<Connection>,
+        refusals: &AtomicUsize,
+        record: Value,
+    ) -> Result<(), crate::transfer::Refusal> {
+        let less = |left: usize| left.checked_sub(1);
+        if (refusals.try_update(Ordering::SeqCst, Ordering::SeqCst, less)).is_ok() {
+            return Err(("busy", "The server is busy. Try again.".into(), Map::new()));
+        }
+        let request = crate::admin::Request {
+            actor: 0,
+            actor_name: "panel".into(),
+            panel: true,
+            record,
+            online: Vec::new(),
+            device: String::new(),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: Default::default(),
+        };
+        let mut db = db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        crate::admin::apply(&tx, &mut Default::default(), &request).unwrap();
+        tx.commit().unwrap();
+        Ok(())
+    }
+
+    type Asked = (String, String, String, Value);
+    /// What the stand-in answers to a request (method, path, authorization, body).
+    type Answer = Box<dyn Fn(&Asked) -> (u16, Value) + Send>;
+
+    /// A stand-in for the website, and the short links of a server using it.
+    struct Stand {
+        links: Arc<ShortLinks>,
+        db: Arc<Mutex<Connection>>,
+        dir: PathBuf,
+        origin: String,
+        asked: Arc<Mutex<Vec<Asked>>>,
+        answer: Arc<Mutex<Answer>>,
+    }
+
+    impl Drop for Stand {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Stand {
+        async fn new(refusals: usize) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
+            let answer: Arc<Mutex<Answer>> = Arc::new(Mutex::new(Box::new(|_| (500, Value::Null))));
+            let (seen, say) = (asked.clone(), answer.clone());
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (seen, say) = (seen.clone(), say.clone());
+                    let service =
+                        hyper::service::service_fn(move |ask: Request<hyper::body::Incoming>| {
+                            let (seen, say) = (seen.clone(), say.clone());
+                            async move {
+                                use http_body_util::BodyExt;
+                                let auth = ask.headers().get("Authorization");
+                                let auth =
+                                    auth.map_or("", |auth| auth.to_str().unwrap()).to_owned();
+                                let (method, path) =
+                                    (ask.method().to_string(), ask.uri().path().to_owned());
+                                let body = ask.into_body().collect().await.unwrap().to_bytes();
+                                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                                let asked = (method, path, auth, body);
+                                let (status, body) = say.lock().unwrap()(&asked);
+                                seen.lock().unwrap().push(asked);
+                                let mut reply =
+                                    hyper::Response::new(Full::new(Bytes::from(body.to_string())));
+                                *reply.status_mut() = status.try_into().unwrap();
+                                Ok::<_, std::convert::Infallible>(reply)
+                            }
+                        });
+                    tokio::spawn(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                    );
+                }
+            });
+            let (dir, db) = crate::admin::tests::server();
+            db.execute(
+                "INSERT INTO settings (key,value) VALUES ('inviteSite',?1)
+                ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                [&origin],
+            )
+            .unwrap();
+            let db = Arc::new(Mutex::new(db));
+            let certificate = Certificate {
+                cert: String::new(),
+                key: String::new(),
+                fingerprint: "AA:BB".into(),
+                mode: "self-signed",
+                expires_at: 0,
+                problem: String::new(),
+            };
+            let links = Arc::new(ShortLinks::kept_by(
+                Keeper::Test(db.clone(), AtomicUsize::new(refusals)),
+                db.clone(),
+                Arc::new(RwLock::new(certificate)),
+            ));
+            Self {
+                links,
+                db,
+                dir,
+                origin,
+                asked,
+                answer,
+            }
+        }
+
+        fn answers(&self, answer: impl Fn(&Asked) -> (u16, Value) + Send + 'static) {
+            *self.answer.lock().unwrap() = Box::new(answer);
+        }
+
+        /// Makes links as the website does, at `origin`, each with the code of its token.
+        fn works_at(&self, origin: &str) {
+            let origin = origin.to_owned();
+            self.answers(move |(method, _, _, body)| match method.as_str() {
+                "POST" => {
+                    let code = format!(
+                        "code{}",
+                        body["token"].as_str().unwrap().replace(['-', '_'], "")
+                    );
+                    let url = format!("{origin}/invite/{code}");
+                    (
+                        201,
+                        json!({"success":true,"code":code,"url":url,"secret":"s1"}),
+                    )
+                }
+                _ => (200, json!({"success":true,"deleted":true})),
+            });
+        }
+
+        fn sql(&self, sql: &str) {
+            self.db.lock().unwrap().execute_batch(sql).unwrap();
+        }
+
+        /// An invite, ending `ends` ms from now or never.
+        fn invite(&self, token: &str, ends: Option<i64>) {
+            self.db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO invites (token,creator,created_at,expires_at) VALUES (?1,2,0,?2)",
+                    params![token, ends.map(|ms| now() + ms)],
+                )
+                .unwrap();
+        }
+
+        fn rows(&self) -> i64 {
+            let db = self.db.lock().unwrap();
+            db.query_row("SELECT count(*) FROM invite_links", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// The method and path of each request since this was last asked.
+        fn seen(&self) -> Vec<String> {
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked
+                .into_iter()
+                .map(|(method, path, auth, body)| {
+                    let token = body["token"].as_str().unwrap_or("").to_owned();
+                    format!(
+                        "{method} {}{auth}{token}",
+                        path.trim_start_matches("/api/voice/invites")
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_that_cannot_be_handed_out_is_taken_down() {
+        let site = Stand::new(0).await;
+        site.invite("tokena", None);
+        site.works_at("https://voice.invid.au");
+        let here = name(&site.origin).to_owned();
+        let moved = format!(
+            "{here} makes its links at https://voice.invid.au. Enter that as the website for short links under Settings."
+        );
+        let refused = site.links.make("tokena", "den.example").await;
+        assert_eq!(refused, Err(Refused::Unavailable(moved)));
+        let gone = ["POST tokena", "DELETE /codetokenaBearer s1"];
+        assert_eq!(site.seen(), gone);
+        assert_eq!(site.rows(), 0);
+        // Without a code in the reply, its address has it.
+        for (url, why) in [
+            (
+                json!("https://voice.invid.au/invite/codetokena"),
+                "makes its links at https://voice.invid.au. Enter that as the website for short links under Settings.",
+            ),
+            (
+                json!(format!("{}/x/codetokena", site.origin)),
+                "answered with something that is not one of its invite links.",
+            ),
+        ] {
+            site.answers(move |_| (201, json!({"url":url,"secret":"s1"})));
+            let refused = site.links.make("tokena", "den.example").await;
+            assert_eq!(refused, Err(Refused::Unavailable(format!("{here} {why}"))));
+            assert_eq!(site.seen(), gone);
+        }
+        // Taking it down is tried once more.
+        site.answers(|_| (503, json!({"code":"codetokena","secret":"s1"})));
+        assert!(site.links.make("tokena", "den.example").await.is_err());
+        assert_eq!(site.seen(), [gone[0], gone[1], gone[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_new_link_is_saved_or_taken_down() {
+        // Saving fails twice and then works.
+        let site = Stand::new(2).await;
+        site.invite("tokena", None);
+        site.works_at(&site.origin);
+        let url = format!("{}/invite/codetokena", site.origin);
+        assert_eq!(site.links.make("tokena", "den.example").await, Ok(url));
+        assert_eq!(
+            (site.seen(), site.rows()),
+            (vec!["POST tokena".to_owned()], 1)
+        );
+        // It never works.
+        let site = Stand::new(usize::MAX).await;
+        site.invite("tokena", None);
+        site.works_at(&site.origin);
+        let why = "The server could not save the short link, so it is not used. Try again.";
+        let refused = site.links.make("tokena", "den.example").await;
+        assert_eq!(refused, Err(Refused::Unavailable(why.into())));
+        assert_eq!(site.seen(), ["POST tokena", "DELETE /codetokenaBearer s1"]);
+        assert_eq!(site.rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_kept_though_whoever_asked_hung_up() {
+        let site = Stand::new(1).await;
+        site.invite("tokena", None);
+        site.works_at(&site.origin);
+        let asking = site.links.make("tokena", "den.example");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), asking)
+                .await
+                .is_err()
+        );
+        for _ in 0..100 {
+            if site.rows() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            (site.seen(), site.rows()),
+            (vec!["POST tokena".to_owned()], 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_is_tried_before_it_is_saved() {
+        let site = Stand::new(0).await;
+        let (origin, here) = (site.origin.clone(), name(&site.origin).to_owned());
+        // The one in use, none, and no origin at all are not asked.
+        for given in [origin.as_str(), "", "http://voice.invid.au"] {
+            assert_eq!(site.links.check(given).await, Ok(()));
+        }
+        assert_eq!(site.seen(), [""; 0]);
+        site.sql("UPDATE settings SET value='' WHERE key='inviteSite'");
+        site.works_at(&origin);
+        assert_eq!(site.links.check(&format!("{origin}/")).await, Ok(()));
+        let asked = site.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            (asked[0].0.as_str(), &asked[0].3["address"]),
+            ("POST", &json!("check.invalid:9987"))
+        );
+        assert_eq!(
+            (asked[1].0.as_str(), asked[1].2.as_str()),
+            ("DELETE", "Bearer s1")
+        );
+        assert_eq!(site.rows(), 0);
+        site.works_at("https://voice.invid.au");
+        assert_eq!(
+            site.links.check(&origin).await,
+            Err(Refused::Invalid(format!(
+                "{here} makes its links at https://voice.invid.au. Enter that as the website for short links under Settings."
+            )))
+        );
+        site.answers(|_| (404, Value::Null));
+        assert_eq!(
+            site.links.check(&origin).await,
+            Err(Refused::Invalid(format!(
+                "{here} does not make short invite links (HTTP 404)."
+            )))
+        );
+        // One that can't say now is taken.
+        for status in [429, 503] {
+            site.answers(move |_| (status, Value::Null));
+            assert_eq!(site.links.check(&origin).await, Ok(()));
+        }
+        assert_eq!(site.links.check("http://127.0.0.1:1").await, Ok(()));
+    }
 
     #[test]
     fn the_site_is_an_https_origin_or_nothing() {
         for (given, kept) in [
             (" https://Voice.Invid.au/ ", "https://voice.invid.au"),
+            ("https://voice.invid.au:443", "https://voice.invid.au"),
             ("https://dev.invid.au:8443", "https://dev.invid.au:8443"),
+            ("http://127.0.0.1:80/", "http://127.0.0.1"),
+            ("http://127.0.0.1:443", "http://127.0.0.1:443"),
+            ("https://[2001:DB8:0::7]:443", "https://[2001:db8::7]"),
             ("http://127.0.0.1:3000", "http://127.0.0.1:3000"),
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("http://localhost:3000", "http://localhost:3000"),
@@ -398,6 +864,9 @@ mod tests {
             "https://me@voice.invid.au",
             "ftp://voice.invid.au",
             "https://",
+            "https://voice.invid.au:",
+            "https://voice.invid.au:0",
+            "https://voice.invid.au:65536",
         ] {
             assert_eq!(site(bad), None, "{bad}");
         }
