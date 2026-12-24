@@ -245,6 +245,14 @@ try {
   assert.equal((await enter(29, { invite: short.token })).status, 200);
   assert.equal((await ana.ask({ op: "invite.revoke", token: short.token })).ok, true);
   assert.equal((await ana.ask({ op: "invite.update", token: short.token, hours: 1 })).error, "invalid");
+  // Ten changes a minute, by person: one refused counts, as it was asked.
+  for (let n = 0; n < 9; n++) assert.equal((await bens.ask({ op: "invite.update", token: short.token, hours: 1 })).error, "forbidden");
+  const slow = await bens.ask({ op: "invite.update", token: theirs.token, hours: null });
+  assert.deepEqual([slow.error, slow.message], ["slow_down", "You're changing invites too quickly."]);
+  assert(slow.retryAfter > 0 && slow.retryAfter <= 60_000, JSON.stringify(slow));
+  // Another connection is the same person; others are not held to it.
+  assert.equal((await (await connect(2, "ben")).ask({ op: "invite.update", token: theirs.token, hours: null })).error, "slow_down");
+  assert.equal((await ana.ask({ op: "invite.update", token: short.token, hours: 1 })).error, "invalid");
   console.log("Invites of someone banned, demoted or gone, and changing them, passed");
 
   // A full server stays full, and refusing someone spends no use.
