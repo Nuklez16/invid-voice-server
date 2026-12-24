@@ -16,8 +16,9 @@ use hyper::{Method, Request, body::Bytes};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A link is asked for again after this long, or the site would forget one
@@ -28,10 +29,21 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// The secret that deletes it is given once, and only this holds it.
 const KEEP: [u64; 4] = [0, 100, 400, 1500];
 const DISCARD: [u64; 2] = [0, 500];
-/// How often revoked and changed invites are looked for, and the longest
-/// wait after the site could not be reached.
+/// How often revoked and changed invites are looked for: also the first wait
+/// after something failed, which doubles each time up to the longest.
 const TIDY: Duration = Duration::from_secs(60);
 const TIDY_MAX: Duration = Duration::from_secs(3600);
+/// The site is told of a later end once an hour for each link, or when the
+/// end it knows is this near. Until then its link works as it is.
+const AGAIN_MS: i64 = 3_600_000;
+const NEAR_MS: i64 = AGAIN_MS / 2;
+/// A link that outlasts its invite is taken down this long after the invite
+/// ended, as the site does with a link that ended itself.
+const OUTLASTS_MS: i64 = 24 * 3_600_000;
+/// Links asked for in an hour without anyone asking in the panel. The site
+/// takes 120 from one address; the rest is for the panel.
+const UPKEEP: usize = 60;
+const HOUR: Duration = Duration::from_secs(3600);
 
 /// Why there is no link: what to tell the operator.
 #[derive(Debug, PartialEq)]
@@ -43,8 +55,95 @@ pub(crate) enum Refused {
     Broken(String),
 }
 
+impl Refused {
+    fn text(self) -> String {
+        let (Self::Invalid(why) | Self::Unavailable(why) | Self::Broken(why)) = self;
+        why
+    }
+}
+
 fn broken(problem: impl std::fmt::Display) -> Refused {
     Refused::Broken(problem.to_string())
+}
+
+/// What else would fail like a request that did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reach {
+    /// This link only.
+    Link,
+    /// Every request of its method: the site counts them (HTTP 429).
+    Method,
+    /// Everything asked of the site: it can't be reached.
+    Site,
+}
+
+struct Trouble(Reach, Refused);
+
+fn reach(status: u16) -> Reach {
+    match status {
+        429 => Reach::Method,
+        _ => Reach::Link,
+    }
+}
+
+impl From<Refused> for Trouble {
+    fn from(refused: Refused) -> Self {
+        Self(Reach::Link, refused)
+    }
+}
+
+/// What is left alone for a while after it failed, by link, method or site.
+/// In memory: a restart tries everything again at once.
+#[derive(Default)]
+struct Waits(HashMap<String, (u32, Instant)>);
+
+impl Waits {
+    fn failures(&self, key: &str) -> u32 {
+        self.0.get(key).map_or(0, |(failures, _)| *failures)
+    }
+
+    fn waiting(&self, keys: &[String], now: Instant) -> bool {
+        (keys.iter()).any(|key| self.0.get(key).is_some_and(|(_, until)| *until > now))
+    }
+
+    /// Returns whether it is the first failure in a row.
+    fn failed(&mut self, key: &str, first: Duration, now: Instant) -> bool {
+        let failures = self.failures(key) + 1;
+        let wait = first.saturating_mul(1 << (failures - 1).min(16));
+        self.0
+            .insert(key.to_owned(), (failures, now + wait.min(TIDY_MAX)));
+        failures == 1
+    }
+}
+
+/// A link that needs something of its site.
+struct Due {
+    row: i64,
+    site: String,
+    ends: Option<i64>,
+    what: What,
+}
+
+enum What {
+    /// To be taken down there and forgotten here.
+    Drop { url: String, secret: Option<String> },
+    /// To be asked for again, to last until `ends`.
+    Ask { token: String, address: String },
+}
+
+impl Due {
+    /// What its failures are counted under: the link, the method, the site.
+    fn keys(&self) -> [String; 3] {
+        let method = match self.what {
+            What::Drop { .. } => "DELETE",
+            What::Ask { .. } => "POST",
+        };
+        [
+            format!("link {}", self.row),
+            format!("{method} {}", self.site),
+            self.site.clone(),
+        ]
+    }
 }
 
 /// `inviteSite` as it is kept: an https origin written the one way a site
@@ -142,7 +241,7 @@ fn elsewhere(site: &str, reply: &Value) -> String {
 }
 
 /// Takes a link down at its site. One that is gone already is as good.
-async fn take_down(site: &str, code: &str, secret: &str) -> Result<(), Refused> {
+async fn take_down(site: &str, code: &str, secret: &str) -> Result<(), Trouble> {
     let ask = Request::builder()
         .method(Method::DELETE)
         .uri(format!("{site}/api/voice/invites/{code}"))
@@ -151,10 +250,13 @@ async fn take_down(site: &str, code: &str, secret: &str) -> Result<(), Refused> 
         .map_err(broken)?;
     match send(site, ask).await? {
         (200..=299 | 404 | 410, _) => Ok(()),
-        (status, _) => Err(Refused::Unavailable(format!(
-            "{} did not take a link down (HTTP {status}).",
-            name(site)
-        ))),
+        (status, _) => Err(Trouble(
+            reach(status),
+            Refused::Unavailable(format!(
+                "{} did not take a link down (HTTP {status}).",
+                name(site)
+            )),
+        )),
     }
 }
 
@@ -173,13 +275,7 @@ async fn discard(site: &str, reply: &Value) {
         tokio::time::sleep(Duration::from_millis(wait)).await;
         match take_down(site, code, secret).await {
             Ok(()) => return,
-            Err(
-                Refused::Invalid(problem)
-                | Refused::Unavailable(problem)
-                | Refused::Broken(problem),
-            ) => {
-                why = problem;
-            }
+            Err(Trouble(_, problem)) => why = problem.text(),
         }
     }
     log::warn(
@@ -192,7 +288,7 @@ async fn discard(site: &str, reply: &Value) {
 }
 
 /// Asks a site for the link of an invite.
-async fn post(site: &str, body: &Value) -> Result<(u16, Value), Refused> {
+async fn post(site: &str, body: &Value) -> Result<(u16, Value), Trouble> {
     let ask = Request::post(format!("{site}/api/voice/invites"))
         .header("Content-Type", "application/json")
         .body(Full::from(body.to_string()))
@@ -216,6 +312,9 @@ pub(crate) struct ShortLinks {
     certificate: Arc<RwLock<Certificate>>,
     /// One request to the site at a time.
     one: tokio::sync::Mutex<()>,
+    waits: Mutex<Waits>,
+    /// When links were asked for without anyone asking in the panel.
+    upkeep: Mutex<Vec<Instant>>,
     /// Told when an invite was changed or revoked in the panel.
     pub changed: tokio::sync::Notify,
 }
@@ -239,6 +338,8 @@ impl ShortLinks {
             keeper,
             certificate,
             one: tokio::sync::Mutex::new(()),
+            waits: Mutex::default(),
+            upkeep: Mutex::default(),
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -366,7 +467,8 @@ impl ShortLinks {
             .with(move |db| {
                 db.query_row(
                     "SELECT i.expires_at,(SELECT l.url FROM invite_links l WHERE l.token=i.token
-                        AND l.site=?2 AND l.address=?3 AND l.fingerprint=?4 AND l.ends IS i.expires_at)
+                        AND l.site=?2 AND l.address=?3 AND l.fingerprint=?4
+                        AND (l.ends IS NULL OR l.ends>=i.expires_at))
                     FROM invites i WHERE i.token=?1 AND i.revoked_at IS NULL
                     AND (i.expires_at IS NULL OR i.expires_at>?5)",
                     params![key.0, key.1, key.2, key.3, now()],
@@ -378,7 +480,10 @@ impl ShortLinks {
         match found {
             None => Err(Refused::Invalid("That invite no longer works.".into())),
             Some((_, Some(url))) => Ok(url),
-            Some((ends, None)) => self.ask(token, &site, &address, &fingerprint, ends).await,
+            Some((ends, None)) => {
+                let asked = self.ask(token, &site, &address, &fingerprint, ends).await;
+                asked.map_err(|Trouble(_, why)| why)
+            }
         }
     }
 
@@ -391,7 +496,7 @@ impl ShortLinks {
         address: &str,
         fingerprint: &str,
         ends: Option<i64>,
-    ) -> Result<String, Refused> {
+    ) -> Result<String, Trouble> {
         let mut body = json!({"address":address,"fingerprint":fingerprint,"token":token});
         if let Some(ends) = ends {
             body["expiresAt"] = ends.into();
@@ -421,88 +526,179 @@ impl ShortLinks {
             _ => format!("{} did not make a link (HTTP {status}).", name(site)),
         };
         discard(site, &reply).await;
-        Err(Refused::Unavailable(problem))
+        Err(Trouble(reach(status), Refused::Unavailable(problem)))
     }
 
-    /// Takes down the links of revoked invites, and tells the site of those
-    /// whose invite got another end, wherever that was done.
-    async fn tidy(&self) -> Result<(), Refused> {
+    /// The links to take down: those of revoked invites, and those the site
+    /// would keep though their invite ended a day ago. It never shortens a
+    /// link's life, and the secret can end it once, not at each change.
+    async fn dead(&self) -> Result<Vec<Due>, Refused> {
+        self.with(|db| {
+            db.prepare(
+                "SELECT l.rowid,l.site,l.ends,l.url,l.secret FROM invite_links l
+                JOIN invites i USING (token) WHERE i.revoked_at IS NOT NULL
+                OR (i.expires_at<?1-?2 AND (l.ends IS NULL OR l.ends>?1))",
+            )?
+            .query_map([now(), OUTLASTS_MS], |r| {
+                let (url, secret) = (r.get(3)?, r.get(4)?);
+                Ok(Due {
+                    row: r.get(0)?,
+                    site: r.get(1)?,
+                    ends: r.get(2)?,
+                    what: What::Drop { url, secret },
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    /// The links to ask the configured site for again: those whose invite
+    /// ends later than it knows, soonest needed first, and those it might
+    /// forget. An earlier end needs nothing of it: the server refuses the
+    /// invite from then on, whatever the site still shows.
+    async fn behind(&self, site: String, fingerprint: String) -> Result<Vec<Due>, Refused> {
+        self.with(move |db| {
+            db.prepare(
+                "SELECT l.rowid,i.expires_at,l.token,l.address FROM invite_links l
+                JOIN invites i USING (token) WHERE l.site=?1 AND l.fingerprint=?2
+                AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?3)
+                AND (l.asked_at<?3-?4 OR (l.ends IS NOT NULL
+                    AND (i.expires_at IS NULL OR i.expires_at>l.ends)
+                    AND (l.asked_at<?3-?5 OR l.ends<?3+?6)))
+                ORDER BY l.ends IS NULL,l.ends",
+            )?
+            .query_map(
+                params![site, fingerprint, now(), REFRESH_MS, AGAIN_MS, NEAR_MS],
+                |r| {
+                    let (token, address) = (r.get(2)?, r.get(3)?);
+                    Ok(Due {
+                        row: r.get(0)?,
+                        site: site.clone(),
+                        ends: r.get(1)?,
+                        what: What::Ask { token, address },
+                    })
+                },
+            )?
+            .collect()
+        })
+        .await
+    }
+
+    /// Whether one more link may be asked for unasked this hour; counts it.
+    fn may_ask(&self) -> bool {
+        let (mut asked, now) = (self.upkeep.lock().expect("upkeep"), Instant::now());
+        asked.retain(|at| now.saturating_duration_since(*at) < HOUR);
+        let may = asked.len() < UPKEEP;
+        if may {
+            asked.push(now);
+        }
+        may
+    }
+
+    async fn settle(&self, due: &Due, fingerprint: &str) -> Result<(), Trouble> {
         let _one = self.one.lock().await;
-        type Dead = (i64, String, String, Option<String>);
-        let dead: Vec<Dead> = self
-            .with(|db| {
-                db.prepare(
-                    "SELECT l.rowid,l.site,l.url,l.secret FROM invite_links l
-                    JOIN invites i USING (token) WHERE i.revoked_at IS NOT NULL",
-                )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect()
-            })
-            .await?;
-        for (row, site, url, secret) in dead {
-            // Without the secret someone else made the link first, usually
-            // the desktop app, which deletes it itself.
-            if let (Some(secret), Some(code)) = (secret, code(&site, &url)) {
-                take_down(&site, code, &secret).await?;
+        match &due.what {
+            What::Drop { url, secret } => {
+                // Without the secret someone else made the link first, usually
+                // the desktop app, which deletes it itself.
+                let done = match (secret, code(&due.site, url)) {
+                    (Some(secret), Some(code)) => take_down(&due.site, code, secret).await,
+                    _ => Ok(()),
+                };
+                // Past its own end the site has forgotten it, or is gone too.
+                if done.is_ok() || due.ends.is_some_and(|ends| ends <= now()) {
+                    self.save(json!({"op":"invite.unlinked","row":due.row}))
+                        .await?;
+                }
+                done
             }
-            self.save(json!({"op":"invite.unlinked","row":row})).await?;
+            What::Ask { token, address } => {
+                let asked = self.ask(token, &due.site, address, fingerprint, due.ends);
+                asked.await.map(|_| ())
+            }
         }
+    }
+
+    /// Takes down the links that are over, and tells the site of those whose
+    /// invite got a later end, wherever that was done. One that fails is left
+    /// for longer each time and holds no other up. A link that can't be taken
+    /// down is given up when it is past its own end, and at the latest when
+    /// its invite is forgotten, 30 days after it was revoked (`invite::sweep`).
+    /// Returns what newly went wrong.
+    async fn tidy(&self) -> Result<Vec<String>, Refused> {
+        let every = every();
         let (site, fingerprint) = (self.site().await?, self.fingerprint());
-        let (from, pinned) = (site.clone(), fingerprint.clone());
-        let changed: Vec<(String, String, Option<i64>)> = self
-            .with(move |db| {
-                db.prepare(
-                    "SELECT l.token,l.address,i.expires_at FROM invite_links l
-                    JOIN invites i USING (token) WHERE l.site=?1 AND l.fingerprint=?2
-                    AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?3)
-                    AND (l.ends IS NOT i.expires_at OR l.asked_at<?3-?4)",
-                )?
-                .query_map(params![from, pinned, now(), REFRESH_MS], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect()
-            })
-            .await?;
+        let mut dues = self.dead().await?;
         if !site.is_empty() {
-            for (token, address, ends) in changed {
-                self.ask(&token, &site, &address, &fingerprint, ends)
-                    .await?;
+            dues.extend(self.behind(site, fingerprint.clone()).await?);
+        }
+        {
+            let (mut waits, now) = (self.waits.lock().expect("waits"), Instant::now());
+            waits.0.retain(|_, (_, until)| *until + TIDY_MAX > now);
+            // Those that failed least go first, or one the site never
+            // answers for would keep the rest waiting.
+            dues.sort_by_cached_key(|due| waits.failures(&due.keys()[0]));
+        }
+        let mut new = Vec::new();
+        for due in dues {
+            let keys = due.keys();
+            if (self.waits.lock().expect("waits")).waiting(&keys, Instant::now()) {
+                continue;
+            }
+            if matches!(due.what, What::Ask { .. }) && !self.may_ask() {
+                continue;
+            }
+            let done = self.settle(&due, &fingerprint).await;
+            let mut waits = self.waits.lock().expect("waits");
+            match done {
+                Ok(()) => keys.iter().for_each(|key| {
+                    waits.0.remove(key);
+                }),
+                Err(Trouble(reach, why)) => {
+                    let now = Instant::now();
+                    let first = waits.failed(&keys[0], every, now);
+                    let first = match reach {
+                        Reach::Link => first,
+                        Reach::Method => waits.failed(&keys[1], every, now),
+                        Reach::Site => waits.failed(&keys[2], every, now),
+                    };
+                    if first {
+                        new.push(why.text());
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(new)
     }
 
     /// Keeps the site in step for as long as the server runs. Asks nothing
     /// of it while no invite has a short link.
     pub async fn follow(&self) {
-        let every = crate::sessions::sweep_every().min(TIDY);
-        let mut wait = every;
         loop {
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = tokio::time::sleep(every()) => {}
                 () = self.changed.notified() => {}
             }
-            wait = match self.tidy().await {
-                Ok(()) => every,
-                Err(problem) => {
-                    if wait == every {
-                        let why = match problem {
-                            Refused::Invalid(why)
-                            | Refused::Unavailable(why)
-                            | Refused::Broken(why) => why,
-                        };
-                        log::warn(
-                            "invites",
-                            format!(
-                                "Short invite links could not be brought up to date, trying again: {why}"
-                            ),
-                        );
-                    }
-                    (wait * 2).min(TIDY_MAX)
-                }
-            };
+            let new = self.tidy().await.unwrap_or_else(|why| vec![why.text()]);
+            if let Some(why) = new.first() {
+                let more = match new.len() - 1 {
+                    0 => String::new(),
+                    more => format!(" ({more} more like it)"),
+                };
+                log::warn(
+                    "invites",
+                    format!(
+                        "Short invite links could not be brought up to date, trying again: {why}{more}"
+                    ),
+                );
+            }
         }
     }
+}
+
+fn every() -> Duration {
+    crate::sessions::sweep_every().min(TIDY)
 }
 
 /// The site as people know it.
@@ -511,9 +707,11 @@ fn name(site: &str) -> &str {
 }
 
 /// One request to the site: its status and the JSON of its reply.
-async fn send(site: &str, ask: Request<Full<Bytes>>) -> Result<(u16, Value), Refused> {
-    let away =
-        |why: String| Refused::Unavailable(format!("{} could not be reached: {why}", name(site)));
+async fn send(site: &str, ask: Request<Full<Bytes>>) -> Result<(u16, Value), Trouble> {
+    let away = |why: String| {
+        let why = format!("{} could not be reached: {why}", name(site));
+        Trouble(Reach::Site, Refused::Unavailable(why))
+    };
     let reply = tokio::time::timeout(TIMEOUT, fetch::exchange(ask, None, 16 * 1024))
         .await
         .map_err(|_| away("it did not answer.".into()))?
@@ -834,6 +1032,229 @@ mod tests {
             assert_eq!(site.links.check(&origin).await, Ok(()));
         }
         assert_eq!(site.links.check("http://127.0.0.1:1").await, Ok(()));
+    }
+
+    const MINUTE: i64 = 60_000;
+    const DAY: i64 = 24 * 60 * MINUTE;
+
+    impl Stand {
+        /// Keeps a link of an invite, asked for `ago` ms ago, that the site
+        /// has until `ends` ms from now.
+        fn link(&self, token: &str, site: &str, ends: Option<i64>, ago: i64) {
+            self.db.lock().unwrap().execute(
+                "INSERT INTO invite_links (token,site,address,fingerprint,url,secret,ends,asked_at)
+                VALUES (?1,?2,'den.example:9987','aabb',?2||'/invite/code'||?1,'s1',?3,?4)",
+                params![token, site, ends.map(|ms| now() + ms), now() - ago],
+            ).unwrap();
+        }
+
+        fn revoke(&self, token: &str) {
+            self.sql(&format!(
+                "UPDATE invites SET revoked_at={} WHERE token='{token}'",
+                now()
+            ));
+        }
+
+        async fn tidied(&self) -> (Vec<String>, usize) {
+            let new = self.links.tidy().await.unwrap();
+            (self.seen(), new.len())
+        }
+
+        /// Ends every wait, as time would.
+        fn waited(&self) {
+            for (_, until) in self.links.waits.lock().unwrap().0.values_mut() {
+                *until = Instant::now();
+            }
+        }
+    }
+
+    fn dropped(token: &str) -> String {
+        format!("DELETE /code{token}Bearer s1")
+    }
+
+    #[tokio::test]
+    async fn a_stuck_link_holds_no_other_up() {
+        let site = Stand::new(0).await;
+        for token in ["stuckdrop", "drop"] {
+            site.invite(token, None);
+            site.link(token, &site.origin, None, 0);
+            site.revoke(token);
+        }
+        for token in ["stuckask", "ask"] {
+            site.invite(token, None);
+            site.link(token, &site.origin, Some(MINUTE), 0);
+        }
+        let origin = site.origin.clone();
+        site.answers(move |(method, path, _, body)| {
+            let token = body["token"].as_str().unwrap_or("");
+            match path.contains("stuck") || token.contains("stuck") {
+                true => (503, Value::Null),
+                false if method == "POST" => {
+                    (200, json!({"url":format!("{origin}/invite/code{token}")}))
+                }
+                false => (200, Value::Null),
+            }
+        });
+        let (mut seen, new) = site.tidied().await;
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                dropped("drop"),
+                dropped("stuckdrop"),
+                "POST ask".into(),
+                "POST stuckask".into()
+            ]
+        );
+        assert_eq!((new, site.rows()), (2, 3));
+        // What failed is left alone for a while, longer each time.
+        assert_eq!(site.tidied().await, (vec![], 0));
+        site.waited();
+        assert_eq!(
+            site.tidied().await,
+            (vec![dropped("stuckdrop"), "POST stuckask".into()], 0)
+        );
+        let mut waits = Waits::default();
+        let start = Instant::now();
+        let mut wait = || {
+            waits.failed("x", TIDY, start);
+            (waits.0["x"].1 - start).as_secs()
+        };
+        assert_eq!(
+            [(); 8].map(|()| wait()),
+            [60, 120, 240, 480, 960, 1920, 3600, 3600]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_that_is_away_is_not_asked_for_each_link() {
+        let (site, away) = (Stand::new(0).await, "http://127.0.0.1:1");
+        site.works_at(&site.origin);
+        for (token, at) in [("a", away), ("b", away), ("here", site.origin.as_str())] {
+            site.invite(token, None);
+            site.link(token, at, None, 0);
+            site.revoke(token);
+        }
+        assert_eq!(site.tidied().await, (vec![dropped("here")], 1));
+        // Each gets its turn, so one the site never answers for is not in the way.
+        site.waited();
+        assert_eq!(site.tidied().await, (vec![], 0));
+        let failures = |key: &str| site.links.waits.lock().unwrap().failures(key);
+        assert_eq!(
+            [failures("link 1"), failures("link 2"), failures(away)],
+            [1, 1, 2]
+        );
+        // Given up once past its own end; the other when its invite is forgotten.
+        site.sql("UPDATE invite_links SET ends=1 WHERE token='a'");
+        for _ in 0..2 {
+            site.waited();
+            site.tidied().await;
+        }
+        assert_eq!(site.rows(), 1);
+        site.sql("UPDATE invites SET revoked_at=1");
+        crate::admin::tests::ask(
+            &mut site.db.lock().unwrap(),
+            &mut Default::default(),
+            1,
+            json!({"op":"sweep"}),
+        )
+        .unwrap();
+        assert_eq!(site.rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_stops_only_that_kind() {
+        let site = Stand::new(0).await;
+        for token in ["a", "b", "c"] {
+            site.invite(token, None);
+            site.link(token, &site.origin, Some(MINUTE), 0);
+        }
+        site.revoke("a");
+        site.revoke("b");
+        site.answers(|(method, ..)| (if method == "DELETE" { 429 } else { 500 }, Value::Null));
+        assert_eq!(
+            site.tidied().await,
+            (vec![dropped("a"), "POST c".into()], 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_site_is_told_of_a_later_end_and_not_too_often() {
+        let site = Stand::new(0).await;
+        let origin = site.origin.clone();
+        site.answers(move |(_, _, _, body)| {
+            let token = body["token"].as_str().unwrap_or("");
+            (200, json!({"url":format!("{origin}/invite/code{token}")}))
+        });
+        for (token, ends, known, ago) in [
+            ("earlier", Some(60 * MINUTE), Some(DAY), 2 * DAY),
+            ("endless", Some(60 * MINUTE), None, 2 * DAY),
+            ("justasked", Some(DAY), Some(60 * MINUTE), 10 * MINUTE),
+            ("later", Some(DAY), Some(60 * MINUTE), 61 * MINUTE),
+            ("near", Some(60 * MINUTE), Some(29 * MINUTE), MINUTE),
+            ("forgotten", None, None, 31 * DAY),
+            // Ended before its link: only a day later is that taken down.
+            ("over", Some(-MINUTE), Some(DAY), 0),
+            ("longover", Some(-25 * 60 * MINUTE), Some(DAY), 0),
+            (
+                "longgone",
+                Some(-25 * 60 * MINUTE),
+                Some(-25 * 60 * MINUTE),
+                0,
+            ),
+        ] {
+            site.invite(token, ends);
+            site.link(token, &site.origin, known, ago);
+        }
+        let asked = ["POST near", "POST later", "POST forgotten"].map(String::from);
+        let mut all = vec![dropped("longover")];
+        all.extend(asked);
+        assert_eq!(site.tidied().await, (all, 0));
+        assert_eq!(site.tidied().await, (vec![], 0));
+        // One the site has for longer is handed out as it is.
+        for token in ["earlier", "endless", "later"] {
+            assert!(site.links.make(token, "den.example").await.is_ok());
+        }
+        assert_eq!(site.seen(), [""; 0]);
+        // What is kept is the latest end the site was given.
+        let record = json!({"op":"invite.linked","token":"earlier","site":site.origin,"address":"den.example:9987",
+            "fingerprint":"aabb","url":format!("{}/invite/codeearlier", site.origin),"ends":5});
+        let ends = |record: &Value| -> Option<i64> {
+            keep(&site.db, &AtomicUsize::new(0), record.clone()).unwrap();
+            let db = site.db.lock().unwrap();
+            db.query_row(
+                "SELECT ends FROM invite_links WHERE token='earlier'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(ends(&record) > Some(now()));
+        let mut new = record.clone();
+        new["secret"] = "s2".into();
+        assert_eq!(ends(&new), Some(5));
+        new["secret"] = Value::Null;
+        new["ends"] = Value::Null;
+        assert_eq!(ends(&new), None);
+        assert_eq!(ends(&record), None);
+    }
+
+    #[tokio::test]
+    async fn upkeep_leaves_the_panel_some_of_the_sites_allowance() {
+        let site = Stand::new(0).await;
+        site.works_at(&site.origin);
+        for n in 0..UPKEEP + 5 {
+            let token = format!("many{n}");
+            site.invite(&token, None);
+            site.link(&token, &site.origin, Some(MINUTE), 0);
+        }
+        assert_eq!(site.tidied().await.0.len(), UPKEEP);
+        assert_eq!(site.tidied().await, (vec![], 0));
+        site.invite("panel", None);
+        assert!(site.links.make("panel", "den.example").await.is_ok());
+        assert_eq!(site.seen(), ["POST panel"]);
+        site.links.upkeep.lock().unwrap().clear();
+        assert_eq!(site.tidied().await.0.len(), 5);
     }
 
     #[test]
