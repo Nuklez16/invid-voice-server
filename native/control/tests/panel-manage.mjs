@@ -231,29 +231,43 @@ try {
   // Short links, from a stand-in for the website.
   {
     const asked = [], made = new Map();
-    let down = false;
+    let down = false, stuck = "", at;
     const site = createHttp((req, res) => {
       let text = "";
       req.on("data", chunk => { text += chunk; }).on("end", () => {
         const say = (status, body) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
-        if (down) return say(503, { success: false });
+        if (down || (stuck && req.url.endsWith(stuck))) return say(503, { success: false });
         asked.push([req.method, req.url, req.headers.authorization, text && JSON.parse(text)]);
         if (req.method === "DELETE") return say(200, { success: true });
         const { address, token } = JSON.parse(text), key = `${address} ${token}`, had = made.has(key);
         if (!had) made.set(key, `code${made.size}abc`);
-        say(had ? 200 : 201, { success: true, code: made.get(key), url: `${origin}/invite/${made.get(key)}`, ...(had ? {} : { secret: `s${made.size}` }) });
+        say(had ? 200 : 201, { success: true, code: made.get(key), url: `${at}/invite/${made.get(key)}`, ...(had ? {} : { secret: `s${made.size}` }) });
       });
     }).listen(0, "127.0.0.1");
     await once(site, "listening");
-    const origin = `http://127.0.0.1:${site.address().port}`;
-    const until = async done => { for (const end = Date.now() + 8000; !await done(); await sleep(50)) assert(Date.now() < end, JSON.stringify(asked)); };
+    const origin = at = `http://127.0.0.1:${site.address().port}`;
+    const until = async done => { for (const end = Date.now() + 20_000; !await done(); await sleep(50)) assert(Date.now() < end, JSON.stringify(asked)); };
     const links = async token => (await good("GET", "/invites")).invites.find(i => i.token === token)?.links;
     assert.equal((await good("GET", "/settings")).defaults.inviteSite, "https://voice.invid.au");
     refused(await api("PUT", "/settings", { inviteSite: "http://voice.invid.au" }), 400, "invalid", "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.");
     assert.equal((await good("PUT", "/settings", { inviteSite: "" })).restartNeeded, false);
     assert.equal((await good("GET", "/invites")).short, false);
     refused(await api("POST", `/invites/${own.token}/link`, { address: "den.example" }), 503, "unavailable", "Short links are switched off under Settings.");
-    await good("PUT", "/settings", { inviteSite: `${origin}/` });
+    refused(await api("PUT", "/settings", { inviteSite: "http://127.0.0.1.nip.io" }), 400, "invalid", "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.");
+    // One that gives out links under another name is refused with that name,
+    // and what it was tried with is taken down.
+    const elsewhere = `${origin.slice(7)} makes its links at https://voice.invid.au. Enter that as the website for short links under Settings.`;
+    at = "https://voice.invid.au";
+    refused(await api("PUT", "/settings", { inviteSite: origin }), 400, "invalid", elsewhere);
+    assert.equal((await good("GET", "/invites")).short, false);
+    at = origin;
+    assert.equal((await good("PUT", "/settings", { inviteSite: `${origin}/` })).settings.inviteSite, origin);
+    assert.deepEqual(asked.map(([method, url, secret, body]) => [method, url, secret, body?.address]), [
+      ["POST", "/api/voice/invites", undefined, "check.invalid:9987"], ["DELETE", "/api/voice/invites/code0abc", "Bearer s1", undefined],
+      ["POST", "/api/voice/invites", undefined, "check.invalid:9987"], ["DELETE", "/api/voice/invites/code1abc", "Bearer s2", undefined]]);
+    asked.length = 0;
+    // Saving the settings again does not ask again.
+    await good("PUT", "/settings", { inviteSite: origin });
     assert.equal((await good("GET", "/invites")).short, true);
     refused(await api("POST", `/invites/${own.token}/link`, { address: "https://den.example" }), 400, "invalid", "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987.");
     refused(await api("POST", `/invites/${invite.token}/link`, { address: "den.example" }), 400, "invalid", "That invite no longer works.");
@@ -267,12 +281,28 @@ try {
     // Once made it is not asked for again.
     assert.equal((await good("POST", `/invites/${own.token}/link`, { address: "den.example:9987" })).url, url);
     assert.equal(asked.length, 1);
-    // Another end goes to the site, also when an app set it.
+    // Moved to another name since: the link it just made is taken down.
+    at = "https://voice.invid.au";
+    refused(await api("POST", `/invites/${own.token}/link`, { address: "moved.example" }), 503, "unavailable", elsewhere);
+    assert.deepEqual(asked.splice(1).map(([method, url]) => [method, url]), [["POST", "/api/voice/invites"], ["DELETE", "/api/voice/invites/code3abc"]]);
+    at = origin;
+    // A later end goes to the site, also when an app set it, but once an hour
+    // and not at each change.
     const { invite: hers } = await ben.ask({ op: "invite.create", hours: 1 });
     await good("POST", `/invites/${hers.token}/link`, { address: "den.example" });
     const { invite: longer } = await ben.ask({ op: "invite.update", token: hers.token, hours: 24 });
+    await sleep(2500);
+    assert.equal(asked.length, 2);
+    {
+      const db = new DatabaseSync(join(data, "voice.db"));
+      db.prepare("UPDATE invite_links SET asked_at = asked_at - 3600001 WHERE token = ?").run(hers.token);
+      db.close();
+    }
     await until(() => asked.length === 3);
     assert.deepEqual(asked.slice(1).map(([method, , , body]) => [method, body.token, body.expiresAt]), [["POST", hers.token, hers.expiresAt], ["POST", hers.token, longer.expiresAt]]);
+    // An earlier one does not: the server refuses the invite by itself.
+    await ben.ask({ op: "invite.update", token: hers.token, hours: 1 });
+    const { invite: other } = await ben.ask({ op: "invite.create", hours: 1 });
     // An app can't touch what is kept of them.
     for (const op of ["invite.linked", "invite.unlinked"]) assert.equal((await ben.ask({ op, row: 1, token: hers.token })).error, "unknown_op", op);
     // Revoked in an app while the site is away: the link goes once it is back.
@@ -281,10 +311,17 @@ try {
     await sleep(1500);
     refused(await api("POST", `/invites/${own.token}/link`, { address: "other.example" }), 503, "unavailable", `${origin.slice(7)} did not make a link (HTTP 503).`);
     assert.equal(asked.length, 3);
+    // The site still fails for that one: another is not kept waiting by it.
+    stuck = "code4abc";
     down = false;
-    await until(() => asked.length === 4);
-    assert.deepEqual(asked[3].slice(0, 3), ["DELETE", "/api/voice/invites/code1abc", "Bearer s2"]);
+    await good("POST", `/invites/${other.token}/link`, { address: "den.example" });
+    await ben.ask({ op: "invite.revoke", token: other.token });
+    await until(async () => !(await links(other.token)));
+    assert.deepEqual(asked.slice(3).map(entry => entry.slice(0, 3)), [["POST", "/api/voice/invites", undefined], ["DELETE", "/api/voice/invites/code5abc", "Bearer s6"]]);
+    assert(await links(hers.token));
+    stuck = "";
     await until(async () => !(await links(hers.token)));
+    assert.deepEqual(asked.slice(5).map(entry => entry.slice(0, 3)), [["DELETE", "/api/voice/invites/code4abc", "Bearer s5"]]);
     site.close();
     site.closeAllConnections();
     refused(await api("POST", `/invites/${own.token}/link`, { address: "third.example" }), 503, "unavailable", `${origin.slice(7)} could not be reached: Connection refused (os error 111).`);
