@@ -462,6 +462,10 @@ input[type="checkbox"] {
   font-size: 12px;
 }
 
+.invite-links > * + * {
+  margin-top: 8px;
+}
+
 .invite-edit {
   align-items: flex-start;
   margin: 8px 0;

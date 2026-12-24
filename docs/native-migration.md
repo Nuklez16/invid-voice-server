@@ -81,6 +81,7 @@ Hub operations — activity, stats.report, member.info, member.list, files.list,
 | spamNewMemberMinutes | 0 |
 | afkChannel | (empty: none) |
 | afkMinutes | 15 |
+| inviteSite | https://voice.invid.au |
 
 ### SQLite history
 
@@ -104,6 +105,7 @@ Each SCHEMA entry and user_version increment share one transaction. Preserve the
 | 14 | nicknames |
 | 15 | invites, invite_uses |
 | 16 | invites (`kept`) |
+| 17 | invite_links |
 
 Before any real upgrade, validate signed input and installation ownership, stop writers, create a consistent database and files backup including certificates, settings, credentials and installation mode. Verify integrity, stage code, migrate a copy, then test identity, encrypted reads, authorisation and service health before switching. Keep writes gated until committed. Restore both code and data on failure before accepting writes. After writes, isolate and reconcile with explicit operator recovery. No automated rollback has been verified.
 

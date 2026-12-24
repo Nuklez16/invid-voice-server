@@ -370,6 +370,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             () = renewal => Ok(false),
             () = serve_panel => Ok(false),
             () = restart => Ok(true),
+            () = panel.links.follow() => Ok(false),
             result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result.map(|()| false),
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),

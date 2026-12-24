@@ -22,16 +22,21 @@ export function guessAddress(connect: { port: number; domain: string; publicIp: 
   return plain && connect.port !== DEFAULT_PORT ? `${plain}:${connect.port}` : plain;
 }
 
+/** An address as `host:port`, lower case, or null when it can't go in a link. */
+export function linkAddress(address: string): string | null {
+  const parts = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/.exec(address.trim().toLowerCase());
+  const port = Number(parts?.[2] ?? DEFAULT_PORT);
+  return parts && port >= 1 && port <= 65535 ? `${parts[1]}:${port}` : null;
+}
+
 /**
  * The link the app makes for the same invite (native/core/src/invite.rs in
  * the desktop app), or null when the address can't be one.
  */
 export function inviteLink(address: string, fingerprint: string, token: string): string | null {
-  const parts = /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$/.exec(address.trim().toLowerCase());
   const fp = fingerprint.replaceAll(":", "").toLowerCase();
-  if (!parts || !/^[0-9a-f]{64}$/.test(fp)) return null;
-  const port = Number(parts[2] ?? DEFAULT_PORT);
-  if (port < 1 || port > 65535) return null;
-  const host = parts[1].replace("[", "%5B").replace("]", "%5D");
-  return `invid://join?a=${host}${port === DEFAULT_PORT ? "" : `:${port}`}&fp=${fp}&t=${token}`;
+  const full = linkAddress(address);
+  if (!full || !/^[0-9a-f]{64}$/.test(fp)) return null;
+  const shown = full.replace(`]:${DEFAULT_PORT}`, "]").replace(new RegExp(`^([^:]+):${DEFAULT_PORT}$`), "$1");
+  return `invid://join?a=${shown.replace("[", "%5B").replace("]", "%5D")}&fp=${fp}&t=${token}`;
 }

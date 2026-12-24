@@ -198,7 +198,7 @@ const SWEEP: Duration = Duration::from_secs(10 * 60);
 const POLL_CHECK: Duration = Duration::from_secs(15);
 
 /// How often housekeeping runs. A build for testing may shorten it.
-fn sweep_every() -> Duration {
+pub(crate) fn sweep_every() -> Duration {
     let asked = cfg!(debug_assertions)
         .then(|| std::env::var("INVID_VOICE_SWEEP_MS").ok())
         .flatten();

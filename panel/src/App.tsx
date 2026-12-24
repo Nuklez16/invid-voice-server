@@ -20,7 +20,7 @@ import {
   type UpdateInfo,
   type Settings,
 } from "./api";
-import { guessAddress, inviteLink, isLocal } from "./link";
+import { guessAddress, inviteLink, isLocal, linkAddress } from "./link";
 import logo from "./logo.svg";
 
 const POLL_MS = 4000;
@@ -850,7 +850,7 @@ function UsesInput({ value, onInput }: { value: string; onInput: (value: string)
   return <input class="input" type="number" min={1} max={1000} step={1} placeholder="No limit" value={value} onInput={(event) => onInput(event.currentTarget.value)} />;
 }
 
-function CopyLink({ link }: { link: string }) {
+function CopyLink({ link, label }: { link: string; label: string }) {
   const field = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState(false);
   async function copy() {
@@ -862,8 +862,30 @@ function CopyLink({ link }: { link: string }) {
   }
   return (
     <div class="row invite-link">
-      <input ref={field} class="input" readOnly aria-label="Invite link" value={link} onFocus={(event) => event.currentTarget.select()} />
+      <input ref={field} class="input" readOnly aria-label={label} value={link} onFocus={(event) => event.currentTarget.select()} />
       <button type="button" class="button button--sm" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
+    </div>
+  );
+}
+
+/**
+ * A working invite's links: the short one to share, made when asked for, and
+ * the direct one, which leaves the website out, behind a button. `trouble` is
+ * why the short one couldn't be made; the direct one then takes its place.
+ */
+function InviteLinks({ short, direct, site, trouble, busy, onMake }: { short: string | undefined; direct: string; site: boolean; trouble: string | undefined; busy: boolean; onMake: () => void }) {
+  const [open, setOpen] = useState(false);
+  if (!site && !short) return <CopyLink link={direct} label="Invite link" />;
+  const only = !short && Boolean(trouble);
+  return (
+    <div class="invite-links">
+      {short && <CopyLink link={short} label="Invite link" />}
+      {only && <p class="muted">{trouble} This direct link works too, for people who have Invid Desktop.</p>}
+      {(open || only) && <CopyLink link={direct} label="Direct link" />}
+      <div class="row">
+        {!short && <button type="button" class="button button--sm button--primary" disabled={busy} onClick={onMake}>{only ? "Try again" : "Get link"}</button>}
+        {!only && <button type="button" class="button button--sm" aria-expanded={open} onClick={() => setOpen(!open)}>Direct link</button>}
+      </div>
     </div>
   );
 }
@@ -891,7 +913,7 @@ function InviteEditor({ invite, busy, onClose, onSave }: { invite: Invite; busy:
 
 /** Everyone's invite links, and the panel's own. */
 function InvitesCard({ onSignedOut }: TabProps) {
-  const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[] }>("/invites"), onSignedOut);
+  const [data, loadError, refresh] = usePolled(() => api<{ invites: Invite[]; short: boolean }>("/invites"), onSignedOut);
   const [channels] = usePolled(() => api<{ channels: Channel[] }>("/channels"), onSignedOut);
   const [server] = usePolled(() => api<Overview>("/overview"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
@@ -909,12 +931,30 @@ function InvitesCard({ onSignedOut }: TabProps) {
     if (invite.maxUses !== null && invite.uses >= invite.maxUses) return "Used up";
     return "";
   };
-  const make = () => api("/invites", { body: { channelId: form.channelId || null, hours: inviteHours(form.lasts), maxUses: inviteUses(form.uses) } });
+  // Why an invite has no short link at an address, by both.
+  const [trouble, setTrouble] = useState<Record<string, string>>({});
+  const at = linkAddress(address);
+  const shorten = (token: string) => act(async () => {
+    const key = `${token} ${at}`;
+    const failure = await api(`/invites/${token}/link`, { body: { address } }).then(() => "", (problem) => {
+      if (problem instanceof ApiError && problem.status === 401) onSignedOut();
+      return message(problem);
+    });
+    setTrouble((before) => ({ ...before, [key]: failure }));
+  });
+  const make = () => api<{ invite: Invite }>("/invites", { body: { channelId: form.channelId || null, hours: inviteHours(form.lasts), maxUses: inviteUses(form.uses) } });
+  // A new one gets its short link at once.
+  async function create() {
+    let token = "";
+    if (!await act(async () => { token = (await make()).invite.token; })) return;
+    setForm(blank);
+    if (at && data?.short) await shorten(token);
+  }
   return (
     <Card title="Invites">
       <Notice>{loadError || error}</Notice>
-      <p class="muted">Links that let people in without the server password. One keeps working after its maker leaves the server, until it ends or is revoked. It stops while its maker is banned or may no longer create invites. Those made here belong to the panel.</p>
-      <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); void act(make).then((ok) => ok && setForm(blank)); }}>
+      <p class="muted">Links that let people in without the server password. One keeps working after its maker leaves the server, until it ends or is revoked. It stops while its maker is banned or may no longer create invites. Those made here belong to the panel.{data?.short && " Getting a link gives the invite and this server's address to the Invid website, which opens it in the app. A direct link leaves the website out."}</p>
+      <form class="row invite-edit" onSubmit={(event) => { event.preventDefault(); void create(); }}>
         <Field label="Leads to">
           <select class="input" value={form.channelId} onChange={(event) => setForm({ ...form, channelId: event.currentTarget.value })}>
             <option value="">The server</option>
@@ -958,7 +998,7 @@ function InvitesCard({ onSignedOut }: TabProps) {
                   {(url || open) && !invite.revoked && (
                     <tr>
                       <td colSpan={6}>
-                        {url && <CopyLink link={url} />}
+                        {url && at && <InviteLinks key={at} short={invite.links?.[at]} direct={url} site={data.short} trouble={trouble[`${invite.token} ${at}`]} busy={busy} onMake={() => void shorten(invite.token)} />}
                         {open && <InviteEditor invite={invite} busy={busy} onClose={() => setEditing("")} onSave={(change) => void act(() => api(`/invites/${invite.token}`, { method: "PATCH", body: change })).then((ok) => { if (ok) setEditing(""); })} />}
                       </td>
                     </tr>
@@ -1368,6 +1408,12 @@ function SettingsTab({ onSignedOut }: TabProps) {
         </div>
         <Field label="Public IP address" hint="Optional address for the server certificate and connection details.">
           <input class="input" placeholder="Detected automatically" {...text("publicIp")} />
+        </Field>
+      </Card>
+
+      <Card title="Invite links">
+        <Field label="Website for short links" hint="It keeps the address and invite behind each link you get under People. Leave it empty to use direct links only.">
+          <input class="input" placeholder="Direct links only" {...text("inviteSite")} />
         </Field>
       </Card>
 

@@ -41,6 +41,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("spamNewMemberMinutes", "0"),
     ("afkChannel", ""),
     ("afkMinutes", "15"),
+    ("inviteSite", "https://voice.invid.au"),
 ];
 
 /// Settings that take effect without a restart.
@@ -63,6 +64,7 @@ const LIVE: &[&str] = &[
     "spamNewMemberMinutes",
     "afkChannel",
     "afkMinutes",
+    "inviteSite",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -74,7 +76,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 16;
+pub(crate) const SCHEMA_VERSION: i64 = 17;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -319,7 +321,9 @@ pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
             "panelPassword" | "voiceEnabled" => continue,
             "historyEscrow" | "autoUpdate" => (*key, json!(value == "1")),
             "serverName" | "nameColour" | "panelHost" | "tlsMode" | "domain" | "acmeEmail"
-            | "certFile" | "keyFile" | "publicIp" | "afkChannel" => (*key, json!(value)),
+            | "certFile" | "keyFile" | "publicIp" | "afkChannel" | "inviteSite" => {
+                (*key, json!(value))
+            }
             _ => (
                 *key,
                 value
@@ -500,6 +504,12 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             return Err("That domain does not look right.".into());
         }
         next.push(("domain", domain));
+    }
+    if let Some(value) = given("inviteSite") {
+        let site = crate::short_links::site(&text(value)).ok_or(
+            "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
+        )?;
+        next.push(("inviteSite", site));
     }
     if let Some(value) = given("publicIp") {
         let ip = text(value).trim().to_owned();
@@ -790,6 +800,10 @@ mod tests {
                 "That domain does not look right.",
             ),
             (json!({"autoUpdate":"yes"}), "autoUpdate is on or off."),
+            (
+                json!({"inviteSite":"http://voice.invid.au"}),
+                "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
+            ),
             (
                 json!({"panelPassword":"short"}),
                 "The panel password must be at least 10 characters.",

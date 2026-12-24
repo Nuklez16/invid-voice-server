@@ -114,7 +114,12 @@ fn makers(paused: &HashMap<i64, &'static str>) -> String {
 pub(super) fn handles(op: &str) -> bool {
     matches!(
         op,
-        "invite.create" | "invite.list" | "invite.update" | "invite.revoke"
+        "invite.create"
+            | "invite.list"
+            | "invite.update"
+            | "invite.revoke"
+            | "invite.linked"
+            | "invite.unlinked"
     )
 }
 
@@ -376,6 +381,38 @@ fn revoke(tx: &Transaction<'_>, actor: &Actor<'_>, request: &Request) -> Result<
     audit(tx, actor, "invite.revoke", &detail)
 }
 
+/// What `short_links` keeps of an invite's short web link. Asked by the
+/// server itself, never by an application.
+fn linked(tx: &Transaction<'_>, op: &str, record: &Value) -> Result<(), Refused> {
+    if op == "invite.unlinked" {
+        let row = record["row"].as_i64();
+        return tx
+            .execute("DELETE FROM invite_links WHERE rowid=?1", [row])
+            .map(|_| ())
+            .map_err(failed);
+    }
+    let text = |key: &str| record[key].as_str();
+    tx.execute(
+        "INSERT INTO invite_links (token,site,address,fingerprint,url,secret,ends,asked_at)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS (SELECT 1 FROM invites WHERE token=?1)
+        ON CONFLICT (token,site,address,fingerprint) DO UPDATE SET
+            secret=COALESCE(excluded.secret,CASE WHEN url=excluded.url THEN secret END),
+            url=excluded.url,ends=excluded.ends,asked_at=excluded.asked_at",
+        params![
+            text("token"),
+            text("site"),
+            text("address"),
+            text("fingerprint"),
+            text("url"),
+            text("secret"),
+            record["ends"].as_i64(),
+            now()
+        ],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
 pub(super) fn apply(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
@@ -386,6 +423,10 @@ pub(super) fn apply(
         Some("invite.create") => create(tx, actor, request, out),
         Some("invite.update") => update(tx, actor, request, out),
         Some("invite.revoke") => revoke(tx, actor, request),
+        Some(op @ ("invite.linked" | "invite.unlinked")) => match request.panel {
+            true => linked(tx, op, &request.record),
+            false => Err(("unknown_op", "Unknown request.".into())),
+        },
         _ => {
             let creator = if actor.server.contains(Permission::ManageServer) {
                 None

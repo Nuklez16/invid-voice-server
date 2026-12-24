@@ -66,6 +66,7 @@ pub mod runtime;
 mod schema;
 pub mod service;
 mod sessions;
+mod short_links;
 mod status;
 pub mod store;
 mod structure;
