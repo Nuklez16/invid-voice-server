@@ -49,7 +49,9 @@ The database moves from schema 13 to schema 17 when the new server first starts:
 
 Existing tables and roles are not changed.
 
-Server 1.6.0 can't open a schema 17 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, put that copy back as the data folder, and install 1.6.0. Everything written since the update is lost, and automatic updates have to be switched off under **Settings**, **Updates**, or the server will update again.
+Server 1.6.0 can't open a schema 17 database, and the installer refuses to install an older version over a newer one. Going back therefore needs the data folder as it was before the update. The installer saves a copy of it before updating, in the `data` folder inside `/var/lib/invid-voice-before-upgrade.*` on Linux and `C:\ProgramData\InvidVoice-before-upgrade-*` on Windows. To go back, uninstall without removing the data, move the data folder aside, put that copy in its place, and install 1.6.0. Then switch off automatic updates under **Settings**, **Updates** straight away, or the server will update again. Everything written since the update is lost, invites included.
+
+These steps were rehearsed on Linux with the 1.6.0 package: the server started with exactly the data it had before the update. They were not rehearsed on Windows.
 
 ## Protocol additions
 
@@ -67,11 +69,19 @@ Protocol stays 2. Each addition is an optional feature that the server lists in 
 
 New error codes are `limit`, `invite_invalid` and `unsupported`. Requests, events and limits are in `docs/protocol.md`, the whisper keys in `docs/e2ee.md` under Whispers, and the media format in `docs/native-communications.md`.
 
+## What was checked
+
+- **Updating from 1.0.0**, the version older servers pass through, was rehearsed with a small set of made-up records on Debian 12 and 13, Windows Server 2022 and Windows Server 2025. That covers the installer, going back by itself when the new server fails to start, and the signed automatic update.
+- **Updating from 1.6.0** (schema 13 to 17) was rehearsed on Linux only, by running the installer over a 1.6.0 server with made-up channels, roles, members, a ban, messages and files. Everything was kept. The one change to it was the leave time described under Last seen. This ran with a stand-in for systemd.
+- **Invites, nicknames, statuses, recording, priority speaker and whispers** worked between a Windows 10 app and two Linux apps, with test tones in place of voices. Whispers reached people in the same channel and in another one, and a third person heard nothing. That was an earlier build, before short links, `invite.member` and the last fixes.
+- **Short links** were run from end to end with the development website. On `voice.invid.au`, one link was made, opened and deleted.
+
 ## Not yet checked
 
-- Short links have been tried with the development website, not with `voice.invid.au`, which has to be set up first. Until it is, the panel falls back to direct links.
+- `invite.member` and the last changes to short links have only automated tests. They have not been tried with the desktop app.
+- Nobody has listened to recording, priority speaker or whispers with a real microphone.
+- Whispers have not been tested under packet loss or to 32 people, and their performance has not been measured.
 - Of the panel's new screens, only **People**, **Invites** was opened in a browser (headless Chromium).
-- The upgrade rehearsal from the old bridge data was not run for the new schema steps.
-- Whisper has not been tested with real microphone audio, under packet loss, or for performance with many targets.
-- Nothing new has been run on a Windows server.
-- CI has not run on these commits yet.
+- Updating from 1.6.0 on Windows was not rehearsed.
+- On Windows servers, only installing, updating and starting were checked. The new features were not tried there.
+- The rehearsals use small, made-up databases, and don't use the new features after the update.
