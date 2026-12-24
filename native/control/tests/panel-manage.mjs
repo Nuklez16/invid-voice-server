@@ -231,7 +231,7 @@ try {
   // Short links, from a stand-in for the website.
   {
     const asked = [], made = new Map();
-    let down = false, stuck = "", at;
+    let down = false, lost = false, stuck = "", at;
     const site = createHttp((req, res) => {
       let text = "";
       req.on("data", chunk => { text += chunk; }).on("end", () => {
@@ -239,9 +239,13 @@ try {
         if (down || (stuck && req.url.endsWith(stuck))) return say(503, { success: false });
         asked.push([req.method, req.url, req.headers.authorization, text && JSON.parse(text)]);
         if (req.method === "DELETE") return say(200, { success: true });
-        const { address, token } = JSON.parse(text), key = `${address} ${token}`, had = made.has(key);
-        if (!had) made.set(key, `code${made.size}abc`);
-        say(had ? 200 : 201, { success: true, code: made.get(key), url: `${at}/invite/${made.get(key)}`, ...(had ? {} : { secret: `s${made.size}` }) });
+        const { address, token, secret } = JSON.parse(text), key = `${address} ${token}`;
+        const own = !made.has(key) || made.get(key).secret === secret;
+        if (!made.has(key)) made.set(key, { code: `code${made.size}abc`, secret: secret ?? `s${made.size + 1}` });
+        // Made, but whoever asked never hears of it.
+        if (lost) return req.socket.destroy();
+        const link = made.get(key);
+        say(own ? 201 : 200, { success: true, code: link.code, url: `${at}/invite/${link.code}`, ...(own && { secret: link.secret }) });
       });
     }).listen(0, "127.0.0.1");
     await once(site, "listening");
@@ -276,7 +280,9 @@ try {
 
     const { url } = await good("POST", `/invites/${own.token}/link`, { address: "Den.example" });
     const pin = new X509Certificate(cert).fingerprint256.replaceAll(":", "").toLowerCase();
-    assert.deepEqual(asked, [["POST", "/api/voice/invites", undefined, { address: "den.example:9987", fingerprint: pin, token: own.token }]]);
+    const { secret } = asked[0][3];
+    assert.match(secret, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual(asked, [["POST", "/api/voice/invites", undefined, { address: "den.example:9987", fingerprint: pin, token: own.token, secret }]]);
     assert.deepEqual(await links(own.token), { "den.example:9987": url });
     // Once made it is not asked for again.
     assert.equal((await good("POST", `/invites/${own.token}/link`, { address: "den.example:9987" })).url, url);
@@ -306,10 +312,10 @@ try {
     // An app can't touch what is kept of them.
     for (const op of ["invite.linked", "invite.unlinked"]) assert.equal((await ben.ask({ op, row: 1, token: hers.token })).error, "unknown_op", op);
     // Revoked in an app while the site is away: the link goes once it is back.
+    const secretOf = (token, address = "den.example:9987") => `Bearer ${made.get(`${address} ${token}`).secret}`;
     down = true;
     await ben.ask({ op: "invite.revoke", token: hers.token });
     await sleep(1500);
-    refused(await api("POST", `/invites/${own.token}/link`, { address: "other.example" }), 503, "unavailable", `${origin.slice(7)} did not make a link (HTTP 503).`);
     assert.equal(asked.length, 3);
     // The site still fails for that one: another is not kept waiting by it.
     stuck = "code4abc";
@@ -317,11 +323,24 @@ try {
     await good("POST", `/invites/${other.token}/link`, { address: "den.example" });
     await ben.ask({ op: "invite.revoke", token: other.token });
     await until(async () => !(await links(other.token)));
-    assert.deepEqual(asked.slice(3).map(entry => entry.slice(0, 3)), [["POST", "/api/voice/invites", undefined], ["DELETE", "/api/voice/invites/code5abc", "Bearer s6"]]);
+    assert.deepEqual(asked.slice(3).map(entry => entry.slice(0, 3)), [["POST", "/api/voice/invites", undefined], ["DELETE", "/api/voice/invites/code5abc", secretOf(other.token)]]);
     assert(await links(hers.token));
     stuck = "";
     await until(async () => !(await links(hers.token)));
-    assert.deepEqual(asked.slice(5).map(entry => entry.slice(0, 3)), [["DELETE", "/api/voice/invites/code4abc", "Bearer s5"]]);
+    assert.deepEqual(asked.slice(5).map(entry => entry.slice(0, 3)), [["DELETE", "/api/voice/invites/code4abc", secretOf(hers.token)]]);
+    // The site makes a link and its answer is lost: the panel is told so, and
+    // revoking the invite takes the link down though nobody saw it.
+    const { invite: unheard } = await ben.ask({ op: "invite.create", hours: 1 });
+    lost = true;
+    assert.equal((await api("POST", `/invites/${unheard.token}/link`, { address: "den.example" })).status, 503);
+    assert.equal(await links(unheard.token), undefined);
+    await ben.ask({ op: "invite.revoke", token: unheard.token });
+    lost = false;
+    await until(() => asked.at(-1)[0] === "DELETE" && asked.length > 7);
+    assert.deepEqual(asked.at(-1).slice(1, 3), ["/api/voice/invites/code6abc", secretOf(unheard.token)]);
+    assert(asked.slice(6, -1).every(([method, , , body]) => method === "POST" && body.token === unheard.token && `Bearer ${body.secret}` === secretOf(unheard.token)));
+    down = true;
+    refused(await api("POST", `/invites/${own.token}/link`, { address: "other.example" }), 503, "unavailable", `${origin.slice(7)} did not make a link (HTTP 503).`);
     site.close();
     site.closeAllConnections();
     refused(await api("POST", `/invites/${own.token}/link`, { address: "third.example" }), 503, "unavailable", `${origin.slice(7)} could not be reached: Connection refused (os error 111).`);

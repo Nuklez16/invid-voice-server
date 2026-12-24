@@ -382,8 +382,9 @@ fn revoke(tx: &Transaction<'_>, actor: &Actor<'_>, request: &Request) -> Result<
 }
 
 /// What `short_links` keeps of an invite's short web link. Asked by the
-/// server itself, never by an application. `ends` is the latest end the site
-/// was given for the link, as it never makes one end sooner.
+/// server itself, never by an application. A row without a `url` is a link
+/// that was asked for and may or may not have been made; its secret is
+/// already the one that deletes it.
 fn linked(tx: &Transaction<'_>, op: &str, record: &Value) -> Result<(), Refused> {
     if op == "invite.unlinked" {
         let row = record["row"].as_i64();
@@ -397,11 +398,7 @@ fn linked(tx: &Transaction<'_>, op: &str, record: &Value) -> Result<(), Refused>
         "INSERT INTO invite_links (token,site,address,fingerprint,url,secret,ends,asked_at)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS (SELECT 1 FROM invites WHERE token=?1)
         ON CONFLICT (token,site,address,fingerprint) DO UPDATE SET
-            secret=COALESCE(excluded.secret,CASE WHEN url=excluded.url THEN secret END),
-            url=excluded.url,asked_at=excluded.asked_at,ends=CASE
-                WHEN url<>excluded.url OR excluded.secret IS NOT NULL THEN excluded.ends
-                WHEN ends IS NULL OR excluded.ends IS NULL THEN NULL
-                ELSE max(ends,excluded.ends) END",
+            url=excluded.url,secret=excluded.secret,ends=excluded.ends,asked_at=excluded.asked_at",
         params![
             text("token"),
             text("site"),

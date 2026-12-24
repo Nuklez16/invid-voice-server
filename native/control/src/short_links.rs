@@ -5,6 +5,9 @@
 //! that page may be plain HTTP on a private network and its content policy
 //! lets it talk to this server only, and here the secret that deletes a link
 //! again is kept, so revoking an invite takes its link down whoever revokes it.
+//! That secret is made and kept here before the site is asked. When its reply
+//! is lost, the link is asked for again with the same secret, to be handed out
+//! or taken down.
 use crate::{
     certificate::{Certificate, now},
     fetch, log,
@@ -25,8 +28,8 @@ use std::{
 /// nobody opened (it does after 90 days).
 const REFRESH_MS: i64 = 30 * 24 * 3_600_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// The waits before trying again to keep a new link, and to take one down.
-/// The secret that deletes it is given once, and only this holds it.
+/// The waits before trying again to keep a link, and to take one down. A site
+/// that makes its own secrets gives each once, and then only this holds it.
 const KEEP: [u64; 4] = [0, 100, 400, 1500];
 const DISCARD: [u64; 2] = [0, 500];
 /// How often revoked and changed invites are looked for: also the first wait
@@ -73,8 +76,10 @@ enum Reach {
     Link,
     /// Every request of its method: the site counts them (HTTP 429).
     Method,
-    /// Everything asked of the site: it can't be reached.
+    /// Everything asked of the site: it did not answer.
     Site,
+    /// The same, and this request never got to it.
+    Unsent,
 }
 
 struct Trouble(Reach, Refused);
@@ -120,24 +125,58 @@ impl Waits {
 struct Due {
     row: i64,
     site: String,
+    token: String,
+    address: String,
+    fingerprint: String,
     ends: Option<i64>,
     what: What,
 }
 
 enum What {
-    /// To be taken down there and forgotten here.
+    /// To be taken down there and forgotten here. Without a `url` it has to be
+    /// asked for first.
     Drop { url: String, secret: Option<String> },
     /// To be asked for again, to last until `ends`.
-    Ask { token: String, address: String },
+    Ask,
+}
+
+/// What is kept of a link.
+struct Kept {
+    row: i64,
+    /// Empty while the site's answer is not known.
+    url: String,
+    secret: Option<String>,
+    /// The latest end the site was given. It never makes a link end sooner.
+    ends: Option<i64>,
+    asked_at: i64,
+}
+
+impl Kept {
+    /// Whether the site has the link, as far as can be told: past its end, or
+    /// long unopened, it may have forgotten it and would make another.
+    fn known(&self) -> bool {
+        let stays = self.ends.unwrap_or(self.asked_at + 3 * REFRESH_MS);
+        !self.url.is_empty() && stays > now()
+    }
+}
+
+/// The later of two ends, where None is no end.
+fn later(one: Option<i64>, other: Option<i64>) -> Option<i64> {
+    one.zip(other).map(|(one, other)| one.max(other))
 }
 
 impl Due {
+    /// Whether the site is asked for the link, and not only to delete it.
+    fn asks(&self) -> bool {
+        match &self.what {
+            What::Drop { url, .. } => url.is_empty(),
+            What::Ask => true,
+        }
+    }
+
     /// What its failures are counted under: the link, the method, the site.
     fn keys(&self) -> [String; 3] {
-        let method = match self.what {
-            What::Drop { .. } => "DELETE",
-            What::Ask { .. } => "POST",
-        };
+        let method = if self.asks() { "POST" } else { "DELETE" };
         [
             format!("link {}", self.row),
             format!("{method} {}", self.site),
@@ -260,11 +299,20 @@ async fn take_down(site: &str, code: &str, secret: &str) -> Result<(), Trouble> 
     }
 }
 
-/// Takes down a link just made that won't be handed out, while its secret is
-/// at hand. Does nothing if the reply made none.
-async fn discard(site: &str, reply: &Value) {
+/// Takes down a link kept here. Without its secret someone else made it first,
+/// usually the desktop app, which deletes it itself.
+async fn withdraw(site: &str, url: &str, secret: Option<&str>) -> Result<(), Trouble> {
+    match (secret, code(site, url)) {
+        (Some(secret), Some(code)) => take_down(site, code, secret).await,
+        _ => Ok(()),
+    }
+}
+
+/// Takes down a link that won't be handed out, if the reply says it is this
+/// server's. Returns whether the site has none of this server's now.
+async fn discard(site: &str, reply: &Value) -> bool {
     let Some(secret) = reply["secret"].as_str() else {
-        return;
+        return true;
     };
     let last = || reply["url"].as_str().and_then(|url| url.rsplit('/').next());
     let code = (reply["code"].as_str().filter(|code| code_like(code)))
@@ -274,7 +322,7 @@ async fn discard(site: &str, reply: &Value) {
         let Some(code) = code else { break };
         tokio::time::sleep(Duration::from_millis(wait)).await;
         match take_down(site, code, secret).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(Trouble(_, problem)) => why = problem.text(),
         }
     }
@@ -285,6 +333,7 @@ async fn discard(site: &str, reply: &Value) {
             name(site)
         ),
     );
+    false
 }
 
 /// Asks a site for the link of an invite.
@@ -301,7 +350,7 @@ enum Keeper {
     Service(Arc<Sessions>),
     /// Straight into the test's database, after this many refusals.
     #[cfg(test)]
-    Test(Arc<Mutex<Connection>>, std::sync::atomic::AtomicUsize),
+    Test(Arc<Mutex<Connection>>, Arc<std::sync::atomic::AtomicUsize>),
 }
 
 pub(crate) struct ShortLinks {
@@ -371,6 +420,18 @@ impl ShortLinks {
         done.map_err(|(_, why, _)| Refused::Broken(why))
     }
 
+    /// Saves what is known of a link, trying for a moment if it can't be.
+    async fn keep(&self, record: Value) -> Result<(), Trouble> {
+        for wait in KEEP {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            if self.save(record.clone()).await.is_ok() {
+                return Ok(());
+            }
+        }
+        let why = "The server could not save the short link, so it is not used. Try again.";
+        Err(Refused::Unavailable(why.into()).into())
+    }
+
     /// Whether `given`, about to be saved as `inviteSite`, gives out links
     /// this server can use: asks it for one that leads nowhere, and takes
     /// that down again. A site that can't be asked now is taken as it is;
@@ -415,7 +476,8 @@ impl ShortLinks {
         let rows: Vec<(String, String, String)> = self
             .with(move |db| {
                 db.prepare(
-                    "SELECT token,address,url FROM invite_links WHERE site=?1 AND fingerprint=?2",
+                    "SELECT token,address,url FROM invite_links
+                    WHERE site=?1 AND fingerprint=?2 AND url<>''",
                 )?
                 .query_map([site, fingerprint], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -436,8 +498,8 @@ impl ShortLinks {
     }
 
     /// The short link of a live invite at `typed`, made if there is none yet.
-    /// Goes on to the end if whoever asked hangs up, or a link just made and
-    /// its secret would be lost.
+    /// Goes on to the end if whoever asked hangs up, so the site's answer is
+    /// not lost with them.
     pub async fn make(self: &Arc<Self>, token: &str, typed: &str) -> Result<String, Refused> {
         let address = address(typed).ok_or_else(|| Refused::Invalid(
             "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987.".into(),
@@ -467,7 +529,7 @@ impl ShortLinks {
             .with(move |db| {
                 db.query_row(
                     "SELECT i.expires_at,(SELECT l.url FROM invite_links l WHERE l.token=i.token
-                        AND l.site=?2 AND l.address=?3 AND l.fingerprint=?4
+                        AND l.site=?2 AND l.address=?3 AND l.fingerprint=?4 AND l.url<>''
                         AND (l.ends IS NULL OR l.ends>=i.expires_at))
                     FROM invites i WHERE i.token=?1 AND i.revoked_at IS NULL
                     AND (i.expires_at IS NULL OR i.expires_at>?5)",
@@ -482,13 +544,38 @@ impl ShortLinks {
             Some((_, Some(url))) => Ok(url),
             Some((ends, None)) => {
                 let asked = self.ask(token, &site, &address, &fingerprint, ends).await;
-                asked.map_err(|Trouble(_, why)| why)
+                asked.map(|(url, _)| url).map_err(|Trouble(_, why)| why)
             }
         }
     }
 
-    /// Asks the site for the link and keeps what it gives. Asking for one it
+    async fn kept(&self, key: [String; 4]) -> Result<Option<Kept>, Refused> {
+        self.with(move |db| {
+            db.query_row(
+                "SELECT rowid,url,secret,ends,asked_at FROM invite_links
+                WHERE token=?1 AND site=?2 AND address=?3 AND fingerprint=?4",
+                key,
+                |r| {
+                    Ok(Kept {
+                        row: r.get(0)?,
+                        url: r.get(1)?,
+                        secret: r.get(2)?,
+                        ends: r.get(3)?,
+                        asked_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Asks the site for the link and keeps what it gives: the link, and the
+    /// secret that deletes it unless someone else made it. Asking for one it
     /// has gives the same one, made to last as long as the invite does now.
+    ///
+    /// Before a link may be made its secret is kept, in a row without a `url`.
+    /// That row stays while it is not known whether the site made the link.
     async fn ask(
         &self,
         token: &str,
@@ -496,37 +583,79 @@ impl ShortLinks {
         address: &str,
         fingerprint: &str,
         ends: Option<i64>,
-    ) -> Result<String, Trouble> {
+    ) -> Result<(String, Option<String>), Trouble> {
+        let key = [token, site, address, fingerprint].map(str::to_owned);
+        let kept = self.kept(key.clone()).await?;
+        let ends = kept.as_ref().map_or(ends, |kept| later(kept.ends, ends));
+        let known = kept.as_ref().filter(|kept| kept.known());
+        let record = |url: &str, secret: Option<&str>| {
+            json!({"op":"invite.linked","token":token,"site":site,"address":address,
+                "fingerprint":fingerprint,"url":url,"secret":secret,"ends":ends})
+        };
+        let secret = match (known, kept.as_ref().and_then(|kept| kept.secret.clone())) {
+            (Some(_), secret) => secret,
+            (None, secret) => {
+                let secret = secret.map_or_else(|| store::token(32).map_err(broken), Ok)?;
+                self.keep(record("", Some(&secret))).await?;
+                Some(secret)
+            }
+        };
         let mut body = json!({"address":address,"fingerprint":fingerprint,"token":token});
         if let Some(ends) = ends {
             body["expiresAt"] = ends.into();
         }
-        let (status, reply) = post(site, &body).await?;
-        let url = reply["url"].as_str();
-        let problem = match (status, url.filter(|url| code(site, url).is_some())) {
-            (200 | 201, Some(url)) => {
-                // The secret comes only with a new link. An invite forgotten
-                // meanwhile takes no row, and its link ends by itself.
-                let record = json!({"op":"invite.linked","token":token,"site":site,
-                    "address":address,"fingerprint":fingerprint,"url":url,
-                    "secret":reply["secret"].as_str(),"ends":ends});
-                for wait in KEEP {
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    if self.save(record.clone()).await.is_ok() {
-                        return Ok(url.to_owned());
-                    }
-                }
-                "The server could not save the short link, so it is not used. Try again.".into()
+        if let Some(secret) = &secret {
+            body["secret"] = secret.as_str().into();
+        }
+        let (problem, made_none) = match post(site, &body).await {
+            Err(trouble) => {
+                let unsent = trouble.0 == Reach::Unsent;
+                (trouble, unsent && kept.is_none())
             }
-            (200 | 201, None) => elsewhere(site, &reply),
-            (429, _) => format!(
-                "{} takes no more links from this server for now. Try again in an hour.",
-                name(site)
-            ),
-            _ => format!("{} did not make a link (HTTP {status}).", name(site)),
+            Ok((status, reply)) => {
+                let url = reply["url"].as_str();
+                let why = match (status, url.filter(|url| code(site, url).is_some())) {
+                    (200 | 201, Some(url)) => {
+                        // It comes with a link of this server's. Without it the
+                        // link is someone else's, or the one known already from
+                        // a site that tells its secret once.
+                        let same = known.is_some_and(|known| known.url == url);
+                        let theirs = reply["secret"].as_str().map(str::to_owned);
+                        let secret = theirs.or(secret.clone().filter(|_| same));
+                        match self.keep(record(url, secret.as_deref())).await {
+                            Ok(()) => return Ok((url.to_owned(), secret)),
+                            Err(Trouble(_, why)) => why.text(),
+                        }
+                    }
+                    (200 | 201, None) => elsewhere(site, &reply),
+                    (429, _) => format!(
+                        "{} takes no more links from this server for now. Try again in an hour.",
+                        name(site)
+                    ),
+                    _ => format!("{} did not make a link (HTTP {status}).", name(site)),
+                };
+                // One handed out before stays, whatever is wrong now.
+                let old = known.is_some() && reply["secret"].as_str() == secret.as_deref();
+                let gone = !old && discard(site, &reply).await;
+                let made_none = match status {
+                    200 | 201 => gone,
+                    // This request made none; one before it may have.
+                    400..=499 => kept.is_none(),
+                    // Whoever answers for the site may not know what it did.
+                    _ => false,
+                };
+                let why = Refused::Unavailable(why);
+                (Trouble(reach(status), why), made_none)
+            }
         };
-        discard(site, &reply).await;
-        Err(Trouble(reach(status), Refused::Unavailable(problem)))
+        if made_none
+            && known.is_none()
+            && let Ok(Some(Kept { row, .. })) = self.kept(key).await
+        {
+            // Left behind, it would only be asked for once more.
+            let _ = self.save(json!({"op":"invite.unlinked","row":row})).await;
+        }
+        Err(problem)
     }
 
     /// The links to take down: those of revoked invites, and those the site
@@ -535,16 +664,20 @@ impl ShortLinks {
     async fn dead(&self) -> Result<Vec<Due>, Refused> {
         self.with(|db| {
             db.prepare(
-                "SELECT l.rowid,l.site,l.ends,l.url,l.secret FROM invite_links l
+                "SELECT l.rowid,l.site,l.token,l.address,l.fingerprint,l.ends,l.url,l.secret
+                FROM invite_links l
                 JOIN invites i USING (token) WHERE i.revoked_at IS NOT NULL
                 OR (i.expires_at<?1-?2 AND (l.ends IS NULL OR l.ends>?1))",
             )?
             .query_map([now(), OUTLASTS_MS], |r| {
-                let (url, secret) = (r.get(3)?, r.get(4)?);
+                let (url, secret) = (r.get(6)?, r.get(7)?);
                 Ok(Due {
                     row: r.get(0)?,
                     site: r.get(1)?,
-                    ends: r.get(2)?,
+                    token: r.get(2)?,
+                    address: r.get(3)?,
+                    fingerprint: r.get(4)?,
+                    ends: r.get(5)?,
                     what: What::Drop { url, secret },
                 })
             })?
@@ -554,16 +687,16 @@ impl ShortLinks {
     }
 
     /// The links to ask the configured site for again: those whose invite
-    /// ends later than it knows, soonest needed first, and those it might
-    /// forget. An earlier end needs nothing of it: the server refuses the
+    /// ends later than it knows, soonest needed first, those it might forget,
+    /// and those whose answer was lost. An earlier end needs nothing of it: the server refuses the
     /// invite from then on, whatever the site still shows.
     async fn behind(&self, site: String, fingerprint: String) -> Result<Vec<Due>, Refused> {
         self.with(move |db| {
             db.prepare(
-                "SELECT l.rowid,i.expires_at,l.token,l.address FROM invite_links l
+                "SELECT l.rowid,l.site,l.token,l.address,l.fingerprint,i.expires_at FROM invite_links l
                 JOIN invites i USING (token) WHERE l.site=?1 AND l.fingerprint=?2
                 AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>?3)
-                AND (l.asked_at<?3-?4 OR (l.ends IS NOT NULL
+                AND (l.url='' OR l.asked_at<?3-?4 OR (l.ends IS NOT NULL
                     AND (i.expires_at IS NULL OR i.expires_at>l.ends)
                     AND (l.asked_at<?3-?5 OR l.ends<?3+?6)))
                 ORDER BY l.ends IS NULL,l.ends",
@@ -571,12 +704,14 @@ impl ShortLinks {
             .query_map(
                 params![site, fingerprint, now(), REFRESH_MS, AGAIN_MS, NEAR_MS],
                 |r| {
-                    let (token, address) = (r.get(2)?, r.get(3)?);
                     Ok(Due {
                         row: r.get(0)?,
-                        site: site.clone(),
-                        ends: r.get(1)?,
-                        what: What::Ask { token, address },
+                        site: r.get(1)?,
+                        token: r.get(2)?,
+                        address: r.get(3)?,
+                        fingerprint: r.get(4)?,
+                        ends: r.get(5)?,
+                        what: What::Ask,
                     })
                 },
             )?
@@ -596,28 +731,36 @@ impl ShortLinks {
         may
     }
 
-    async fn settle(&self, due: &Due, fingerprint: &str) -> Result<(), Trouble> {
+    async fn settle(&self, due: &Due) -> Result<(), Trouble> {
         let _one = self.one.lock().await;
-        match &due.what {
-            What::Drop { url, secret } => {
-                // Without the secret someone else made the link first, usually
-                // the desktop app, which deletes it itself.
-                let done = match (secret, code(&due.site, url)) {
-                    (Some(secret), Some(code)) => take_down(&due.site, code, secret).await,
-                    _ => Ok(()),
-                };
-                // Past its own end the site has forgotten it, or is gone too.
-                if done.is_ok() || due.ends.is_some_and(|ends| ends <= now()) {
-                    self.save(json!({"op":"invite.unlinked","row":due.row}))
-                        .await?;
-                }
-                done
-            }
-            What::Ask { token, address } => {
-                let asked = self.ask(token, &due.site, address, fingerprint, due.ends);
-                asked.await.map(|_| ())
-            }
+        let ask = || {
+            self.ask(
+                &due.token,
+                &due.site,
+                &due.address,
+                &due.fingerprint,
+                due.ends,
+            )
+        };
+        let What::Drop { url, secret } = &due.what else {
+            return ask().await.map(|_| ());
+        };
+        // Past its own end the site has forgotten it, or is gone too.
+        let over = due.ends.is_some_and(|ends| ends <= now());
+        let done = match url.is_empty() {
+            true if over => Ok(()),
+            // Whether it was made, and under which code, only asking tells.
+            true => match ask().await {
+                Ok((url, secret)) => withdraw(&due.site, &url, secret.as_deref()).await,
+                Err(trouble) => Err(trouble),
+            },
+            false => withdraw(&due.site, url, secret.as_deref()).await,
+        };
+        if done.is_ok() || over {
+            self.save(json!({"op":"invite.unlinked","row":due.row}))
+                .await?;
         }
+        done
     }
 
     /// Takes down the links that are over, and tells the site of those whose
@@ -631,7 +774,7 @@ impl ShortLinks {
         let (site, fingerprint) = (self.site().await?, self.fingerprint());
         let mut dues = self.dead().await?;
         if !site.is_empty() {
-            dues.extend(self.behind(site, fingerprint.clone()).await?);
+            dues.extend(self.behind(site, fingerprint).await?);
         }
         {
             let (mut waits, now) = (self.waits.lock().expect("waits"), Instant::now());
@@ -646,10 +789,10 @@ impl ShortLinks {
             if (self.waits.lock().expect("waits")).waiting(&keys, Instant::now()) {
                 continue;
             }
-            if matches!(due.what, What::Ask { .. }) && !self.may_ask() {
+            if due.asks() && !self.may_ask() {
                 continue;
             }
-            let done = self.settle(&due, &fingerprint).await;
+            let done = self.settle(&due).await;
             let mut waits = self.waits.lock().expect("waits");
             match done {
                 Ok(()) => keys.iter().for_each(|key| {
@@ -661,7 +804,7 @@ impl ShortLinks {
                     let first = match reach {
                         Reach::Link => first,
                         Reach::Method => waits.failed(&keys[1], every, now),
-                        Reach::Site => waits.failed(&keys[2], every, now),
+                        Reach::Site | Reach::Unsent => waits.failed(&keys[2], every, now),
                     };
                     if first {
                         new.push(why.text());
@@ -707,10 +850,16 @@ fn name(site: &str) -> &str {
 }
 
 /// One request to the site: its status and the JSON of its reply.
-async fn send(site: &str, ask: Request<Full<Bytes>>) -> Result<(u16, Value), Trouble> {
+async fn send(site: &str, mut ask: Request<Full<Bytes>>) -> Result<(u16, Value), Trouble> {
+    let sent = fetch::Sent::default();
+    ask.extensions_mut().insert(sent.clone());
     let away = |why: String| {
         let why = format!("{} could not be reached: {why}", name(site));
-        Trouble(Reach::Site, Refused::Unavailable(why))
+        let reach = match sent.maybe() {
+            true => Reach::Site,
+            false => Reach::Unsent,
+        };
+        Trouble(reach, Refused::Unavailable(why))
     };
     let reply = tokio::time::timeout(TIMEOUT, fetch::exchange(ask, None, 16 * 1024))
         .await
@@ -727,6 +876,9 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    /// The status of an answer that never arrives.
+    const LOST: u16 = 0;
 
     /// `Keeper::Test`: what the service does with a record from the panel.
     pub(super) fn keep(
@@ -769,6 +921,8 @@ mod tests {
         origin: String,
         asked: Arc<Mutex<Vec<Asked>>>,
         answer: Arc<Mutex<Answer>>,
+        /// How many saves still fail.
+        refusals: Arc<AtomicUsize>,
     }
 
     impl Drop for Stand {
@@ -803,10 +957,13 @@ mod tests {
                                 let asked = (method, path, auth, body);
                                 let (status, body) = say.lock().unwrap()(&asked);
                                 seen.lock().unwrap().push(asked);
+                                if status == LOST {
+                                    return Err(std::io::Error::other("hung up"));
+                                }
                                 let mut reply =
                                     hyper::Response::new(Full::new(Bytes::from(body.to_string())));
                                 *reply.status_mut() = status.try_into().unwrap();
-                                Ok::<_, std::convert::Infallible>(reply)
+                                Ok(reply)
                             }
                         });
                     tokio::spawn(
@@ -831,8 +988,9 @@ mod tests {
                 expires_at: 0,
                 problem: String::new(),
             };
+            let refusals = Arc::new(AtomicUsize::new(refusals));
             let links = Arc::new(ShortLinks::kept_by(
-                Keeper::Test(db.clone(), AtomicUsize::new(refusals)),
+                Keeper::Test(db.clone(), refusals.clone()),
                 db.clone(),
                 Arc::new(RwLock::new(certificate)),
             ));
@@ -843,6 +1001,7 @@ mod tests {
                 origin,
                 asked,
                 answer,
+                refusals,
             }
         }
 
@@ -850,7 +1009,8 @@ mod tests {
             *self.answer.lock().unwrap() = Box::new(answer);
         }
 
-        /// Makes links as the website does, at `origin`, each with the code of its token.
+        /// Makes links at `origin`, each with the code of its token, as a site
+        /// does that makes its own secrets and takes no notice of ours.
         fn works_at(&self, origin: &str) {
             let origin = origin.to_owned();
             self.answers(move |(method, _, _, body)| match method.as_str() {
@@ -889,6 +1049,17 @@ mod tests {
             let db = self.db.lock().unwrap();
             db.query_row("SELECT count(*) FROM invite_links", [], |r| r.get(0))
                 .unwrap()
+        }
+
+        /// The link and secret kept for each address of an invite.
+        fn kept(&self, token: &str) -> Vec<(String, Option<String>)> {
+            let db = self.db.lock().unwrap();
+            db.prepare("SELECT url,secret FROM invite_links WHERE token=?1 ORDER BY rowid")
+                .unwrap()
+                .query_map([token], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
         }
 
         /// The method and path of each request since this was last asked.
@@ -945,25 +1116,39 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_link_is_saved_or_taken_down() {
+        const WHY: &str = "The server could not save the short link, so it is not used. Try again.";
         // Saving fails twice and then works.
         let site = Stand::new(2).await;
         site.invite("tokena", None);
         site.works_at(&site.origin);
         let url = format!("{}/invite/codetokena", site.origin);
-        assert_eq!(site.links.make("tokena", "den.example").await, Ok(url));
-        assert_eq!(
-            (site.seen(), site.rows()),
-            (vec!["POST tokena".to_owned()], 1)
-        );
-        // It never works.
+        let made = site.links.make("tokena", "den.example").await;
+        assert_eq!(made, Ok(url.clone()));
+        assert_eq!(site.seen(), ["POST tokena"]);
+        // The secret is the one this site made.
+        assert_eq!(site.kept("tokena"), [(url, Some("s1".into()))]);
+        // It never works: the site is not asked.
         let site = Stand::new(usize::MAX).await;
         site.invite("tokena", None);
         site.works_at(&site.origin);
-        let why = "The server could not save the short link, so it is not used. Try again.";
         let refused = site.links.make("tokena", "den.example").await;
-        assert_eq!(refused, Err(Refused::Unavailable(why.into())));
-        assert_eq!(site.seen(), ["POST tokena", "DELETE /codetokenaBearer s1"]);
-        assert_eq!(site.rows(), 0);
+        assert_eq!(refused, Err(Refused::Unavailable(WHY.into())));
+        assert_eq!((site.seen(), site.rows()), (vec![], 0));
+        // It stops working while the site makes the link.
+        let (refusals, code) = (
+            site.refusals.clone(),
+            format!("{}/invite/abcd", site.origin),
+        );
+        refusals.store(0, Ordering::SeqCst);
+        site.answers(move |(method, ..)| {
+            if method == "POST" {
+                refusals.store(usize::MAX, Ordering::SeqCst);
+            }
+            (201, json!({"url":code,"secret":"s1"}))
+        });
+        let refused = site.links.make("tokena", "den.example").await;
+        assert_eq!(refused, Err(Refused::Unavailable(WHY.into())));
+        assert_eq!(site.seen(), ["POST tokena", "DELETE /abcdBearer s1"]);
     }
 
     #[tokio::test]
@@ -978,7 +1163,7 @@ mod tests {
                 .is_err()
         );
         for _ in 0..100 {
-            if site.rows() == 1 {
+            if site.kept("tokena").iter().any(|(url, _)| !url.is_empty()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1216,27 +1401,228 @@ mod tests {
             assert!(site.links.make(token, "den.example").await.is_ok());
         }
         assert_eq!(site.seen(), [""; 0]);
-        // What is kept is the latest end the site was given.
-        let record = json!({"op":"invite.linked","token":"earlier","site":site.origin,"address":"den.example:9987",
-            "fingerprint":"aabb","url":format!("{}/invite/codeearlier", site.origin),"ends":5});
-        let ends = |record: &Value| -> Option<i64> {
-            keep(&site.db, &AtomicUsize::new(0), record.clone()).unwrap();
+        // Asked for again after 30 days, it keeps the later end it has there.
+        let ends = |token: &str| -> Option<i64> {
+            let sql = "SELECT ends FROM invite_links WHERE token=?1";
             let db = site.db.lock().unwrap();
-            db.query_row(
-                "SELECT ends FROM invite_links WHERE token='earlier'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
+            db.query_row(sql, [token], |r| r.get(0)).unwrap()
         };
-        assert!(ends(&record) > Some(now()));
-        let mut new = record.clone();
-        new["secret"] = "s2".into();
-        assert_eq!(ends(&new), Some(5));
-        new["secret"] = Value::Null;
-        new["ends"] = Value::Null;
-        assert_eq!(ends(&new), None);
-        assert_eq!(ends(&record), None);
+        let before = ends("earlier");
+        site.sql(&format!(
+            "UPDATE invite_links SET asked_at={} WHERE token IN ('earlier','endless')",
+            now() - 31 * DAY
+        ));
+        assert_eq!(site.links.tidy().await.unwrap(), [""; 0]);
+        let asked = std::mem::take(&mut *site.asked.lock().unwrap());
+        let sent = |token: &str| {
+            let (.., body) = asked
+                .iter()
+                .find(|(.., body)| body["token"] == token)
+                .unwrap();
+            body["expiresAt"].as_i64()
+        };
+        assert_eq!(
+            (asked.len(), sent("earlier"), sent("endless")),
+            (2, before, None)
+        );
+        assert_eq!((ends("earlier"), ends("endless")), (before, None));
+    }
+
+    /// Invid's website, as far as short links go: who may delete one is
+    /// settled by the secret it was made with.
+    #[derive(Clone, Default)]
+    struct Website {
+        /// Address and token, code, and secret of each link.
+        links: Arc<Mutex<Vec<(String, String, String)>>>,
+        /// How many links it made.
+        made: Arc<AtomicUsize>,
+        /// Whether its answers to POST get lost.
+        lost: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Website {
+        fn at(site: &Stand) -> Self {
+            let (web, origin) = (Self::default(), site.origin.clone());
+            let here = web.clone();
+            site.answers(move |(method, path, auth, body)| {
+                let mut links = here.links.lock().unwrap();
+                if method == "DELETE" {
+                    let before = links.len();
+                    links.retain(|(_, code, secret)| {
+                        !(path.ends_with(code.as_str()) && *auth == format!("Bearer {secret}"))
+                    });
+                    let gone = if links.len() < before { 200 } else { 404 };
+                    return (gone, Value::Null);
+                }
+                let key = format!("{} {}", body["address"], body["token"]);
+                let sent = body["secret"].as_str().expect("a secret").to_owned();
+                assert_eq!(sent.len(), 43);
+                if !links.iter().any(|(at, ..)| *at == key) {
+                    let code = format!("code{}", here.made.fetch_add(1, Ordering::SeqCst));
+                    links.push((key.clone(), code, sent.clone()));
+                }
+                let (_, code, secret) = links.iter().find(|(at, ..)| *at == key).unwrap();
+                let url = format!("{origin}/invite/{code}");
+                match (here.lost.load(Ordering::SeqCst), *secret == sent) {
+                    (true, _) => (LOST, Value::Null),
+                    (_, true) => (201, json!({"url":url,"secret":secret})),
+                    (_, false) => (200, json!({"url":url})),
+                }
+            });
+            web
+        }
+
+        fn lose(&self, lost: bool) {
+            self.lost.store(lost, Ordering::SeqCst);
+        }
+
+        fn secrets(&self) -> Vec<String> {
+            let links = self.links.lock().unwrap();
+            links.iter().map(|(.., secret)| secret.clone()).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_whose_answer_was_lost_is_still_this_servers() {
+        let site = Stand::new(0).await;
+        let web = Website::at(&site);
+        for token in ["again", "tidied", "revoked"] {
+            site.invite(token, None);
+            web.lose(true);
+            assert!(site.links.make(token, "den.example").await.is_err());
+            let secret = web.secrets().pop().unwrap();
+            // Kept before the answer, and not shown as a link.
+            assert_eq!(site.kept(token), [(String::new(), Some(secret.clone()))]);
+            let mut shown = json!([{"token":token}]);
+            assert!(site.links.show(&mut shown).await.unwrap());
+            assert_eq!(shown, json!([{"token":token}]));
+            web.lose(false);
+            let kept = match token {
+                // Get link once more: the same link and secret as the first time.
+                "again" => {
+                    let url = site.links.make(token, "den.example").await.unwrap();
+                    vec![(url, Some(secret))]
+                }
+                // Nobody asks: the server does.
+                "tidied" => {
+                    assert_eq!(site.links.tidy().await.unwrap(), [""; 0]);
+                    vec![(format!("{}/invite/code1", site.origin), Some(secret))]
+                }
+                _ => {
+                    site.revoke(token);
+                    assert_eq!(site.links.tidy().await.unwrap(), [""; 0]);
+                    vec![]
+                }
+            };
+            assert_eq!(site.kept(token), kept);
+        }
+        assert_eq!(
+            (web.secrets().len(), web.made.load(Ordering::SeqCst)),
+            (2, 3)
+        );
+        for token in ["again", "tidied"] {
+            site.revoke(token);
+        }
+        assert_eq!(site.links.tidy().await.unwrap(), [""; 0]);
+        assert_eq!((web.secrets().len(), site.rows()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_keeping_the_secret_and_asking_leaves_no_link_behind() {
+        let site = Stand::new(0).await;
+        let web = Website::at(&site);
+        let secret = "s".repeat(43);
+        for (token, ends) in [("live", None), ("revoked", None), ("ended", Some(-MINUTE))] {
+            site.invite(token, None);
+            site.link(token, &site.origin, ends, 0);
+        }
+        site.sql(&format!("UPDATE invite_links SET url='',secret='{secret}'"));
+        site.revoke("revoked");
+        site.revoke("ended");
+        let url = site.links.make("live", "den.example").await.unwrap();
+        assert_eq!(site.kept("live"), [(url, Some(secret.clone()))]);
+        site.seen();
+        // Only asking tells whether it was made. One past its end is not asked for.
+        let bearer = format!("Bearer {secret}");
+        assert_eq!(
+            site.tidied().await,
+            (
+                vec!["POST revoked".into(), format!("DELETE /code1{bearer}")],
+                0
+            )
+        );
+        assert_eq!((web.secrets(), site.rows()), (vec![secret], 1));
+    }
+
+    #[tokio::test]
+    async fn a_link_someone_else_made_is_left_to_them() {
+        let site = Stand::new(0).await;
+        let web = Website::at(&site);
+        site.invite("theirs", None);
+        let theirs = (
+            "\"den.example:9987\" \"theirs\"".into(),
+            "code9".into(),
+            "x".into(),
+        );
+        web.links.lock().unwrap().push(theirs);
+        let url = site.links.make("theirs", "den.example").await.unwrap();
+        assert_eq!(site.kept("theirs"), [(url, None)]);
+        site.revoke("theirs");
+        site.seen();
+        assert_eq!(site.tidied().await, (vec![], 0));
+        assert_eq!((web.secrets(), site.rows()), (vec!["x".into()], 0));
+    }
+
+    #[tokio::test]
+    async fn a_link_the_site_makes_anew_is_this_servers_too() {
+        let site = Stand::new(0).await;
+        let web = Website::at(&site);
+        site.invite("tokena", None);
+        // Its link ended and the site forgot it; the invite then got a later end.
+        site.link("tokena", &site.origin, Some(-MINUTE), 61 * MINUTE);
+        site.sql(&format!(
+            "UPDATE invite_links SET secret='{}'",
+            "s".repeat(43)
+        ));
+        web.lose(true);
+        assert_eq!(site.links.tidy().await.unwrap().len(), 1);
+        assert_eq!(web.secrets().len(), 1);
+        web.lose(false);
+        site.revoke("tokena");
+        site.waited();
+        assert_eq!(site.links.tidy().await.unwrap(), [""; 0]);
+        assert_eq!((web.secrets().len(), site.rows()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_of_a_link_that_was_certainly_not_made() {
+        let site = Stand::new(0).await;
+        site.invite("tokena", None);
+        for (status, rows) in [(400, 0), (404, 0), (429, 0), (502, 1)] {
+            site.answers(move |_| (status, Value::Null));
+            assert!(site.links.make("tokena", "den.example").await.is_err());
+            assert_eq!(site.rows(), rows, "{status}");
+        }
+        // After an answer that says nothing, a refusal doesn't settle it.
+        site.answers(|_| (429, Value::Null));
+        assert!(site.links.make("tokena", "den.example").await.is_err());
+        assert_eq!(site.rows(), 1);
+        site.sql("DELETE FROM invite_links; UPDATE settings SET value='http://127.0.0.1:1' WHERE key='inviteSite'");
+        assert!(site.links.make("tokena", "den.example").await.is_err());
+        assert_eq!(site.rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_link_in_use_outlives_trouble_with_asking_again() {
+        let site = Stand::new(0).await;
+        site.invite("tokena", None);
+        site.link("tokena", &site.origin, None, 31 * DAY);
+        let kept = site.kept("tokena");
+        // The site answers as to its maker, but under another name.
+        let url = "https://voice.invid.au/invite/codetokena";
+        site.answers(move |_| (201, json!({"url":url,"secret":"s1"})));
+        assert_eq!(site.tidied().await, (vec!["POST tokena".into()], 1));
+        assert_eq!(site.kept("tokena"), kept);
     }
 
     #[tokio::test]
