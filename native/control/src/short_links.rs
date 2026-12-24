@@ -530,7 +530,7 @@ impl ShortLinks {
     }
 
     /// The links to take down: those of revoked invites, and those the site
-    /// would keep though their invite ended a day ago. It never shortens a
+    /// would keep though their invite ended a day ago. The site never shortens a
     /// link's life, and the secret can end it once, not at each change.
     async fn dead(&self) -> Result<Vec<Due>, Refused> {
         self.with(|db| {
