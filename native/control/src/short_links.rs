@@ -380,6 +380,8 @@ mod tests {
             (" https://Voice.Invid.au/ ", "https://voice.invid.au"),
             ("https://dev.invid.au:8443", "https://dev.invid.au:8443"),
             ("http://127.0.0.1:3000", "http://127.0.0.1:3000"),
+            ("http://[::1]:3000", "http://[::1]:3000"),
+            ("http://localhost:3000", "http://localhost:3000"),
             ("", ""),
         ] {
             assert_eq!(site(given).as_deref(), Some(kept));
@@ -387,6 +389,10 @@ mod tests {
         for bad in [
             "voice.invid.au",
             "http://voice.invid.au",
+            "http://127.0.0.1.nip.io",
+            "http://127.example.org:3000",
+            "http://localhost.example.org",
+            "http://[2001:db8::1]:3000",
             "https://voice.invid.au/x",
             "https://voice.invid.au?x",
             "https://me@voice.invid.au",
