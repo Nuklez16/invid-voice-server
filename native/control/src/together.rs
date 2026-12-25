@@ -72,6 +72,7 @@ const TWITCH_PAGES: &[&str] = &[
     "jobs",
     "login",
     "logout",
+    "messages",
     "moderator",
     "payments",
     "popout",
@@ -91,10 +92,11 @@ const TWITCH_PAGES: &[&str] = &[
     "wallet",
 ];
 
-/// A Twitch channel's name in lower case, if `segment` is one.
+/// A Twitch channel's name in lower case, if `segment` is one. New names
+/// have at least 4 characters, but older ones have 3.
 fn twitch_channel(segment: &str) -> Option<String> {
     let name = segment.to_ascii_lowercase();
-    ((4..=25).contains(&name.len())
+    ((3..=25).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !TWITCH_PAGES.contains(&name.as_str()))
     .then_some(name)
@@ -262,9 +264,18 @@ impl Session {
             "queue":self.queue.iter().map(Item::to_json).collect::<Vec<_>>()})
     }
 
-    /// The capabilities an app needs to play the current item and the queue.
-    fn needed_caps(&self) -> impl Iterator<Item = &'static str> {
-        (self.current.iter().chain(&self.queue)).filter_map(|item| needed_cap(item.link.provider))
+    /// The capabilities an app needs to play the current item and the queue,
+    /// each once.
+    fn needed_caps(&self) -> Vec<&'static str> {
+        let mut caps = Vec::new();
+        for item in self.current.iter().chain(&self.queue) {
+            if let Some(cap) = needed_cap(item.link.provider)
+                && !caps.contains(&cap)
+            {
+                caps.push(cap);
+            }
+        }
+        caps
     }
 
     /// The next queued item plays from the start, or nothing does.
@@ -292,7 +303,7 @@ pub struct Caller<'a> {
 impl Caller<'_> {
     /// Refused unless the caller's app plays everything in `session`.
     fn plays(&self, session: &Session) -> Result<(), Refusal> {
-        if session.needed_caps().all(|cap| (self.able)(self.user, cap)) {
+        if (session.needed_caps().iter()).all(|cap| (self.able)(self.user, cap)) {
             return Ok(());
         }
         Err(unsupported(OLD_APP, vec![self.user]))
@@ -722,7 +733,7 @@ impl Together {
     fn keep(&mut self, mut stays: impl FnMut(&str, u64, &[&str]) -> bool) -> Vec<String> {
         let mut changed = Vec::new();
         for (channel, session) in &mut self.sessions {
-            let caps: Vec<&str> = session.needed_caps().collect();
+            let caps = session.needed_caps();
             let before = session.viewers.len();
             (session.viewers).retain(|user| stays(channel, *user, &caps));
             if session.viewers.len() != before {
@@ -929,6 +940,8 @@ mod tests {
         let digits = "9".repeat(20);
         for (url, media, canonical) in [
             ("https://twitch.tv/name", "channel/name", "name"),
+            // Older names have 3 characters.
+            ("https://www.twitch.tv/xQc", "channel/xqc", "xqc"),
             (
                 "https://www.twitch.tv/Some_Channel1",
                 "channel/some_channel1",
@@ -984,7 +997,7 @@ mod tests {
         for url in [
             "https://twitch.tv".to_owned(),
             "https://www.twitch.tv/".into(),
-            "https://twitch.tv/abc".into(),
+            "https://twitch.tv/ab".into(),
             format!("https://twitch.tv/{}", "a".repeat(26)),
             "https://twitch.tv/some-name".into(),
             "https://twitch.tv/some.name".into(),
@@ -1019,7 +1032,7 @@ mod tests {
         }
         for page in TWITCH_PAGES {
             // Each entry could pass for a channel, so is needed in the list.
-            assert!((4..=25).contains(&page.len()), "{page}");
+            assert!((3..=25).contains(&page.len()), "{page}");
             assert_eq!(parse_link(&format!("https://twitch.tv/{page}")), None);
             let upper = page.to_uppercase();
             assert_eq!(parse_link(&format!("https://twitch.tv/{upper}/")), None);
@@ -1820,7 +1833,10 @@ mod tests {
         // Once Cy stops watching, it is taken.
         ask(&mut t, mixed(CY), json!({"op":"watch.leave"})).unwrap();
         ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":LIVE})).unwrap();
-        assert_eq!(session(&t).queue.len(), 2);
+        ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":VOD})).unwrap();
+        assert_eq!(session(&t).queue.len(), 3);
+        // However many items need it, a capability is asked about once.
+        assert_eq!(session(&t).needed_caps(), ["watch.twitch"]);
     }
 
     #[test]
