@@ -8,7 +8,7 @@ import { readFeed, UPDATE_ORIGIN } from '../src/updater.ts';
 const directory = process.argv[2];
 const text = process.env.SIGNED_FIXTURE;
 const { version, packages } = readFeed(text);
-assert.equal(version, '1.7.0');
+assert.equal(version, '1.8.0');
 for (const [key, suffix] of [['win-x64', '.zip'], ['linux-x64', '.tar.gz']]) {
   const name = `invid-voice-server-${version}-${key}${suffix}`;
   const bytes = readFileSync(join(directory, name));
