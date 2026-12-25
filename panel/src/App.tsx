@@ -609,7 +609,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "text.bypassSlowmode": ["Bypass slow mode", "Not limited by a channel's slow mode"],
   "thread.create": ["Start threads", "Start threads off messages or the channel"],
   "poll.create": ["Create polls", "Post polls people can vote in"],
-  "watch.start": ["Watch together", "Start a YouTube or SoundCloud session in a voice channel and control it while in charge"],
+  "watch.start": ["Watch together", "Start a YouTube, SoundCloud or Twitch session in a voice channel and control it while in charge"],
   "voice.record": ["Record", "Record a voice channel; everyone in it is shown who is recording"],
   "voice.priority": ["Priority speaker", "Turn everyone else in the channel down while they speak"],
   "voice.whisper": ["Whisper", "Talk privately to chosen people in voice"],

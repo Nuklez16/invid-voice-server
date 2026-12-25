@@ -1,5 +1,5 @@
-//! Watch together: the people in a voice channel play a YouTube or
-//! SoundCloud link in step, each in the provider's own player. The server
+//! Watch together: the people in a voice channel play a YouTube, SoundCloud
+//! or Twitch link in step, each in the provider's own player. The server
 //! holds only the shared state of each channel's session (the queue, who
 //! controls it and where playback is) in memory, and relays it. Nothing here
 //! is stored; a restart forgets every session.
@@ -31,6 +31,81 @@ pub struct Link {
     pub url: String,
 }
 
+impl Link {
+    /// A live stream: it has no position, only playing or paused.
+    pub fn is_live(&self) -> bool {
+        self.provider == "twitch" && self.media_id.starts_with("channel/")
+    }
+}
+
+/// The `client.caps` capability an app needs before it is given items from
+/// `provider`. The first providers need none, as every app with watch
+/// together plays them; an older app sends anything else to the wrong player.
+fn needed_cap(provider: &str) -> Option<&'static str> {
+    match provider {
+        "twitch" => Some("watch.twitch"),
+        _ => None,
+    }
+}
+
+/// First path segments on twitch.tv that are pages of the site and could
+/// otherwise pass for a channel's name.
+const TWITCH_PAGES: &[&str] = &[
+    "about",
+    "activate",
+    "bits",
+    "broadcast",
+    "checkout",
+    "clips",
+    "collections",
+    "communities",
+    "dashboard",
+    "directory",
+    "downloads",
+    "drops",
+    "embed",
+    "event",
+    "events",
+    "following",
+    "friends",
+    "inventory",
+    "jobs",
+    "login",
+    "logout",
+    "messages",
+    "moderator",
+    "payments",
+    "popout",
+    "prime",
+    "products",
+    "redeem",
+    "search",
+    "settings",
+    "signup",
+    "store",
+    "subs",
+    "subscriptions",
+    "team",
+    "turbo",
+    "user",
+    "videos",
+    "wallet",
+];
+
+/// A Twitch channel's name in lower case, if `segment` is one. New names
+/// have at least 4 characters, but older ones have 3.
+fn twitch_channel(segment: &str) -> Option<String> {
+    let name = segment.to_ascii_lowercase();
+    ((3..=25).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !TWITCH_PAGES.contains(&name.as_str()))
+    .then_some(name)
+}
+
+fn twitch_video(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn youtube_id(id: &str) -> bool {
     id.len() == 11
         && id
@@ -45,7 +120,7 @@ fn soundcloud_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// A YouTube or SoundCloud link, checked without fetching anything.
+/// A YouTube, SoundCloud or Twitch link, checked without fetching anything.
 /// Anything else is `None`.
 pub fn parse_link(input: &str) -> Option<Link> {
     let input = input.trim();
@@ -119,6 +194,19 @@ pub fn parse_link(input: &str) -> Option<Link> {
                 }
             })
         }
+        "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" => match segments.as_slice() {
+            ["videos", id] => twitch_video(id).then(|| Link {
+                provider: "twitch",
+                media_id: format!("video/{id}"),
+                url: format!("https://www.twitch.tv/videos/{id}"),
+            }),
+            [channel] => twitch_channel(channel).map(|name| Link {
+                provider: "twitch",
+                media_id: format!("channel/{name}"),
+                url: format!("https://www.twitch.tv/{name}"),
+            }),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -176,6 +264,20 @@ impl Session {
             "queue":self.queue.iter().map(Item::to_json).collect::<Vec<_>>()})
     }
 
+    /// The capabilities an app needs to play the current item and the queue,
+    /// each once.
+    fn needed_caps(&self) -> Vec<&'static str> {
+        let mut caps = Vec::new();
+        for item in self.current.iter().chain(&self.queue) {
+            if let Some(cap) = needed_cap(item.link.provider)
+                && !caps.contains(&cap)
+            {
+                caps.push(cap);
+            }
+        }
+        caps
+    }
+
     /// The next queued item plays from the start, or nothing does.
     fn advance(&mut self, now_ms: u64) {
         self.current = (!self.queue.is_empty()).then(|| self.queue.remove(0));
@@ -186,17 +288,30 @@ impl Session {
 }
 
 /// Who is asking, and what they may do in their voice channel.
-#[derive(Clone, Copy, Debug)]
-pub struct Caller {
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
     pub user: u64,
     /// Holds `watch.start` there.
     pub watch: bool,
     /// Holds the moderator permission needed to take control (`member.mute`).
     pub moderate: bool,
+    /// Whether every device a person (the caller or a viewer) has in that
+    /// channel declared a `client.caps` capability.
+    pub able: &'a dyn Fn(u64, &str) -> bool,
+}
+
+impl Caller<'_> {
+    /// Refused unless the caller's app plays everything in `session`.
+    fn plays(&self, session: &Session) -> Result<(), Refusal> {
+        if (session.needed_caps().iter()).all(|cap| (self.able)(self.user, cap)) {
+            return Ok(());
+        }
+        Err(unsupported(OLD_APP, vec![self.user]))
+    }
 }
 
 /// A request refused: the error code, a message for people, and any
-/// fields that go with it (`controllerId`, `retryAfter`).
+/// fields that go with it (`controllerId`, `retryAfter`, `userIds`).
 #[derive(Debug, PartialEq)]
 pub struct Refusal {
     pub code: &'static str,
@@ -234,6 +349,11 @@ pub struct Done {
 const NO_SESSION: &str = "Nothing is being watched together in this channel.";
 const NOT_CONTROLLER: &str = "Someone else is in control of watch together.";
 const NO_PERMISSION: &str = "You don't have permission to watch together here.";
+const OLD_APP: &str =
+    "Your version of Invid can't play everything in this session. Update Invid to watch.";
+const OLD_APP_ADDING: &str = "Your version of Invid can't play that link. Update Invid to add it.";
+const OLD_VIEWER: &str =
+    "Someone watching has a version of Invid that can't play that link. They need to update Invid.";
 
 /// Every voice channel's session, by channel id.
 #[derive(Default)]
@@ -297,6 +417,7 @@ impl Together {
                 if session.viewers.contains(&caller.user) {
                     return same;
                 }
+                caller.plays(session)?;
                 session.viewers.push(caller.user);
                 changed
             }
@@ -341,6 +462,7 @@ impl Together {
                     return same;
                 }
                 if !session.viewers.contains(&caller.user) {
+                    caller.plays(session)?;
                     session.viewers.push(caller.user);
                 }
                 session.controller = caller.user;
@@ -397,13 +519,18 @@ impl Together {
         match op {
             "watch.play" | "watch.pause" | "watch.seek" => {
                 let at = position()?;
-                if session.current.is_none() {
+                let Some(current) = &session.current else {
                     return Err(Refusal::new("invalid", "Nothing is playing."));
+                };
+                // A live stream only plays or pauses: its position stays 0.
+                let live = current.link.is_live();
+                if live && op == "watch.seek" {
+                    return Ok(Done::default());
                 }
                 if op != "watch.seek" {
                     session.playing = op == "watch.play";
                 }
-                session.position_ms = at;
+                session.position_ms = if live { 0 } else { at };
                 session.at_ms = now_ms;
                 changed
             }
@@ -480,13 +607,26 @@ impl Together {
             .and_then(parse_link)
             .ok_or(Refusal::new(
                 "invalid",
-                "Only YouTube and SoundCloud links can be watched together.",
+                "Only YouTube, SoundCloud and Twitch links can be watched together.",
             ))?;
         if session.is_some_and(|s| s.queue.len() >= QUEUE_MAX) {
             return Err(Refusal::new(
                 "invalid",
                 "The queue is full: at most 50 items can wait.",
             ));
+        }
+        if let Some(cap) = needed_cap(link.provider) {
+            if !(caller.able)(caller.user, cap) {
+                return Err(unsupported(OLD_APP_ADDING, vec![caller.user]));
+            }
+            let old: Vec<u64> = (session.iter())
+                .flat_map(|s| &s.viewers)
+                .copied()
+                .filter(|user| !(caller.able)(*user, cap))
+                .collect();
+            if !old.is_empty() {
+                return Err(unsupported(OLD_VIEWER, old));
+            }
         }
         // Paced like posting: so many links in a window.
         let times = self.adds.entry(caller.user).or_default();
@@ -577,10 +717,25 @@ impl Together {
     /// or disconnecting, is the same as `watch.leave`. Returns the channels
     /// whose state changed.
     pub fn retain(&mut self, mut present: impl FnMut(&str, u64) -> bool) -> Vec<String> {
+        self.keep(|channel, user, _| present(channel, user))
+    }
+
+    /// Keep only viewers whose apps play everything in their session
+    /// (`able(channel, user, cap)`: every device they have in the channel
+    /// declared it). Someone who moves to an older app, or whose app takes a
+    /// capability back, stops watching as if by `watch.leave`. Returns the
+    /// channels whose state changed.
+    pub fn retain_able(&mut self, able: impl Fn(&str, u64, &str) -> bool) -> Vec<String> {
+        self.keep(|channel, user, caps| caps.iter().all(|cap| able(channel, user, cap)))
+    }
+
+    /// Keep the viewers `stays(channel, user, needed caps)` holds for.
+    fn keep(&mut self, mut stays: impl FnMut(&str, u64, &[&str]) -> bool) -> Vec<String> {
         let mut changed = Vec::new();
         for (channel, session) in &mut self.sessions {
+            let caps = session.needed_caps();
             let before = session.viewers.len();
-            session.viewers.retain(|user| present(channel, *user));
+            (session.viewers).retain(|user| stays(channel, *user, &caps));
             if session.viewers.len() != before {
                 changed.push(channel.clone());
             }
@@ -594,6 +749,16 @@ impl Together {
 
 fn no_session() -> Refusal {
     Refusal::new("not_found", NO_SESSION)
+}
+
+/// Refused for want of a capability; `userIds` says whose app lacks it.
+fn unsupported(message: &'static str, mut users: Vec<u64>) -> Refusal {
+    users.sort_unstable();
+    Refusal {
+        code: "unsupported",
+        message,
+        extra: json!({"userIds":users}),
+    }
 }
 
 /// Only the controller, whatever they may do now.
@@ -627,11 +792,12 @@ mod tests {
     const ROOM: &str = "lobby";
     const ID: &str = "M7lc1UVf-VE";
 
-    fn who(user: u64) -> Caller {
+    fn who(user: u64) -> Caller<'static> {
         Caller {
             user,
             watch: true,
             moderate: false,
+            able: &|_, _| true,
         }
     }
 
@@ -766,6 +932,111 @@ mod tests {
         }
         let long = "a".repeat(100);
         assert!(parse_link(&format!("https://soundcloud.com/{long}/{long}")).is_some());
+    }
+
+    #[test]
+    fn every_accepted_twitch_form_is_made_canonical() {
+        let longest = "a".repeat(25);
+        let digits = "9".repeat(20);
+        for (url, media, canonical) in [
+            ("https://twitch.tv/name", "channel/name", "name"),
+            // Older names have 3 characters.
+            ("https://www.twitch.tv/xQc", "channel/xqc", "xqc"),
+            (
+                "https://www.twitch.tv/Some_Channel1",
+                "channel/some_channel1",
+                "some_channel1",
+            ),
+            ("https://m.twitch.tv/name/", "channel/name", "name"),
+            ("http://twitch.tv/name", "channel/name", "name"),
+            ("HTTPS://WWW.Twitch.TV/NAME", "channel/name", "name"),
+            (
+                "https://www.twitch.tv/name?referrer=raid#chat",
+                "channel/name",
+                "name",
+            ),
+            (
+                &format!("https://twitch.tv/{longest}"),
+                &format!("channel/{longest}"),
+                &longest,
+            ),
+            ("https://twitch.tv/videos/1", "video/1", "videos/1"),
+            (
+                "https://www.twitch.tv/videos/2345678901?t=1h2m3s",
+                "video/2345678901",
+                "videos/2345678901",
+            ),
+            ("https://m.twitch.tv/videos/12/", "video/12", "videos/12"),
+            (
+                &format!("https://twitch.tv/videos/{digits}"),
+                &format!("video/{digits}"),
+                &format!("videos/{digits}"),
+            ),
+        ] {
+            assert_eq!(
+                parse_link(url),
+                Some(Link {
+                    provider: "twitch",
+                    media_id: media.into(),
+                    url: format!("https://www.twitch.tv/{canonical}"),
+                }),
+                "{url}"
+            );
+        }
+        assert!(parse_link("https://twitch.tv/name").unwrap().is_live());
+        assert!(!parse_link("https://twitch.tv/videos/1").unwrap().is_live());
+        assert!(
+            !parse_link("https://soundcloud.com/channel/x")
+                .unwrap()
+                .is_live()
+        );
+    }
+
+    #[test]
+    fn other_twitch_links_are_refused() {
+        for url in [
+            "https://twitch.tv".to_owned(),
+            "https://www.twitch.tv/".into(),
+            "https://twitch.tv/ab".into(),
+            format!("https://twitch.tv/{}", "a".repeat(26)),
+            "https://twitch.tv/some-name".into(),
+            "https://twitch.tv/some.name".into(),
+            "https://twitch.tv/n%61me".into(),
+            "https://twitch.tv/naïve".into(),
+            "https://twitch.tv//name".into(),
+            "https://twitch.tv/name//".into(),
+            "https://twitch.tv/name/videos".into(),
+            "https://twitch.tv/name/about".into(),
+            "https://twitch.tv/videos".into(),
+            "https://twitch.tv/videos/".into(),
+            "https://twitch.tv/videos/12a".into(),
+            "https://twitch.tv/videos/-1".into(),
+            "https://twitch.tv/videos/1/2".into(),
+            "https://twitch.tv/Videos/1".into(),
+            format!("https://twitch.tv/videos/{}", "1".repeat(21)),
+            "https://twitch.tv/name/v/123".into(),
+            "https://clips.twitch.tv/SomeClipSlug".into(),
+            "https://www.twitch.tv/name/clip/SomeClipSlug".into(),
+            "https://player.twitch.tv/?channel=name".into(),
+            "https://www.twitch.tv/popout/name/chat".into(),
+            "https://www.twitch.tv.evil.example/name".into(),
+            "https://user@www.twitch.tv/name".into(),
+            "https://www.twitch.tv:443/name".into(),
+            "ftp://www.twitch.tv/name".into(),
+            "www.twitch.tv/name".into(),
+            // Pages of the site too short to be a channel anyway.
+            "https://www.twitch.tv/p".into(),
+            "https://www.twitch.tv/u".into(),
+        ] {
+            assert_eq!(parse_link(&url), None, "{url}");
+        }
+        for page in TWITCH_PAGES {
+            // Each entry could pass for a channel, so is needed in the list.
+            assert!((3..=25).contains(&page.len()), "{page}");
+            assert_eq!(parse_link(&format!("https://twitch.tv/{page}")), None);
+            let upper = page.to_uppercase();
+            assert_eq!(parse_link(&format!("https://twitch.tv/{upper}/")), None);
+        }
     }
 
     #[test]
@@ -1463,5 +1734,153 @@ mod tests {
                 .code,
             "invalid"
         );
+    }
+
+    const LIVE: &str = "https://www.twitch.tv/some_channel";
+    const VOD: &str = "https://www.twitch.tv/videos/123";
+
+    /// Only Cy's app lacks what Twitch needs.
+    fn not_cy(user: u64, cap: &str) -> bool {
+        user != CY && cap == "watch.twitch"
+    }
+
+    fn mixed(user: u64) -> Caller<'static> {
+        Caller {
+            able: &not_cy,
+            ..who(user)
+        }
+    }
+
+    #[test]
+    fn a_live_stream_plays_and_pauses_without_a_position() {
+        let mut t = Together::default();
+        ask(&mut t, who(ANA), json!({"op":"watch.add","url":LIVE})).unwrap();
+        ask(&mut t, who(ANA), json!({"op":"watch.add","url":VOD})).unwrap();
+        let at = |t: &mut Together, op: &str, position: Value, now| {
+            let record = json!({"op":op,"positionMs":position});
+            t.request(ROOM, who(ANA), &record, now)
+        };
+        let now = |t: &Together| {
+            let s = session(t);
+            (s.playing, s.position_ms, s.at_ms)
+        };
+        assert!(
+            at(&mut t, "watch.pause", json!(63_000), 5_000)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(now(&t), (false, 0, 5_000));
+        assert!(
+            at(&mut t, "watch.play", json!(63_000), 6_000)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(now(&t), (true, 0, 6_000));
+        // Seeking is taken and changes nothing.
+        let done = at(&mut t, "watch.seek", json!(63_000), 7_000).unwrap();
+        assert_eq!(done, Done::default());
+        assert_eq!(now(&t), (true, 0, 6_000));
+        assert_eq!(t.syncs(8_000)[0].1["positionMs"], 0);
+        // A position that makes no sense is still refused.
+        let refused = at(&mut t, "watch.seek", json!(-1), 7_000).unwrap_err();
+        assert_eq!(refused.code, "invalid");
+        // The stream going offline plays the next, a recording that seeks.
+        let ended = json!({"op":"watch.ended","itemId":"w1"});
+        assert!(ask(&mut t, who(ANA), ended).unwrap().changed);
+        assert_eq!(session(&t).current.as_ref().unwrap().id, "w2");
+        at(&mut t, "watch.seek", json!(63_000), 9_000).unwrap();
+        assert_eq!(now(&t), (true, 63_000, 9_000));
+    }
+
+    #[test]
+    fn adding_needs_an_app_that_plays_it_from_the_caller_and_every_viewer() {
+        let mut t = Together::default();
+        for url in [LIVE, VOD] {
+            let refused = ask(&mut t, mixed(CY), json!({"op":"watch.add","url":url})).unwrap_err();
+            assert_eq!(
+                refused.reply(&json!(4)),
+                json!({"re":4,"ok":false,"error":"unsupported","userIds":[CY],
+                    "message":"Your version of Invid can't play that link. Update Invid to add it."})
+            );
+        }
+        assert!(t.session(ROOM).is_none());
+        // YouTube and SoundCloud need nothing: Cy's old app may start those.
+        ask(&mut t, mixed(CY), json!({"op":"watch.add","url":video(0)})).unwrap();
+        ask(&mut t, mixed(ANA), json!({"op":"watch.join"})).unwrap();
+        ask(
+            &mut t,
+            mixed(CY),
+            json!({"op":"watch.handover","userId":ANA}),
+        )
+        .unwrap();
+        // Ana's app plays Twitch, but Cy is watching. Refusals aren't paced.
+        for _ in 0..=ADD_BURST {
+            let refused =
+                ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":LIVE})).unwrap_err();
+            assert_eq!(
+                refused.reply(&json!(5)),
+                json!({"re":5,"ok":false,"error":"unsupported","userIds":[CY],
+                    "message":"Someone watching has a version of Invid that can't play that link. They need to update Invid."})
+            );
+        }
+        assert!(session(&t).queue.is_empty());
+        ask(
+            &mut t,
+            mixed(ANA),
+            json!({"op":"watch.add","url":"https://soundcloud.com/a/b"}),
+        )
+        .unwrap();
+        // Once Cy stops watching, it is taken.
+        ask(&mut t, mixed(CY), json!({"op":"watch.leave"})).unwrap();
+        ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":LIVE})).unwrap();
+        ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":VOD})).unwrap();
+        assert_eq!(session(&t).queue.len(), 3);
+        // However many items need it, a capability is asked about once.
+        assert_eq!(session(&t).needed_caps(), ["watch.twitch"]);
+    }
+
+    #[test]
+    fn joining_and_taking_need_an_app_that_plays_the_whole_session() {
+        let mut t = started();
+        let mute = Caller {
+            moderate: true,
+            ..mixed(CY)
+        };
+        // Queued only, then current.
+        ask(&mut t, mixed(ANA), json!({"op":"watch.add","url":VOD})).unwrap();
+        for _ in 0..2 {
+            for op in ["watch.join", "watch.take"] {
+                let refused = ask(&mut t, mute, json!({"op":op})).unwrap_err();
+                assert_eq!(
+                    refused.reply(&json!(6)),
+                    json!({"re":6,"ok":false,"error":"unsupported","userIds":[CY],
+                        "message":"Your version of Invid can't play everything in this session. Update Invid to watch."})
+                );
+            }
+            assert_eq!(session(&t).viewers, [ANA, BEN]);
+            assert_eq!(session(&t).controller, ANA);
+            ask(&mut t, mixed(ANA), json!({"op":"watch.skip"})).unwrap();
+        }
+        // The Twitch item is over, so nothing keeps Cy out.
+        ask(&mut t, mute, json!({"op":"watch.take"})).unwrap();
+        assert_eq!(session(&t).viewers, [ANA, BEN, CY]);
+    }
+
+    #[test]
+    fn a_viewer_whose_app_no_longer_plays_the_session_stops_watching() {
+        let mut t = started();
+        ask(&mut t, who(CY), json!({"op":"watch.join"})).unwrap();
+        // With YouTube alone, nobody's app matters.
+        assert!(t.retain_able(|_, _, _| false).is_empty());
+        ask(&mut t, who(ANA), json!({"op":"watch.add","url":LIVE})).unwrap();
+        assert!(t.retain_able(|_, _, cap| cap == "watch.twitch").is_empty());
+        // Ana, in control, comes back on an older app.
+        let changed = t.retain_able(|channel, user, _| channel == ROOM && user != ANA);
+        assert_eq!(changed, [ROOM]);
+        assert_eq!(session(&t).viewers, [BEN, CY]);
+        assert_eq!(session(&t).controller, BEN);
+        // Nobody left who can play it: the session ends.
+        assert_eq!(t.retain_able(|_, _, _| false), [ROOM]);
+        assert!(t.session(ROOM).is_none());
     }
 }

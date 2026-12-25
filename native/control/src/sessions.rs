@@ -808,12 +808,22 @@ impl Sessions {
         json!({"re":re,"ok":true})
     }
 
+    /// Whether every device `user` has in voice channel `channel` declared
+    /// `cap` (`client.caps`).
+    fn able(entries: &HashMap<String, Entry>, channel: &str, user: u64, cap: &str) -> bool {
+        (entries.values())
+            .filter(|e| {
+                e.user == user && e.member.is_some() && e.channel.as_deref() == Some(channel)
+            })
+            .all(|e| e.caps.iter().any(|c| c == cap))
+    }
+
     /// Bring each channel's watch together session in line with who is in
-    /// it (leaving, changing channel or disconnecting is `watch.leave`), and
-    /// send `watch.state` to everyone in each channel that changed, along
-    /// with `changed`. A session that arrived in a channel since it was last
-    /// told is sent that channel's state, whatever it is. Call with the
-    /// sessions lock held.
+    /// it (leaving, changing channel or disconnecting is `watch.leave`) and
+    /// whose apps play what is in it, and send `watch.state` to everyone in
+    /// each channel that changed, along with `changed`. A session that
+    /// arrived in a channel since it was last told is sent that channel's
+    /// state, whatever it is. Call with the sessions lock held.
     fn together(
         &self,
         entries: &HashMap<String, Entry>,
@@ -826,6 +836,10 @@ impl Sessions {
             })
         };
         changed.extend(voice.together.retain(inside));
+        changed.extend(
+            (voice.together)
+                .retain_able(|channel, user, cap| Self::able(entries, channel, user, cap)),
+        );
         changed.sort_unstable();
         changed.dedup();
         let now = now_ms();
@@ -2462,6 +2476,7 @@ impl Sessions {
             user: entry.user,
             watch: rights.is_some_and(|v| v.watch),
             moderate: rights.is_some_and(|v| v.moderate),
+            able: &|user, cap| Self::able(entries, &channel, user, cap),
         };
         let mut voice = self.voice.lock().expect("voice");
         let done = match voice.together.request(&channel, caller, record, now_ms()) {
@@ -2518,6 +2533,10 @@ impl Sessions {
             if entry.caps != caps {
                 entry.caps = caps;
                 self.changed.notify_one();
+                // Someone watching together may have taken back what it needs.
+                let mut voice = self.voice.lock().expect("voice");
+                self.together(entries, &mut voice, Vec::new());
+                drop(voice);
                 self.settle(entries);
             }
             let _ = self.relay.apply(Command::Caps {

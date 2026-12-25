@@ -53,6 +53,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "voice.record",
     "voice.priority",
     "voice.whisper",
+    "watch.twitch",
 ];
 
 #[derive(Serialize, Clone)]

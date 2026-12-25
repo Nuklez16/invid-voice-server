@@ -95,7 +95,7 @@ try {
     };
     clients.push(client);
     client.send({ cert: pair.cert, port: grant.port, ticket: grant.ticket });
-    const hello = await client.next(r => r.event === "hello");
+    const hello = client.hello = await client.next(r => r.event === "hello");
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     // What registration tells a device about itself, taken so later checks see only changes.
@@ -220,6 +220,45 @@ try {
   const studioState = await enter(ben, studio.id);
   assert.equal(studioState.session, null);
   assert.equal((await ben.ask({ op: "watch.add", url: youtube("M7lc1UVf-VE") })).error, "forbidden");
+
+  // Twitch is only for apps that declared they play it. Ben's and Cy's have;
+  // Ana's is older, and so is the one on Ben's laptop.
+  assert(ben.hello.features.includes("watch.twitch"));
+  const caps = (client, ...caps) => client.ask({ op: "client.caps", caps });
+  const twitch = "https://m.twitch.tv/Some_Channel?referrer=raid";
+  for (const client of [ben, cy, ana]) await enter(client, lobby.id);
+  const oldAdding = await ben.ask({ op: "watch.add", url: twitch });
+  assert.deepEqual(oldAdding, { re: ben.last(), ok: false, error: "unsupported", userIds: [2],
+    message: "Your version of Invid can't play that link. Update Invid to add it." });
+  for (const client of [ben, cy]) assert.equal((await caps(client, "voice.red", "watch.twitch")).ok, true);
+  // Ana watches a video, so a stream can't be queued behind it...
+  assert.equal((await ben.ask({ op: "watch.add", url: youtube("M7lc1UVf-VE") })).ok, true);
+  assert.equal((await ana.ask({ op: "watch.join" })).ok, true);
+  assert.deepEqual(await ben.ask({ op: "watch.add", url: twitch }), { re: ben.last(), ok: false, error: "unsupported", userIds: [1],
+    message: "Someone watching has a version of Invid that can't play that link. They need to update Invid." });
+  // ...until she stops, and then she can't come back to it.
+  assert.equal((await ana.ask({ op: "watch.leave" })).ok, true);
+  assert.equal((await ben.ask({ op: "watch.add", url: twitch })).ok, true);
+  assert.deepEqual(await ana.ask({ op: "watch.join" }), { re: ana.last(), ok: false, error: "unsupported", userIds: [1],
+    message: "Your version of Invid can't play everything in this session. Update Invid to watch." });
+  assert.equal((await ben.ask({ op: "watch.skip" })).ok, true);
+  const live = (await state(ana, r => r.session?.current?.provider === "twitch")).session;
+  assert.deepEqual({ ...live.current, id: "" }, { id: "", provider: "twitch", mediaId: "channel/some_channel",
+    url: "https://www.twitch.tv/some_channel", title: "https://www.twitch.tv/some_channel", addedBy: 2 });
+  assert.equal((await ben.ask({ op: "watch.pause", positionMs: 5000 })).ok, true);
+  assert.equal((await state(ana, r => r.session?.playing === false)).session.positionMs, 0);
+  // Cy's app takes the ability back: Cy stops watching.
+  assert.equal((await cy.ask({ op: "watch.join" })).ok, true);
+  await state(ana, r => r.session?.viewers.length === 2);
+  assert.equal((await caps(cy, "voice.red")).ok, true);
+  assert.deepEqual((await state(ana, r => r.session?.viewers.length === 1)).session.viewers, [2]);
+  assert.equal((await cy.ask({ op: "watch.take" })).error, "unsupported");
+  assert.equal((await caps(cy, "watch.twitch")).ok, true);
+  assert.equal((await cy.ask({ op: "watch.join" })).ok, true);
+  // Ben moves to the older app: he stops watching, and Cy is in control.
+  const laptop = await connect(2, "ben");
+  const moved = await enter(laptop, lobby.id);
+  assert.deepEqual([moved.session.controllerId, moved.session.viewers], [3, [3]]);
   console.log("Watch together checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();
