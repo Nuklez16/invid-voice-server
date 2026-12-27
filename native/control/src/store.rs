@@ -6,7 +6,11 @@ use crate::structure::random_id;
 use aws_lc_rs::digest::{SHA256, digest};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -25,6 +29,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("acmeEmail", ""),
     ("certFile", ""),
     ("keyFile", ""),
+    // An IP address or host name, with a port when it isn't the app's own.
+    // Up to 1.8.0 it could only be an IP address, hence the name.
     ("publicIp", ""),
     ("voiceEnabled", "1"),
     ("voiceFrameMs", "10"),
@@ -65,6 +71,7 @@ const LIVE: &[&str] = &[
     "afkChannel",
     "afkMinutes",
     "inviteSite",
+    "publicIp",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -310,6 +317,74 @@ fn domain_like(domain: &str) -> bool {
         && last.bytes().all(|b| b.is_ascii_lowercase())
 }
 
+/// Where people reach the server from outside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Address {
+    /// An IP address, without brackets, or a host name.
+    pub host: String,
+    /// The port outside, when it isn't the one the server listens on.
+    pub port: Option<u16>,
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.port {
+            None => f.write_str(&self.host),
+            Some(port) if self.host.contains(':') => write!(f, "[{}]:{port}", self.host),
+            Some(port) => write!(f, "{}:{port}", self.host),
+        }
+    }
+}
+
+/// `publicIp` as it is typed: an IP address or a host name, with or without
+/// a port. None when it is neither.
+pub fn public_address(text: &str) -> Option<Address> {
+    let text = text.trim().to_lowercase();
+    let bare = (text.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')))
+        .filter(|ip| ip.contains(':'))
+        .unwrap_or(&text);
+    let ip = |ip: IpAddr, port| {
+        (!ip.is_unspecified()).then(|| Address {
+            host: ip.to_string(),
+            port,
+        })
+    };
+    if let Ok(found) = bare.parse::<IpAddr>() {
+        return ip(found, None);
+    }
+    if let Ok(found) = text.parse::<SocketAddr>() {
+        return ip(found.ip(), Some(found.port()).filter(|port| *port != 0))
+            .filter(|address| address.port.is_some());
+    }
+    let (host, port) = match text.split_once(':') {
+        None => (text.as_str(), None),
+        Some((host, port)) => {
+            let digits = port.bytes().all(|b| b.is_ascii_digit());
+            let port = port.parse().ok().filter(|port| digits && *port != 0)?;
+            (host, Some(port))
+        }
+    };
+    domain_like(host).then(|| Address {
+        host: host.to_owned(),
+        port,
+    })
+}
+
+/// The address for invite links: the domain when the certificate is for one,
+/// else the public address. A port given with the public address counts for
+/// either, as both lead to the same router.
+pub fn advertised(db: &Connection) -> rusqlite::Result<Option<Address>> {
+    let public = public_address(&setting(db, "publicIp")?);
+    let domain = setting(db, "domain")?;
+    if domain.is_empty() || setting(db, "tlsMode")? == "self-signed" {
+        return Ok(public);
+    }
+    Ok(Some(Address {
+        host: domain,
+        port: public.and_then(|public| public.port),
+    }))
+}
+
 /// Settings the panel and the command line may read back. Password hashes
 /// never leave the server.
 pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
@@ -512,11 +587,14 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
         next.push(("inviteSite", site));
     }
     if let Some(value) = given("publicIp") {
-        let ip = text(value).trim().to_owned();
-        if !ip.is_empty() && ip.parse::<IpAddr>().is_err() {
-            return Err("The public address must be an IP address, or empty to detect it.".into());
-        }
-        next.push(("publicIp", ip));
+        let typed = text(value);
+        let address = match typed.trim().is_empty() {
+            true => String::new(),
+            false => public_address(&typed)
+                .ok_or("The public address must be an IP address or a domain name, with a port if it needs one, such as 203.0.113.7 or voice.example.org:9000.")?
+                .to_string(),
+        };
+        next.push(("publicIp", address));
     }
     for (key, max) in [("acmeEmail", 200), ("certFile", 500), ("keyFile", 500)] {
         if let Some(value) = given(key) {
@@ -536,16 +614,19 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
     if after("tlsMode")? == "acme" && after("domain")?.is_empty() {
         return Err("A Let's Encrypt certificate needs a domain.".into());
     }
-    let (mut restart, mut renamed) = (false, false);
+    let (mut restart, mut told) = (false, false);
     for (key, value) in &next {
         if setting(db, key)? == *value {
             continue;
         }
         set(db, key, value)?;
         restart |= !LIVE.contains(key);
-        renamed |= matches!(*key, "serverName" | "nameColour");
+        told |= matches!(
+            *key,
+            "serverName" | "nameColour" | "publicIp" | "domain" | "tlsMode"
+        );
     }
-    Ok((restart, renamed))
+    Ok((restart, told))
 }
 
 #[cfg(test)]
@@ -753,6 +834,87 @@ mod tests {
     }
 
     #[test]
+    fn a_public_address_is_an_ip_address_or_a_name_with_or_without_a_port() {
+        for (typed, host, port, kept) in [
+            // As 1.8.0 kept them.
+            ("203.0.113.7", "203.0.113.7", None, "203.0.113.7"),
+            ("2001:DB8::7", "2001:db8::7", None, "2001:db8::7"),
+            ("[2001:db8::7]", "2001:db8::7", None, "2001:db8::7"),
+            (
+                " Voice.Example.org ",
+                "voice.example.org",
+                None,
+                "voice.example.org",
+            ),
+            (
+                "voice.example.org:9000",
+                "voice.example.org",
+                Some(9000),
+                "voice.example.org:9000",
+            ),
+            (
+                "203.0.113.7:9000",
+                "203.0.113.7",
+                Some(9000),
+                "203.0.113.7:9000",
+            ),
+            (
+                "[2001:db8::7]:9000",
+                "2001:db8::7",
+                Some(9000),
+                "[2001:db8::7]:9000",
+            ),
+        ] {
+            let address = public_address(typed).unwrap();
+            assert_eq!((address.host.as_str(), address.port), (host, port));
+            assert_eq!(address.to_string(), kept);
+            assert_eq!(public_address(kept), Some(address));
+        }
+        for bad in [
+            "",
+            "voice",
+            "0.0.0.0",
+            "::",
+            "203.0.113.7:0",
+            "203.0.113.7:70000",
+            "voice.example.org:",
+            "voice.example.org:+90",
+            "voice.example.org:x",
+            "https://voice.example.org",
+            "voice.example.org/x",
+            "[203.0.113.7]",
+            "a b.example.org",
+        ] {
+            assert_eq!(public_address(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn invites_use_the_domain_else_the_public_address() {
+        let (dir, db) = fresh();
+        let save = |input: Value| save_settings(&db, input.as_object().unwrap()).unwrap();
+        let shown = || advertised(&db).unwrap().map(|address| address.to_string());
+        assert_eq!(shown(), None);
+        // No restart: apps hear of it at once.
+        assert_eq!(
+            save(json!({"publicIp":"Den.Example.org:9000"})),
+            (false, true)
+        );
+        // A self-signed server may have a name too.
+        assert_eq!(shown().as_deref(), Some("den.example.org:9000"));
+        save(json!({"domain":"voice.example.org"}));
+        assert_eq!(shown().as_deref(), Some("den.example.org:9000"));
+        save(json!({"tlsMode":"acme"}));
+        assert_eq!(shown().as_deref(), Some("voice.example.org:9000"));
+        save(json!({"publicIp":""}));
+        assert_eq!(shown().as_deref(), Some("voice.example.org"));
+        save(json!({"tlsMode":"self-signed"}));
+        assert_eq!(shown(), None);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_are_checked_before_they_are_saved() {
         let (dir, db) = fresh();
         let save = |input: Value| {
@@ -799,6 +961,10 @@ mod tests {
                 json!({"domain":"-bad.example"}),
                 "That domain does not look right.",
             ),
+            (
+                json!({"publicIp":"voice example"}),
+                "The public address must be an IP address or a domain name, with a port if it needs one, such as 203.0.113.7 or voice.example.org:9000.",
+            ),
             (json!({"autoUpdate":"yes"}), "autoUpdate is on or off."),
             (
                 json!({"inviteSite":"http://voice.invid.au"}),
@@ -821,7 +987,7 @@ mod tests {
         }
         assert_eq!(
             save(json!({"tlsMode":"acme","domain":"Voice.Example.org"})),
-            Ok((true, false))
+            Ok((true, true))
         );
         assert_eq!(setting(&db, "domain").unwrap(), "voice.example.org");
         assert_eq!(

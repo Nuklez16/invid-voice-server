@@ -59,6 +59,8 @@ version=$(cat "$folder/VERSION")
 echo "== fresh install"
 "$folder/install.sh" > /tmp/out 2>&1 || { cat /tmp/out; fail "the fresh install"; }
 grep -q "Setup code:  [A-Za-z0-9_-]\{12\}$" /tmp/out || { cat /tmp/out; fail "no setup code was shown"; }
+grep -q "Web panel:   http://127.0.0.1:9988  (this machine only)$" /tmp/out || { cat /tmp/out; fail "the panel's address was not shown"; }
+[ "$(stat -c '%U' /var/lib/invid-voice/panel.json)" = invid-voice ] || fail "the server did not write the panel's address"
 [ "$(cat /opt/invid-voice/VERSION)" = "$version" ] || fail "the installed version"
 [ "$(ls /opt/invid-voice | LC_ALL=C sort | tr '\n' ' ')" = "VERSION invid-voice panel uninstall.sh " ] || fail "unexpected program files: $(ls /opt/invid-voice)"
 [ "$(/usr/local/bin/invid-voice --version)" = "$version" ] || fail "the command on the path"

@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -42,9 +42,13 @@ try {
     }
   };
   await logged(`Web panel: http://127.0.0.1:${panelPort}`);
+  // The tray icon and the installers read where it is from here.
+  const published = () => JSON.parse(readFileSync(join(data, "panel.json"), "utf8"));
+  assert.deepEqual(published(), { url: `http://127.0.0.1:${panelPort}`, port: panelPort });
+  assert.equal(cli("panel-url"), `http://127.0.0.1:${panelPort}`);
   const firstKey = log.map(line => /Privilege key: {2}(\S+)/.exec(line)?.[1]).find(Boolean);
 
-  const base = `http://127.0.0.1:${panelPort}`;
+  let base = `http://127.0.0.1:${panelPort}`;
   let cookie = "";
   /** A request to the panel's API; keeps the session cookie it is given. */
   async function api(method, path, body, headers = {}) {
@@ -83,7 +87,7 @@ try {
   const overview = await api("GET", "/overview");
   assert.deepEqual(overview.server, { id: overview.server.id, name: "The Den", version: cli("--version") });
   assert.deepEqual(overview.voice, { state: "running", startedAt: overview.voice.startedAt, lastError: "", enabled: true });
-  assert.deepEqual([overview.tls.mode, overview.tls.problem, overview.connect.port, overview.connect.domain], ["self-signed", "", clientPort, ""]);
+  assert.deepEqual([overview.tls.mode, overview.tls.problem, overview.connect.port, overview.connect.address], ["self-signed", "", clientPort, null]);
   assert.match(overview.tls.fingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
   assert.deepEqual([overview.online, overview.counts, overview.warnings], [[], { members: 0, admins: 0, channels: 2, bans: 0 }, []]);
   // The first key is still shown, from memory: it is no longer at rest.
@@ -98,6 +102,12 @@ try {
   assert.deepEqual([saved.ok, saved.restartNeeded, saved.settings.maxUsers, saved.settings.hasServerPassword], [true, false, 5, true]);
   assert.equal((await api("PUT", "/settings", { clientPort: clientPort, panelHost: "127.0.0.1" })).restartNeeded, false);
   assert.equal((await api("PUT", "/settings", { voiceFrameMs: 5 })).restartNeeded, true);
+  // The public address counts at once, for a self-signed server too.
+  const placed = await api("PUT", "/settings", { publicIp: "Den.Example.org:9000" });
+  assert.deepEqual([placed.restartNeeded, placed.settings.publicIp], [false, "den.example.org:9000"]);
+  assert.deepEqual((await api("GET", "/overview")).connect.address, { host: "den.example.org", port: 9000 });
+  assert.equal((await api("PUT", "/settings", { publicIp: "" })).ok, true);
+  assert.equal((await api("GET", "/overview")).connect.address, null);
   const info = await fetch(`https://127.0.0.1:${clientPort}/api/info`).then(r => r.json(), () => null);
   assert(info === null, "the self-signed certificate was trusted");
 
@@ -127,9 +137,15 @@ try {
 
   // A restart from the panel applies settings in place; sessions end with it.
   const mark = log.length;
+  const movedPort = await freePort();
+  assert.equal((await api("PUT", "/settings", { panelPort: movedPort })).restartNeeded, true);
+  assert.equal(published().port, panelPort, "the panel has not moved yet");
   assert.equal((await api("POST", "/restart", {})).ok, true);
   await logged("Web panel: ", mark);
   await sleep(200);
+  assert.deepEqual(published(), { url: `http://127.0.0.1:${movedPort}`, port: movedPort });
+  assert.equal(cli("panel-url"), `http://127.0.0.1:${movedPort}`);
+  base = `http://127.0.0.1:${movedPort}`;
   assert.deepEqual(await api("GET", "/state").then(s => [s.setup, s.signedIn]), [false, false]);
   assert(!log.slice(mark).some(line => line.includes("Setup code")));
   refused(await api("POST", "/login", { password: "correct horse batter" }), 403, "forbidden", "That password is wrong.");

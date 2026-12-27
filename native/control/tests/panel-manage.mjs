@@ -421,9 +421,18 @@ try {
   refused(await api("POST", "/emojis", { name: "gg" }), 400, "invalid", "Choose an image.");
   refused(await api("POST", "/emojis", { name: "gg", data: Buffer.from("<svg onload=alert(1)>").toString("base64") }), 400, "invalid", "An emoji is a PNG, GIF, WebP or JPEG image.");
   refused(await api("POST", "/emojis", { name: "gg", data: Buffer.concat([png, Buffer.alloc(256 * 1024)]).toString("base64") }), 413, "too_large", "An emoji can be up to 256 KB.");
+  // A status naming an emoji the server doesn't have shows without it, and with it while there is one.
+  const wears = async emoji => {
+    const shows = r => r.event === "presence" && r.members.some(m => m.id === 1 && m.status && m.status.emoji === emoji);
+    assert.deepEqual((await ana.next(shows)).members.find(m => m.id === 1).status.text, "Hi");
+    ana.forget(r => r.event === "presence");
+  };
+  assert.equal((await ana.ask({ op: "voice.state", status: { text: "Hi", emoji: ":gg:" } })).ok, true);
+  await wears(undefined);
   const emoji = (await good("POST", "/emojis", { name: " :GG: ", data: png.toString("base64") })).emoji;
   assert.deepEqual(emoji, { id: emoji.id, name: "gg", type: "image/png", size: png.length });
   assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, [{ id: emoji.id, name: "gg" }]);
+  await wears(":gg:");
   refused(await api("POST", "/emojis", { name: "gg", data: gif.toString("base64") }), 400, "invalid", "There is already an emoji called :gg:.");
   store = new Store(join(data, "voice.db"));
   assert.deepEqual((await good("GET", "/emojis")).emojis, store.emojis());
@@ -438,6 +447,7 @@ try {
   assert.deepEqual(cat.emojis, [{ id: emoji.id, name: "gg" }]);
   await good("DELETE", `/emojis/${emoji.id}`);
   assert.deepEqual((await ana.next(r => r.event === "emojis")).emojis, []);
+  await wears(undefined);
   refused(await api("DELETE", `/emojis/${emoji.id}`), 404, "not_found", "That emoji no longer exists.");
   assert.equal((await fetch(`http://127.0.0.1:${panelPort}/api/emojis/${emoji.id}`, { headers: { Cookie: cookie } })).status, 404);
   cat.process.stdin.end();

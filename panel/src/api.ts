@@ -42,7 +42,7 @@ export interface Overview {
   server: { id: string; name: string; version: string };
   voice: { state: "stopped" | "starting" | "running" | "failed"; startedAt: number; lastError: string; enabled: boolean };
   tls: { mode: string; fingerprint: string; expiresAt: number; problem: string };
-  connect: { port: number; domain: string; /** As set under Settings; "" when not. */ publicIp: string; addresses: string[] };
+  connect: { port: number; /** The domain or public address from Settings; null when neither is set. */ address: { host: string; port: number } | null; /** On its own network. */ addresses: string[] };
   online: Presence[];
   counts: { members: number; admins: number; channels: number; bans: number };
   initialKey: string;

@@ -154,6 +154,16 @@ try {
   assert.equal(cli("set", "nameColour", "#AA00FF").out, "Saved.");
   const renamed = await ana.next(r => r.event === "server" && r.server.nameColour);
   assert.deepEqual(renamed.server, { id: info.serverId, name: "The Den", version: info.version, nameColour: "#aa00ff" });
+  // So does the address for invite links, with the port apps connect on unless it names another.
+  const place = async address => {
+    assert.equal(cli("set", "publicIp", address).out, "Saved.");
+    return (await ana.next(r => r.event === "server")).server;
+  };
+  assert(info.features.includes("server.address"));
+  assert.deepEqual((await place("den.example.org")).address, { host: "den.example.org", port });
+  assert.deepEqual((await place("[2001:db8::7]:9000")).address, { host: "2001:db8::7", port: 9000 });
+  assert.deepEqual((await connect(1, "ana")).hello.server.address, { host: "2001:db8::7", port: 9000 });
+  assert.deepEqual(await place(""), renamed.server);
   assert.equal(cli("set", "serverPassword", "open sesame").out, "Saved.");
   const spare = cli("privilege-key", "second", "admin").out;
   assert.match(spare, /^(\w{5}-){3}\w{5}$/);

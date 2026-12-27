@@ -16,10 +16,11 @@ const isLoopback = (host: string) => host === "localhost" || host === "[::1]" ||
  * outside, so this is its domain or public address when one is set, else the
  * address the panel was opened at, else one of the server's own.
  */
-export function guessAddress(connect: { port: number; domain: string; publicIp: string; addresses: string[] }, viewed: string): string {
-  const host = connect.domain || connect.publicIp || (isLoopback(viewed) ? "" : viewed) || connect.addresses[0] || "";
+export function guessAddress(connect: { port: number; address: { host: string; port: number } | null; addresses: string[] }, viewed: string): string {
+  const host = connect.address?.host || (isLoopback(viewed) ? "" : viewed) || connect.addresses[0] || "";
+  const port = connect.address?.port ?? connect.port;
   const plain = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return plain && connect.port !== DEFAULT_PORT ? `${plain}:${connect.port}` : plain;
+  return plain && port !== DEFAULT_PORT ? `${plain}:${port}` : plain;
 }
 
 /** An address as `host:port`, lower case, or null when it can't go in a link. */

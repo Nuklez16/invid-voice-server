@@ -211,8 +211,8 @@ function OverviewTab({ onSignedOut }: TabProps) {
   if (!data) return <Notice>{loadError}</Notice>;
   const { voice, tls, connect } = data;
   const voiceAction = (action: "start" | "stop" | "restart") => act(() => api("/voice", { body: { action } }));
-  const host = connect.domain || connect.addresses[0] || "your-server-address";
-  const address = connect.port === 9987 ? host : `${host}:${connect.port}`;
+  // Not where the panel was opened: that can be a tunnel or a proxy.
+  const address = guessAddress(connect, "") || "your-server-address";
   const channelName = (id: string | null) => channels?.channels.find((channel) => channel.id === id)?.name ?? "Not in a channel";
 
   return (
@@ -973,7 +973,7 @@ function InvitesCard({ onSignedOut }: TabProps) {
         <input class="input" placeholder={guess || "voice.example.org"} value={typed} onInput={(event) => { const next = event.currentTarget.value; setTyped(next); localStorage.setItem(LINK_ADDRESS, next); }} />
       </Field>
       {server && !link("") && <Notice>{address ? "That address can't go in a link. Enter a name or IP address, with a port if it isn't 9987." : "Enter the address people reach this server at to get links."}</Notice>}
-      {server && link("") && isLocal(address.replace(/:\d+$/, "")) && <Notice tone="warn">Links with {address} only work on this server's own network. Enter its public address or domain for people elsewhere.</Notice>}
+      {server && link("") && isLocal(address.replace(/:\d+$/, "")) && <Notice tone="warn">Links with {address} only work on this server's own network. For people elsewhere, enter its public address or domain here, or set it under Settings so invites made in the app use it too.</Notice>}
       {!data?.invites.length ? <p class="muted">No invites.</p> : (
         <table class="table">
           <thead><tr><th>Made by</th><th>Leads to</th><th>Made</th><th>Uses</th><th>Ends</th><th /></tr></thead>
@@ -1396,7 +1396,7 @@ function SettingsTab({ onSignedOut }: TabProps) {
       </Card>
 
       <Card title="Network">
-        <p class="muted">Changes here take effect after a restart. Open the app port for TCP and UDP in your firewall.</p>
+        <p class="muted">Changes here take effect after a restart, except the public address. Open the app port for TCP and UDP in your firewall.</p>
         <div class="grid grid--3">
           <Field label="Opus voice frames" hint="5 ms sends twice as many packets.">
             <select class="input" value={form.voiceFrameMs} onChange={(event) => setForm({ ...form, voiceFrameMs: Number(event.currentTarget.value) })}>
@@ -1406,8 +1406,8 @@ function SettingsTab({ onSignedOut }: TabProps) {
           </Field>
           <Field label="App port (TCP and UDP)"><input class="input" type="number" min={1} max={65535} required {...text("clientPort")} /></Field>
         </div>
-        <Field label="Public IP address" hint="Optional address for the server certificate and connection details.">
-          <input class="input" placeholder="Detected automatically" {...text("publicIp")} />
+        <Field label="Public address" hint="Where people reach this server from outside: an IP address or domain name, with a port if your router uses one other than the app port. Invites use it. The server can't find it out by itself.">
+          <input class="input" placeholder="203.0.113.7 or voice.example.org:9000" {...text("publicIp")} />
         </Field>
       </Card>
 

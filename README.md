@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D:\Invid Voi
 
 On Windows the server runs either as a **service** (the default: it runs whether or not anyone is signed in) or from the **tray** icon, as you, only while you are signed in. Either way a tray icon shows whether it is running and starts, stops and restarts it; you can switch modes later from the panel's Settings or the tray menu.
 
-The installer registers a service (or sets up the tray), starts the server and prints a **setup code**. Open the web panel (`http://127.0.0.1:9988` on the server), enter the code and choose a panel password. The panel then shows the address to give people and a **privilege key** that makes you an admin when you enter it in the app.
+The installer registers a service (or sets up the tray), starts the server and prints a **setup code**. Open the web panel (`http://127.0.0.1:9988` on the server), enter the code and choose a panel password. The panel then shows the address to give people (set the one that works from outside as **Public address** under Settings) and a **privilege key** that makes you an admin when you enter it in the app.
 
 Open these ports to the internet:
 
@@ -63,7 +63,7 @@ npm run typecheck
 npm run package              # dist/*.tar.gz, dist/*.zip and the Windows setup
 ```
 
-`invid-voice --help` lists the commands (`setup-code`, `privilege-key`, `settings`, `set` and the rest); pass them after `--data ./.data`. `npm run dev:panel` serves the panel with hot reload on port 1430 against a running server.
+`invid-voice --help` lists the commands (`setup-code`, `privilege-key`, `panel-url`, `settings`, `set` and the rest); pass them after `--data ./.data`. `npm run dev:panel` serves the panel with hot reload on port 1430 against a running server.
 
 The Node and TypeScript code in `src/` is the 1.0.0 server. It no longer ships; `test/` and `native/control/tests/*.mjs` use it as fixtures, so keep it. `npm start` and `npm run dev` still start that old server. `npm run build:relay` builds the standalone relay into `bin/`, which the Node tests in `test/` use, so run it before `npm test`. The checks CI runs, including the tests that drive the built programs, are in `.github/workflows/ci.yml`.
 
@@ -90,7 +90,7 @@ native/
   src/             The QUIC relay (crate invid-relay), linked into the server
   examples/peer.rs A QUIC test peer the tests drive
   control/         The server (crate invid-control)
-    src/bin/invid-voice.rs  Command line: run, setup-code, privilege-key, reset-panel-password, settings, set, service, update
+    src/bin/invid-voice.rs  Command line: run, setup-code, privilege-key, reset-panel-password, panel-url, settings, set, service, update
     src/runtime.rs   Starts everything: storage, the certificate, the app's port, the relay and the panel
     src/sessions.rs  Connected apps: sign-in, presence and requests
     src/messages.rs  Text, reactions, pins, threads and polls
