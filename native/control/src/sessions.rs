@@ -225,6 +225,9 @@ const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// down in the audit log, and may have the website told of it.
 const INVITE_BURST: usize = 10;
 const INVITE_WINDOW: Duration = Duration::from_secs(60);
+/// Invites one person may open in a window, refused ones included.
+const OPEN_BURST: usize = 10;
+const OPEN_WINDOW: Duration = Duration::from_secs(60);
 /// Recordings one person may start in a window: each start, and its stop, is
 /// an entry in the audit log.
 const RECORD_BURST: usize = 5;
@@ -303,6 +306,8 @@ struct Voice {
     pokes: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change an invite.
     invites: HashMap<u64, Vec<Instant>>,
+    /// When each person last opened an invite.
+    opened: HashMap<u64, Vec<Instant>>,
     /// When each person last started a recording. By person and not by
     /// connection, or connecting again would start the count over.
     recordings: HashMap<u64, Vec<Instant>>,
@@ -347,6 +352,9 @@ pub(super) struct Sessions {
     security: Security,
     /// What apps are told of the server; its name can change while it runs.
     server: std::sync::RwLock<Value>,
+    /// The names of the server's own emoji, for custom statuses. Lock it
+    /// only while holding the sessions lock, or on its own.
+    emojis: std::sync::RwLock<HashSet<String>>,
     /// The port apps connect on.
     port: u16,
     max_users: std::sync::atomic::AtomicUsize,
@@ -409,6 +417,13 @@ fn failure(status: Code, error: &str) -> (Code, Bytes) {
     (status, Bytes::from(body.to_string()))
 }
 
+/// The names in a list of the server's own emoji.
+fn emoji_names(emojis: &[Value]) -> HashSet<String> {
+    (emojis.iter())
+        .filter_map(|emoji| emoji["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Puts the address for invite links in what apps are told of the server, or
 /// takes it out when none is set. Without a port of its own it is reached on
 /// `port`, the one apps connect on.
@@ -439,6 +454,7 @@ impl Sessions {
         Self {
             admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
             server: std::sync::RwLock::new(server),
+            emojis: std::sync::RwLock::new(emoji_names(&info.emojis)),
             port,
             max_users: (info.max_users as usize).into(),
             entries: Mutex::default(),
@@ -485,6 +501,14 @@ impl Sessions {
             .and_then(|text| text.parse::<usize>().ok())
         {
             self.max_users.store(most, Ordering::Relaxed);
+        }
+        if let Some(emojis) = now["emojis"].as_array() {
+            let names = emoji_names(emojis);
+            let mut held = self.emojis.write().expect("emojis");
+            if *held != names {
+                *held = names;
+                self.changed.notify_one();
+            }
         }
         let renamed = {
             let mut server = self.server.write().expect("server");
@@ -1302,6 +1326,17 @@ impl Sessions {
             }
             recent.push(now);
         }
+        if record["op"] == "invite.open" {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.opened.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, OPEN_BURST, OPEN_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're opening invites too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
+        }
         // Each of these can send everyone a channel list, so one person
         // looping them would flood every connection.
         if matches!(
@@ -1880,6 +1915,12 @@ impl Sessions {
         };
         let mut groups = Vec::new();
         for record in change.everyone {
+            // Statuses show with these from the `presence` sent below on.
+            if record["event"] == "emojis"
+                && let Some(emojis) = record["emojis"].as_array()
+            {
+                *self.emojis.write().expect("emojis") = emoji_names(emojis);
+            }
             groups.push((registered(&|_| true), record));
         }
         for record in change.overseers {
@@ -2861,6 +2902,7 @@ impl Sessions {
     /// Everyone online as `presence` describes them, and the sessions told.
     pub(super) fn present(&self) -> (Vec<Value>, Vec<String>) {
         let entries = self.entries.lock().expect("sessions");
+        let emojis = self.emojis.read().expect("emojis");
         let mut users = std::collections::BTreeMap::new();
         let mut sessions = Vec::new();
         for (id, e) in entries.iter() {
@@ -2886,7 +2928,7 @@ impl Sessions {
                         let nickname = member.nickname.as_deref();
                         // From the most recently active device that has one.
                         let status = (devices.iter())
-                            .filter_map(|d| Some((d.status.active, d.status.shown(now)?)))
+                            .filter_map(|d| Some((d.status.active, d.status.shown(now, &emojis)?)))
                             .max_by_key(|(active, _)| *active)
                             .map(|(_, status)| status);
                         let away=devices.iter().all(|d|d.status.away);

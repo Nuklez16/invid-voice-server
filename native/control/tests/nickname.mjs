@@ -30,6 +30,7 @@ try {
   store.grantRole(1, ADMIN_ROLE, "fixture");
   const mods = store.createRole({ name: "Mods", colour: null, permissions: ["nickname.manage"], mentionable: false, hoist: false });
   for (const id of [2, 4]) store.grantRole(id, mods.id, "fixture");
+  store.addEmoji({ id: "em_pog", name: "pog_champ", type: "image/png", size: 1 });
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -162,6 +163,15 @@ try {
   await refused(ben, { op: "voice.state", muted: false, status: { text: "x", emoji: "no" } }, "invalid", "That is not an emoji.");
   await refused(ben, { op: "voice.state", muted: false, status: { text: "x", until: Date.now() + 8 * 24 * 3_600_000 } }, "invalid", "A status can last up to 7 days.");
   assert(await ana.quiet(r => r.event === "presence" && r.members.some(m => m.id === 2 && !m.muted)));
+
+  // Another server's emoji is no reason to refuse it: the text is kept without it.
+  assert.equal((await ben.ask({ op: "voice.state", status: { text: "Raiding", emoji: ":elsewhere:", until } })).ok, true);
+  assert.deepEqual((await shows(ana, 2, m => m.status && !m.status.emoji)).status, { text: "Raiding", until });
+  // Nothing is left of an emoji alone.
+  assert.equal((await ben.ask({ op: "voice.state", status: { text: "", emoji: ":elsewhere:" } })).ok, true);
+  await shows(ana, 2, m => !("status" in m));
+  assert.equal((await ben.ask({ op: "voice.state", status: { text: "Raiding", until } })).ok, true);
+  await shows(ana, 2, m => m.status);
 
   // From the most recently active device that has one.
   const phone = await connect(2, "ben", makeDevice(2));

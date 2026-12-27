@@ -122,6 +122,7 @@ pub(super) fn handles(op: &str) -> bool {
             | "invite.list"
             | "invite.update"
             | "invite.revoke"
+            | "invite.open"
             | "invite.linked"
             | "invite.unlinked"
     )
@@ -385,6 +386,21 @@ fn revoke(tx: &Transaction<'_>, actor: &Actor<'_>, request: &Request) -> Result<
     audit(tx, actor, "invite.revoke", &detail)
 }
 
+/// Tells someone who is connected already where an invite leads (feature
+/// `invite.open`). It is held to what it would be if they signed in with it,
+/// and refused in the same words, but nothing is written: uses count
+/// newcomers, and this person is a member.
+fn open(tx: &Transaction<'_>, request: &Request, out: &mut Applied) -> Result<(), Refused> {
+    let token = request.record["token"].as_str().unwrap_or("");
+    if !token_like(token) {
+        return Err(("invite_invalid", INVALID.into()));
+    }
+    let asked = json!({"token":token,"userId":request.actor});
+    let channel = internal(tx, "invite.check", &asked)?;
+    out.reply.insert("channelId".into(), channel);
+    Ok(())
+}
+
 /// What `short_links` keeps of an invite's short web link. Asked by the
 /// server itself, never by an application. A row without a `url` is a link
 /// that was asked for and may or may not have been made; its secret is
@@ -428,6 +444,7 @@ pub(super) fn apply(
         Some("invite.create") => create(tx, actor, request, out),
         Some("invite.update") => update(tx, actor, request, out),
         Some("invite.revoke") => revoke(tx, actor, request),
+        Some("invite.open") => open(tx, request, out),
         Some(op @ ("invite.linked" | "invite.unlinked")) => match request.panel {
             true => linked(tx, op, &request.record),
             false => Err(("unknown_op", "Unknown request.".into())),
@@ -994,6 +1011,65 @@ mod tests {
         }
         assert_eq!(state(&db), (1, 3));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_member_opens_an_invite_as_they_would_arrive_with_it() {
+        let (_file, mut db) = server();
+        let voice: String = db
+            .query_row("SELECT id FROM channels WHERE kind='voice'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let all = |db: &Connection| -> (i64, i64) {
+            db.query_row(
+                "SELECT (SELECT sum(uses) FROM invites),(SELECT count(*) FROM invite_uses)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let open = |db: &mut Connection, token: Value| {
+            let asked = json!({"op":"invite.open","token":token});
+            // Carol, who may do nothing here but be a member.
+            ask(db, &mut State::default(), 3, asked).map(|done| Value::Object(done.reply))
+        };
+        let refused = Err(("invite_invalid", INVALID.to_owned()));
+        let made = make(&mut db, 1, json!({"channelId":voice,"maxUses":1})).unwrap();
+        let bare = make(&mut db, 1, json!({})).unwrap();
+        let before = all(&db);
+        let leads = Ok(json!({"channelId":voice}));
+        assert_eq!(open(&mut db, made["token"].clone()), leads);
+        assert_eq!(
+            open(&mut db, bare["token"].clone()),
+            Ok(json!({"channelId":null}))
+        );
+        assert_eq!(all(&db), before);
+        // The last use is still there for someone new; then a member may still open it.
+        step(&mut db, "invite.use", &made, 20).unwrap();
+        assert_eq!(open(&mut db, made["token"].clone()), leads);
+        for odd in [
+            Value::Null,
+            json!(5),
+            json!("nothing"),
+            json!("A".repeat(22)),
+        ] {
+            assert_eq!(open(&mut db, odd.clone()), refused, "{odd}");
+        }
+        for (dead, back) in [
+            ("revoked_at=1", "revoked_at=NULL"),
+            ("expires_at=1", "expires_at=NULL"),
+        ] {
+            db.execute(&format!("UPDATE invites SET {dead}"), [])
+                .unwrap();
+            assert_eq!(open(&mut db, made["token"].clone()), refused, "{dead}");
+            db.execute(&format!("UPDATE invites SET {back}"), [])
+                .unwrap();
+        }
+        assert_eq!(open(&mut db, made["token"].clone()), leads);
+        // Paused with its maker's ban, without a word of why.
+        ban(&db, 1);
+        assert_eq!(open(&mut db, made["token"].clone()), refused);
     }
 
     #[test]

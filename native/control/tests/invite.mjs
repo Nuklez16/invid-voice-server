@@ -190,6 +190,39 @@ try {
   assert.equal((await guest.ask({ op: "member.info", userId: 21 })).ok, true);
   console.log("Revoking passed");
 
+  // Opened by someone connected already: where it leads, or the same refusal as at sign-in.
+  assert(cy.hello.features.includes("invite.open"));
+  const opened = (token, client = cy) => client.ask({ op: "invite.open", token });
+  const leads = async (token, channelId) => {
+    const { re, ...reply } = await opened(token);
+    assert.deepEqual(reply, { ok: true, channelId });
+  };
+  const fresh = await make({ channelId: lobby.id, maxUses: 1 }, ana);
+  const hidden = await make({ channelId: secret.id }, ana);
+  await leads(fresh.token, lobby.id);
+  await leads(open.token, null);
+  // As at sign-in, it names a channel they can't view, and lets them no further.
+  assert.equal((await enter(3, { invite: hidden.token })).inviteChannel, secret.id);
+  await leads(hidden.token, secret.id);
+  assert.equal((await cy.ask({ op: "channel.join", channelId: secret.id })).ok, false);
+  // No use is spent: someone new still gets the one there is, and then a member may still open it.
+  assert.equal(await uses(fresh), 0);
+  assert.equal((await enter(26, { invite: fresh.token })).status, 200);
+  await leads(fresh.token, lobby.id);
+  assert.equal(await uses(fresh), 1);
+  for (const token of [invite.token, "A".repeat(22), "nothing", undefined, 5]) {
+    const { re, ...reply } = await opened(token);
+    assert.deepEqual(reply, { ok: false, error: "invite_invalid", message: "This invite is no longer valid." });
+  }
+  // Ten a minute, by person, refused ones included.
+  await leads(open.token, null);
+  const hurried = await opened(open.token);
+  assert.deepEqual([hurried.error, hurried.message], ["slow_down", "You're opening invites too quickly."]);
+  assert(hurried.retryAfter > 0 && hurried.retryAfter <= 60_000, JSON.stringify(hurried));
+  assert.equal((await opened(open.token, ana)).ok, true);
+  for (const made of [fresh, hidden]) assert.equal((await ana.ask({ op: "invite.revoke", token: made.token })).ok, true);
+  console.log("Opening an invite while connected passed");
+
   // Only as good as its maker's standing: for someone new, and for someone who used it up.
   const spent = await make({ maxUses: 1 });
   const theirs = await make();
@@ -284,6 +317,8 @@ try {
   assert.deepEqual(entries.filter(e => e.includes("invite")), ["ben|invite.create|Lobby, 24 h, up to 2 uses",
     "ana|invite.create|the server, no end, any number of uses", "ben|invite.create|Lobby, no end, up to 1 uses",
     "ana|invite.revoke|ben's invite, uses: 1", "ana|invite.revoke|ben's invite, uses: 2",
+    "ana|invite.create|Lobby, no end, up to 1 uses", "ana|invite.create|Secret, no end, any number of uses",
+    "ana|invite.revoke|ana's invite, uses: 1", "ana|invite.revoke|ana's invite, uses: 0",
     "ben|invite.create|the server, no end, up to 1 uses", "ben|invite.create|the server, no end, any number of uses",
     "ana|invite.create|the server, 1 h, up to 1 uses", "ana|invite.update|ana's invite: no end", "ana|invite.update|ana's invite: up to 2 uses",
     "ana|invite.revoke|ana's invite, uses: 2"]);

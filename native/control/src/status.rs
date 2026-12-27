@@ -2,7 +2,7 @@
 //! change a moderation flag, role, membership or identity.
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,8 +46,8 @@ impl Custom {
     /// The status asked for, or None for none: null, one with neither text
     /// nor emoji, and one already over (its time may pass on the way here,
     /// which is no reason to refuse the mute sent with it). Whether `:name:`
-    /// is an emoji this server still has is not checked: one can be deleted
-    /// at any time, so apps cope with a name they don't know anyway.
+    /// is an emoji this server has is asked when it is shown: apps send one
+    /// status to every server, and emoji come and go.
     fn read(value: &Value, now: i64) -> Result<Option<Self>, &'static str> {
         if value.is_null() {
             return Ok(None);
@@ -133,10 +133,18 @@ impl State {
     }
 
     /// The custom status to show at `now` (ms), as `presence` gives it.
-    pub fn shown(&self, now: i64) -> Option<Value> {
+    /// `emojis` names the server's own: one that is not there is left out,
+    /// and the status with it when it has no text.
+    pub fn shown(&self, now: i64, emojis: &HashSet<String>) -> Option<Value> {
         let status = self.status.as_ref().filter(|status| !status.over(now))?;
+        let emoji = status.emoji.as_ref().filter(|emoji| {
+            crate::messages::custom_emoji(emoji).is_none_or(|name| emojis.contains(name))
+        });
+        if status.text.is_empty() && emoji.is_none() {
+            return None;
+        }
         let mut shown = json!({"text":status.text});
-        if let Some(emoji) = &status.emoji {
+        if let Some(emoji) = emoji {
             shown["emoji"] = emoji.as_str().into();
         }
         if let Some(until) = status.until {
@@ -257,6 +265,7 @@ fn bounded_and_atomic() {
 #[test]
 fn a_status_is_checked_kept_and_dropped_when_it_ends() {
     let now = crate::admin::now();
+    let emojis = HashSet::from(["pog_champ".to_owned()]);
     let mut state = State::default();
     let mut set = |status: Value| {
         // Each request asks for a mute as well, refused or kept with it.
@@ -272,7 +281,7 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
             .unwrap();
         assert_eq!(reply["ok"], state.muted);
         match reply["ok"] == true {
-            true => Ok(state.shown(now)),
+            true => Ok(state.shown(now, &emojis)),
             false => Err(reply["error"].clone()),
         }
     };
@@ -326,11 +335,11 @@ fn a_status_is_checked_kept_and_dropped_when_it_ends() {
         json!({"id":4,"op":"voice.state","away":false}),
     ] {
         assert_eq!(state.handle(&record, None, None).unwrap()["ok"], true);
-        assert!(state.shown(now).is_some());
+        assert!(state.shown(now, &emojis).is_some());
     }
     // Hidden from the moment it ends, and dropped once.
-    assert!(state.shown(ends - 1).is_some() && !state.expire(ends - 1));
-    assert!(state.shown(ends).is_none());
+    assert!(state.shown(ends - 1, &emojis).is_some() && !state.expire(ends - 1));
+    assert!(state.shown(ends, &emojis).is_none());
     assert!(state.expire(ends) && !state.expire(ends));
 }
 
@@ -357,6 +366,7 @@ fn a_refused_recording_changes_nothing_beside_it() {
 
 #[test]
 fn someone_timed_out_can_clear_a_status_but_not_set_one() {
+    let emojis = HashSet::new();
     let mut state = State::default();
     let until = crate::admin::now() + 60_000;
     let hi = json!({"id":1,"op":"voice.state","muted":true,"status":{"text":"Hi"}});
@@ -366,15 +376,45 @@ fn someone_timed_out_can_clear_a_status_but_not_set_one() {
     let wait = refused["retryAfter"].as_i64().unwrap();
     assert!((1..=60_000).contains(&wait));
     // Refused whole, as for any other part of it.
-    assert!(!state.muted && state.shown(until).is_none());
+    assert!(!state.muted && state.shown(until, &emojis).is_none());
     // One that is over refuses nothing.
     let past = Some(crate::admin::now() - 1);
     assert_eq!(state.handle(&hi, None, past).unwrap()["ok"], true);
     // One set before stays, beside a mute and an away message.
     let mute = json!({"id":2,"op":"voice.state","muted":false,"away":true});
     assert_eq!(state.handle(&mute, None, Some(until)).unwrap()["ok"], true);
-    assert!(!state.muted && state.away && state.shown(until).is_some());
+    assert!(!state.muted && state.away && state.shown(until, &emojis).is_some());
     let clear = json!({"id":3,"op":"voice.state","status":null});
     assert_eq!(state.handle(&clear, None, Some(until)).unwrap()["ok"], true);
-    assert!(state.shown(until).is_none());
+    assert!(state.shown(until, &emojis).is_none());
+}
+
+#[test]
+fn an_emoji_the_server_does_not_have_is_left_out() {
+    let now = crate::admin::now();
+    let (none, some) = (HashSet::new(), HashSet::from(["gg".to_owned()]));
+    let mut state = State::default();
+    let mut set = |status: Value| {
+        let record = json!({"id":1,"op":"voice.state","status":status});
+        assert_eq!(state.handle(&record, None, None).unwrap()["ok"], true);
+        (state.shown(now, &none), state.shown(now, &some))
+    };
+    // It is there again once the server has one of that name.
+    assert_eq!(
+        set(json!({"text":"Hi","emoji":":gg:"})),
+        (
+            Some(json!({"text":"Hi"})),
+            Some(json!({"text":"Hi","emoji":":gg:"}))
+        )
+    );
+    // Nothing is left of an emoji alone.
+    assert_eq!(
+        set(json!({"text":"","emoji":":gg:"})),
+        (None, Some(json!({"text":"","emoji":":gg:"})))
+    );
+    let game = Some(json!({"text":"","emoji":"\u{1f3ae}"}));
+    assert_eq!(
+        set(json!({"text":"","emoji":"\u{1f3ae}"})),
+        (game.clone(), game)
+    );
 }
