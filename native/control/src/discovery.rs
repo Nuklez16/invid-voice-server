@@ -55,6 +55,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "voice.whisper",
     "watch.twitch",
     "server.address",
+    "invite.open",
 ];
 
 #[derive(Serialize, Clone)]
@@ -69,6 +70,9 @@ pub(super) struct Info {
     /// For invite links; also only for signed-in apps.
     #[serde(skip)]
     pub(super) address: Option<crate::store::Address>,
+    /// The server's own emoji as `emojis` lists them: also not public.
+    #[serde(skip)]
+    pub(super) emojis: Vec<serde_json::Value>,
     pub(super) password_required: bool,
     pub(super) online: usize,
     pub(super) max_users: u32,
@@ -111,6 +115,7 @@ fn snapshot(
         name: setting("serverName")?.unwrap_or_else(|| "Invid Voice Server".into()),
         name_colour: setting("nameColour")?.filter(|colour| !colour.is_empty()),
         address: crate::store::advertised(&tx)?,
+        emojis: crate::admin::emojis(&tx)?,
         password_required: tx
             .prepare("SELECT 1 FROM settings WHERE key='serverPassword' AND value<>''")?
             .exists([])?,

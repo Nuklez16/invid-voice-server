@@ -521,6 +521,8 @@ pub(super) fn apply(
             "address".into(),
             address.map_or(Value::Null, |at| json!({"host": at.host, "port": at.port})),
         );
+        let emojis = emojis(tx).map_err(failed)?;
+        out.reply.insert("emojis".into(), emojis.into());
         // The history device follows its setting; first, so the state each
         // person is sent below already shows it.
         crate::keys::sync_history(tx, request, &mut out)?;
