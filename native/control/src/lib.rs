@@ -56,6 +56,7 @@ pub mod log;
 mod messages;
 mod nickname;
 mod panel;
+pub mod panel_address;
 mod panel_data;
 pub mod pass;
 pub mod password;

@@ -17,11 +17,11 @@ Set-StrictMode -Version 2.0
 $prefix = Split-Path -Parent $PSScriptRoot
 $data = Join-Path $env:ProgramData 'InvidVoice'
 $serviceName = 'InvidVoiceServer'
-$panelUrl = 'http://127.0.0.1:9988'
-$panelPort = 9988
 $modeFile = Join-Path $prefix 'run-mode.json'
 $switchFile = Join-Path $prefix 'state\switch.json'
 $updateFile = Join-Path $prefix 'state\update.json'
+$servicePanelFile = Join-Path $prefix 'state\panel.json'
+$trayPanelFile = Join-Path $data 'panel.json'
 $updateScript = Join-Path $prefix 'update.ps1'
 $prefsKey = 'HKCU:\Software\Invid\Voice Server'
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -96,10 +96,33 @@ function Test-ChildRunning {
   return ($null -ne $script:child) -and (-not $script:child.HasExited)
 }
 
-function Test-Port([int]$port) {
-  $client = New-Object System.Net.Sockets.TcpClient
+# Where the panel is. The server writes it once the panel is open: to the state
+# folder when it is the service, to the data folder when a tray runs it. Only
+# http(s)://<ip>:<port> is taken from the file, as it is opened on a click.
+# Without a file (an older server, or another account's data folder) it is the
+# default.
+function Read-Panel {
+  $file = $servicePanelFile
+  if ($script:mode.mode -eq 'tray') { $file = $trayPanelFile }
   try {
-    $attempt = $client.BeginConnect('127.0.0.1', $port, $null, $null)
+    $json = (Get-Content -LiteralPath $file -Raw -Encoding UTF8) | ConvertFrom-Json
+    $url = [string]$json.url
+    if ($url -match '\Ahttps?://(?:\[([0-9a-f:.]+)\]|([0-9.]+)):([0-9]{1,5})\z') {
+      $address = $Matches[2]
+      if ($Matches[1]) { $address = $Matches[1] }
+      $port = [int]$Matches[3]
+      $ip = [System.Net.IPAddress]::Parse($address)
+      if ($port -ge 1 -and $port -le 65535) { return @{ url = $url; address = $ip; port = $port } }
+    }
+  } catch { }
+  return @{ url = 'http://127.0.0.1:9988'; address = [System.Net.IPAddress]::Loopback; port = 9988 }
+}
+
+function Test-Panel {
+  $panel = Read-Panel
+  $client = New-Object System.Net.Sockets.TcpClient($panel.address.AddressFamily)
+  try {
+    $attempt = $client.BeginConnect($panel.address, $panel.port, $null, $null)
     if (-not $attempt.AsyncWaitHandle.WaitOne(250)) { return $false }
     $client.EndConnect($attempt)
     return $true
@@ -248,14 +271,14 @@ function Update-Status {
     if ($owner) {
       if (Test-ChildRunning) {
         if (-not $script:ready) {
-          $script:ready = (Test-Port $panelPort) -or (((Get-Date) - $script:startedAt).TotalSeconds -gt 30)
+          $script:ready = (Test-Panel) -or (((Get-Date) - $script:startedAt).TotalSeconds -gt 30)
         }
         if ($script:ready) { $script:status = 'running' } else { $script:status = 'starting' }
       } else {
         $script:status = 'stopped'
       }
     } else {
-      if (Test-Port $panelPort) { $script:status = 'elsewhere' } else { $script:status = 'stopped' }
+      if (Test-Panel) { $script:status = 'elsewhere' } else { $script:status = 'stopped' }
     }
   } else {
     $script:status = Get-ServiceStatus
@@ -415,8 +438,8 @@ function Invoke-Safely([scriptblock]$work) {
   }
 }
 
-$openItem.add_Click({ Invoke-Safely { Start-Process $panelUrl } })
-$notify.add_DoubleClick({ Invoke-Safely { Start-Process $panelUrl } })
+$openItem.add_Click({ Invoke-Safely { Start-Process (Read-Panel).url } })
+$notify.add_DoubleClick({ Invoke-Safely { Start-Process (Read-Panel).url } })
 $startItem.add_Click({ Invoke-Safely { Invoke-Action 'start' } })
 $stopItem.add_Click({
   Invoke-Safely {

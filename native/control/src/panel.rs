@@ -253,6 +253,7 @@ impl Panel {
         let (online, _) = self.sessions.present();
         let enabled = self.sessions.enabled();
         let (started, version) = (self.started, crate::runtime::VERSION);
+        let address = self.sessions.address();
         self.with(move |db| {
             let setting = |key: &str| store::setting(db, key).map_err(broken);
             let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).map_err(broken);
@@ -266,11 +267,6 @@ impl Panel {
                 (true, false) => held,
                 (true, true) => store::peek_secret(db, "initialPrivilegeKey").map_err(broken)?.unwrap_or_default(),
             };
-            let public = setting("publicIp")?;
-            let mut reachable = vec![public.clone()];
-            reachable.extend(addresses());
-            reachable.retain(|address| !address.is_empty());
-            let domain = if setting("tlsMode")? == "self-signed" { String::new() } else { setting("domain")? };
             let warnings: Vec<String> = (!certificate.problem.is_empty())
                 .then(|| format!("Certificate problem: {}", certificate.problem))
                 .into_iter()
@@ -281,7 +277,7 @@ impl Panel {
                     "lastError": "", "enabled": setting("voiceEnabled")? == "1"},
                 "tls": {"mode": certificate.mode, "fingerprint": certificate.fingerprint,
                     "expiresAt": certificate.expires_at, "problem": certificate.problem},
-                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "domain": domain, "publicIp": public, "addresses": reachable},
+                "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "address": address, "addresses": addresses()},
                 "online": online,
                 "counts": {
                     "members": count("SELECT count(*) FROM members")?,

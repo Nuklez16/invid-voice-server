@@ -25,6 +25,7 @@ const HELP: &str = "Invid Voice Server
   setup-code             print the first-run setup code
   privilege-key [label]  make a privilege key that grants admin once
   reset-panel-password   forget the panel password and print a new setup code
+  panel-url              print the web panel's address on this machine
   settings               print the settings
   set <name> <value>     change a setting, e.g. set clientPort 9000 (restart to apply)
   service status [--json]
@@ -242,6 +243,11 @@ fn main() -> ExitCode {
     }
     if positional.first().map(String::as_str) == Some("update") {
         return update(&data, &positional[1..], &extra);
+    }
+    // For the installers: it reads what the running server wrote, not the database.
+    if positional.first().map(String::as_str) == Some("panel-url") {
+        println!("{}", invid_control::panel_address::current(&data));
+        return ExitCode::SUCCESS;
     }
     if let Some((name, rest)) = positional.split_first() {
         return command(&data, name, rest).unwrap_or_else(|problem| {

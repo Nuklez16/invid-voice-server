@@ -54,6 +54,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "voice.priority",
     "voice.whisper",
     "watch.twitch",
+    "server.address",
 ];
 
 #[derive(Serialize, Clone)]
@@ -65,6 +66,9 @@ pub(super) struct Info {
     /// Sent to signed-in apps, not part of the public description.
     #[serde(skip)]
     pub(super) name_colour: Option<String>,
+    /// For invite links; also only for signed-in apps.
+    #[serde(skip)]
+    pub(super) address: Option<crate::store::Address>,
     pub(super) password_required: bool,
     pub(super) online: usize,
     pub(super) max_users: u32,
@@ -106,6 +110,7 @@ fn snapshot(
         server_id: setting("serverId")?.ok_or("missing identity")?,
         name: setting("serverName")?.unwrap_or_else(|| "Invid Voice Server".into()),
         name_colour: setting("nameColour")?.filter(|colour| !colour.is_empty()),
+        address: crate::store::advertised(&tx)?,
         password_required: tx
             .prepare("SELECT 1 FROM settings WHERE key='serverPassword' AND value<>''")?
             .exists([])?,

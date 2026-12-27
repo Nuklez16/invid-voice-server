@@ -41,6 +41,7 @@ VIAddVersionKey "LegalCopyright" "Invid"
 
 ; 64-bit PowerShell from this 32-bit installer: System32 would be redirected.
 !define POWERSHELL "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+; Where the panel is when the server does not say otherwise.
 !define PANEL "http://127.0.0.1:9988"
 !define REG_KEY "SOFTWARE\Invid\Voice Server"
 
@@ -265,7 +266,19 @@ Function FinishShow
 FunctionEnd
 
 Function OpenPanel
-  ExecShell "open" "${PANEL}"
+  ; An update keeps a panel that was moved. panel-url prints nothing but an
+  ; http(s) address; anything else is an error.
+  ReadRegStr $3 HKLM "${REG_KEY}" "InstallDir"
+  nsExec::ExecToStack '"$3\invid-voice.exe" panel-url'
+  Pop $1
+  Pop $0
+  Call TrimLine
+  StrCpy $2 $0 4
+  ${If} $1 != 0
+  ${OrIf} $2 != "http"
+    StrCpy $0 "${PANEL}"
+  ${EndIf}
+  ExecShell "open" "$0"
 FunctionEnd
 
 Function CopyCode
