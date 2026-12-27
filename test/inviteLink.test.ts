@@ -26,13 +26,16 @@ test("the panel's invite link is the one the app makes", () => {
 });
 
 test("links use what is configured before what the panel was opened at", () => {
-  const connect = { port: 9987, domain: "", publicIp: "", addresses: ["192.168.1.5"] };
-  assert.equal(guessAddress({ ...connect, domain: "voice.example.org", publicIp: "203.0.113.7" }, "10.0.0.2"), "voice.example.org");
-  assert.equal(guessAddress({ ...connect, port: 9000, publicIp: "203.0.113.7" }, "10.0.0.2"), "203.0.113.7:9000");
+  const connect = { port: 9987, address: null, addresses: ["192.168.1.5"] };
+  assert.equal(guessAddress({ ...connect, address: { host: "voice.example.org", port: 9987 } }, "10.0.0.2"), "voice.example.org");
+  assert.equal(guessAddress({ ...connect, address: { host: "203.0.113.7", port: 9000 } }, "10.0.0.2"), "203.0.113.7:9000");
+  // The router's port, not the one the server listens on.
+  assert.equal(guessAddress({ ...connect, port: 9000, address: { host: "203.0.113.7", port: 9987 } }, ""), "203.0.113.7");
+  assert.equal(guessAddress({ ...connect, port: 9000 }, ""), "192.168.1.5:9000");
   assert.equal(guessAddress(connect, "panel.example.org"), "panel.example.org");
   // Through a tunnel or on the server itself, the panel's address says nothing.
   for (const here of ["127.0.0.1", "localhost", "[::1]"]) assert.equal(guessAddress(connect, here), "192.168.1.5");
-  assert.equal(guessAddress({ ...connect, publicIp: "2001:db8::7" }, ""), "[2001:db8::7]");
+  assert.equal(guessAddress({ ...connect, address: { host: "2001:db8::7", port: 9987 } }, ""), "[2001:db8::7]");
   assert.equal(guessAddress({ ...connect, port: 9000, addresses: [] }, "localhost"), "");
 });
 

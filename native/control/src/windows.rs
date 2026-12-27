@@ -18,6 +18,7 @@
 //!                      helper takes nothing from it but the target's name,
 //!                      a fresh timestamp and a port number
 //!   state\update.json  the update task's status (updater.rs)
+//!   state\panel.json   where the service's web panel is (panel_address.rs)
 use crate::service::State;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -95,6 +96,7 @@ pub struct Layout {
     pub state_dir: String,
     pub switch_file: String,
     pub update_status: String,
+    pub panel_file: String,
     pub tray_script: String,
     pub update_script: String,
 }
@@ -110,6 +112,7 @@ pub fn layout(prefix: &str) -> Layout {
         state_dir: at(&["state"]),
         switch_file: at(&["state", "switch.json"]),
         update_status: at(&["state", "update.json"]),
+        panel_file: at(&["state", "panel.json"]),
         tray_script: at(&["tray", "tray.ps1"]),
         update_script: at(&["update.ps1"]),
     }
@@ -1813,6 +1816,10 @@ mod tests {
         assert_eq!(
             layout.update_status,
             "C:\\Program Files\\Invid Voice Server\\state\\update.json"
+        );
+        assert_eq!(
+            layout.panel_file,
+            "C:\\Program Files\\Invid Voice Server\\state\\panel.json"
         );
         assert_eq!(
             layout.tray_script,

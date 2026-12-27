@@ -129,7 +129,8 @@ fn tls_settings(db: &rusqlite::Connection) -> rusqlite::Result<certificate::Sett
         acme_email: store::setting(db, "acmeEmail")?,
         cert_file: store::setting(db, "certFile")?,
         key_file: store::setting(db, "keyFile")?,
-        public_ip: store::setting(db, "publicIp")?,
+        public_host: store::public_address(&store::setting(db, "publicIp")?)
+            .map_or_else(String::new, |public| public.host),
     })
 }
 
@@ -192,6 +193,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         server_id: setting("serverId")?,
         name: name.clone(),
         name_colour: Some(setting("nameColour")?).filter(|colour| !colour.is_empty()),
+        address: store::advertised(&db)?,
         password_required: password.is_some(),
         online: 0,
         max_users: setting("maxUsers")?.parse()?,
@@ -266,10 +268,16 @@ pub fn run(options: Options) -> Result<bool, Failure> {
                 let scheme = if crate::panel::is_loopback(&panel_host) { "http" } else { "https" };
                 let host = if panel_host.contains(':') { format!("[{panel_host}]") } else { panel_host.clone() };
                 log::info("server", format!("Web panel: {scheme}://{host}:{panel_port}"));
+                if let Ok(host) = panel_host.parse()
+                    && let Err(problem) = crate::panel_address::publish(&data, host, panel_port)
+                {
+                    log::error("server", format!("The tray icon can't be told where the panel is: {problem}"));
+                }
                 Some(listener)
             }
             Err(problem) => {
                 log::error("server", format!("The web panel could not open {panel_host} port {panel_port}: {problem}"));
+                crate::panel_address::forget(&data);
                 None
             }
         };

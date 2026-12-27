@@ -36,7 +36,8 @@ pub struct Settings {
     pub acme_email: String,
     pub cert_file: String,
     pub key_file: String,
-    pub public_ip: String,
+    /// The public address without its port: an IP address or a host name.
+    pub public_host: String,
 }
 
 /// Certificates are renewed this long before they end.
@@ -193,7 +194,7 @@ pub(crate) fn write_private(path: &Path, text: impl AsRef<[u8]>) -> std::io::Res
 fn self_signed(dir: &Path, settings: &Settings) -> Result<Certificate, Failure> {
     let (cert_path, key_path) = (dir.join("self-signed.crt"), dir.join("self-signed.key"));
     if !cert_path.exists() || !key_path.exists() {
-        let names = [settings.public_ip.clone(), settings.domain.clone()];
+        let names = [settings.public_host.clone(), settings.domain.clone()];
         let (cert, key) = make_self_signed(&names)?;
         write_private(&key_path, &key)?;
         fs::write(&cert_path, cert)?;
@@ -298,7 +299,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("invid-tls-{}", crate::store::token(8).unwrap()));
         let settings = Settings {
-            public_ip: "203.0.113.7".into(),
+            public_host: "203.0.113.7".into(),
             domain: "voice.example.org".into(),
             ..Settings::default()
         };
@@ -314,6 +315,13 @@ mod tests {
             .unwrap();
         let has = |needle: &[u8]| der.windows(needle.len()).any(|window| window == needle);
         assert!(has(b"voice.example.org") && has(b"localhost") && has(&[203, 0, 113, 7]));
+        // The public address can be a name as well.
+        let (pem, _) = make_self_signed(&["den.example.org".into()]).unwrap();
+        let der = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(der.windows(15).any(|window| window == b"den.example.org"));
         // The same certificate the next time, whatever the names are now.
         let again = load(&dir, &Settings::default()).await.unwrap();
         assert_eq!(again.fingerprint, first.fingerprint);

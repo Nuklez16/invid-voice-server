@@ -164,13 +164,18 @@ echo "Invid Voice Server $(cat "$PREFIX/VERSION") is running."
 if [ "$updating" = no ]; then
   # The server writes the setup code on first start; give it a moment.
   sleep 2
+  # Kept data can have the panel somewhere else than a new server does.
+  panel=$(runuser -u "$SERVICE" -- env INVID_VOICE_DATA="$DATA" "$PREFIX/invid-voice" panel-url 2>/dev/null || true)
+  [ -n "$panel" ] || panel=http://127.0.0.1:9988
+  at=${panel#*://}
+  case "$panel" in http://*) reach="  (this machine only)" ;; *) reach= ;; esac
   echo
   echo "  Setup code:  $(runuser -u "$SERVICE" -- env INVID_VOICE_DATA="$DATA" "$PREFIX/invid-voice" setup-code 2>/dev/null || echo "see: journalctl -u $SERVICE")"
-  echo "  Web panel:   http://127.0.0.1:9988  (this machine only)"
+  echo "  Web panel:   $panel$reach"
   echo
   echo "From your own computer, reach the panel through SSH:"
-  echo "  ssh -L 9988:127.0.0.1:9988 $(hostname -f 2>/dev/null || hostname)"
-  echo "then open http://127.0.0.1:9988 and finish setup with the code above."
+  echo "  ssh -L ${at##*:}:$at $(hostname -f 2>/dev/null || hostname)"
+  echo "then open ${panel%%://*}://127.0.0.1:${at##*:} and finish setup with the code above."
   echo
   echo "Open these ports in your firewall:"
   echo "  9987/tcp  the app connects here"

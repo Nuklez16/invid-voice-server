@@ -347,6 +347,8 @@ pub(super) struct Sessions {
     security: Security,
     /// What apps are told of the server; its name can change while it runs.
     server: std::sync::RwLock<Value>,
+    /// The port apps connect on.
+    port: u16,
     max_users: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
     invalid: AtomicBool,
@@ -407,17 +409,37 @@ fn failure(status: Code, error: &str) -> (Code, Bytes) {
     (status, Bytes::from(body.to_string()))
 }
 
+/// Puts the address for invite links in what apps are told of the server, or
+/// takes it out when none is set. Without a port of its own it is reached on
+/// `port`, the one apps connect on.
+fn set_address(server: &mut Value, address: &Value, port: u16) {
+    let server = server.as_object_mut().expect("server");
+    match address["host"].as_str() {
+        Some(host) => {
+            let port = address["port"].as_u64().unwrap_or(port.into());
+            server.insert("address".into(), json!({"host":host,"port":port}));
+        }
+        None => {
+            server.remove("address");
+        }
+    }
+}
+
 impl Sessions {
     pub(super) fn new(
         security: Security,
         info: &super::discovery::Info,
         relay: Arc<Relay>,
     ) -> Self {
+        let port = relay.local_addr().map_or(0, |at| at.port());
+        let mut server = json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour});
+        if let Some(at) = &info.address {
+            set_address(&mut server, &json!({"host":at.host,"port":at.port}), port);
+        }
         Self {
             admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
-            server: std::sync::RwLock::new(
-                json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour}),
-            ),
+            server: std::sync::RwLock::new(server),
+            port,
             max_users: (info.max_users as usize).into(),
             entries: Mutex::default(),
             voice: Mutex::default(),
@@ -471,6 +493,7 @@ impl Sessions {
                 server["name"] = name.into();
             }
             server["nameColour"] = now["nameColour"].clone();
+            set_address(&mut server, &now["address"], self.port);
             (*server != before).then(|| server.clone())
         };
         if let Some(server) = renamed {
@@ -480,6 +503,11 @@ impl Sessions {
             }
         }
         true
+    }
+
+    /// The address apps put in invite links, `{ host, port }`, or null.
+    pub(super) fn address(&self) -> Value {
+        self.server.read().expect("server")["address"].clone()
     }
 
     /// The parts of the public description that can change while running.
@@ -3709,6 +3737,31 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_for_invites_is_told_only_when_there_is_one() {
+        let mut server = json!({"name":"The Den"});
+        set_address(&mut server, &Value::Null, 9987);
+        assert_eq!(server, json!({"name":"The Den"}));
+        set_address(
+            &mut server,
+            &json!({"host":"voice.example.org","port":null}),
+            9987,
+        );
+        assert_eq!(
+            server,
+            json!({"name":"The Den","address":{"host":"voice.example.org","port":9987}})
+        );
+        // A port forwarded from another one outside.
+        set_address(
+            &mut server,
+            &json!({"host":"203.0.113.7","port":9000}),
+            9987,
+        );
+        assert_eq!(server["address"], json!({"host":"203.0.113.7","port":9000}));
+        set_address(&mut server, &Value::Null, 9987);
+        assert_eq!(server, json!({"name":"The Den"}));
+    }
 
     #[test]
     fn a_session_has_at_most_sixteen_hub_requests_waiting() {

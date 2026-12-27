@@ -378,9 +378,14 @@ Write-Host "Invid Voice Server $((Get-Content (Join-Path $prefix 'VERSION')).Tri
 if (-not $updating) {
   Start-Sleep -Seconds 3
   $code = & $program setup-code
+  # Kept data can have the panel somewhere else than a new server does.
+  $panel = & $program panel-url
+  if ($LASTEXITCODE -ne 0 -or -not $panel) { $panel = 'http://127.0.0.1:9988' }
+  $reach = ''
+  if ($panel -like 'http://*') { $reach = '  (this machine only)' }
   Write-Host ''
   Write-Host "  Setup code:  $code"
-  Write-Host '  Web panel:   http://127.0.0.1:9988  (this machine only)'
+  Write-Host "  Web panel:   $panel$reach"
   Write-Host ''
   Write-Host 'Open the panel in a browser on this machine and finish setup with the code above.'
   Write-Host 'Windows Firewall now allows 9987/tcp and 9987/udp. Open the same'
