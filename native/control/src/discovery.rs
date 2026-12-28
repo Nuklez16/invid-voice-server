@@ -56,6 +56,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "watch.twitch",
     "server.address",
     "invite.open",
+    "client.info",
 ];
 
 #[derive(Serialize, Clone)]

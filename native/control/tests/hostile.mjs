@@ -122,11 +122,11 @@ try {
     "member.info", "member.kick", "member.known", "member.list", "member.move", "member.mute", "member.poke", "member.refresh",
     "member.roles", "members.list", "member.timeout", "message.pin", "pins.list", "reaction.add", "read.mark", "role.create", "role.delete",
     "role.reorder", "role.update", "stats.report", "text.delete", "text.edit", "text.history", "text.send", "thread.create", "threads.list",
-    "thread.update", "poll.create", "poll.vote", "poll.end", "watch.add", "watch.join", "watch.leave", "watch.play", "watch.pause", "watch.seek", "watch.skip", "watch.ended", "watch.remove", "watch.move", "watch.handover", "watch.take", "watch.stop", "share.watch", "share.keyframe", "share.report", "client.caps", "nickname.set", "invite.create", "invite.list", "invite.update", "invite.revoke", "invite.check", "invite.use", "voice.state", "voice.package", "voice.welcome", "voice.confirm", "voice.reject", "voice.priority", "whisper.targets", "whisper.open", "whisper.close", "no.such.op", "", "__proto__"];
+    "thread.update", "poll.create", "poll.vote", "poll.end", "watch.add", "watch.join", "watch.leave", "watch.play", "watch.pause", "watch.seek", "watch.skip", "watch.ended", "watch.remove", "watch.move", "watch.handover", "watch.take", "watch.stop", "share.watch", "share.keyframe", "share.report", "client.caps", "client.info", "nickname.set", "invite.create", "invite.list", "invite.update", "invite.revoke", "invite.check", "invite.use", "voice.state", "voice.package", "voice.welcome", "voice.confirm", "voice.reject", "voice.priority", "whisper.targets", "whisper.open", "whisper.close", "no.such.op", "", "__proto__"];
   const fields = ["channelId", "userId", "id", "messageId", "threadId", "roleId", "categoryId", "deviceId", "name", "body", "sealed", "roles",
     "bundle", "commit", "epoch", "emoji", "position", "order", "permissions", "muted", "deafened", "until", "seconds", "reason", "mentions",
     "devices", "generation", "package", "welcome", "confirm", "before", "limit", "key", "enabled", "kind", "topic", "image", "share", "device",
-    "attachmentIds", "previewIds", "status", "token", "hours", "maxUses", "recording", "on", "users", "whisperId"];
+    "attachmentIds", "previewIds", "status", "token", "hours", "maxUses", "recording", "on", "users", "whisperId", "version", "os"];
   // Deeper than this, the peer's own JSON reader refuses it; deeper input goes as raw bytes below.
   let deep = []; for (let i = 0; i < 100; i++) deep = [deep];
   const big = "x".repeat(200_000);
@@ -135,7 +135,9 @@ try {
   const harmless = new Set(["channel.leave", "stats.report", "members.list", "member.list", "files.list", "pins.list", "threads.list",
     "member.known", "member.refresh", "member.info", "voice.state", "read.mark", "text.history", "e2ee.keys", "bans.list",
     // Taking away one's own nickname, when there is none.
-    "nickname.set"]);
+    "nickname.set",
+    // Any short text will do for an app's version and system.
+    "client.info"]);
   const accepted = new Set();
   const tables = ["channels", "categories", "roles", "member_roles", "bans", "messages", "channel_overrides", "settings", "devices", "text_epochs", "nicknames", "invites", "invite_uses"];
   const counts = () => {

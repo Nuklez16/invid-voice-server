@@ -1,6 +1,6 @@
 // Lag handling on the native control plane: keyframe requests and
 // reports on screen shares (`share.feedback`), what apps can do
-// (`client.caps`, `voice.red`), watch together's periodic `watch.sync`,
+// (`client.caps`, `voice.red`) and are (`client.info`), watch together's periodic `watch.sync`,
 // and the debug relay's test conditions (`INVID_TEST_LOSS`).
 //   node feedback.mjs <invid-control> <peer>
 import assert from "node:assert/strict";
@@ -152,7 +152,7 @@ try {
 
   await start({ INVID_TEST_WATCH_SYNC_MS: "600" });
   const { ana, ben, cy, grant } = await gather();
-  for (const feature of ["share.feedback", "voice.red", "watch.sync"]) assert(ana.hello.features.includes(feature), feature);
+  for (const feature of ["share.feedback", "voice.red", "watch.sync", "client.info"]) assert(ana.hello.features.includes(feature), feature);
 
   // A viewer asks the sharer for a keyframe; the sharer hears who asked.
   assert.equal((await ben.ask({ op: "share.keyframe", userId: 1 })).ok, true);
@@ -219,6 +219,60 @@ try {
   assert(await ana.quiet(r => r.datagram, 500));
   ana.send({ datagram: datagram(ana.sender, 1, red) });
   assert(await ben.quiet(r => r.datagram, 500));
+  // Which app someone uses and on what: in member.info once their app has said so.
+  const about = async (id = 2) => {
+    const { ok, info } = await ana.ask({ op: "member.info", userId: id });
+    assert.equal(ok, true);
+    return info;
+  };
+  const client = async id => { const { version, os } = await about(id); return [version, os]; };
+  const untold = await about();
+  assert(!("version" in untold) && !("os" in untold), JSON.stringify(untold));
+  const windows = { op: "client.info", version: "1.13.0", os: "Windows 11 24H2" };
+  assert.deepEqual(Object.keys(await ben.ask(windows)).sort(), ["ok", "re"]);
+  console.log("  member.info:", JSON.stringify(await about()));
+  assert.deepEqual(await client(), ["1.13.0", "Windows 11 24H2"]);
+  assert.deepEqual(await client(1), [undefined, undefined]);
+  // Refused whole, and what was said before stays.
+  for (const bad of [{ version: undefined }, { os: undefined }, { version: "" }, { os: "" }, { version: 1 }, { os: ["Linux"] },
+    { version: null }, { os: "\n" }, { version: "1".repeat(33) }, { os: "x".repeat(65) }]) {
+    const refused = await ben.ask({ ...windows, version: "9.9.9", ...bad });
+    assert.deepEqual([refused.ok, refused.error, typeof refused.message], [false, "invalid", "string"], JSON.stringify(bad));
+  }
+  assert.deepEqual(await client(), ["1.13.0", "Windows 11 24H2"]);
+  assert.equal((await ben.ask({ ...windows, version: "1".repeat(32), os: "x".repeat(64) })).ok, true);
+  assert.deepEqual(await client(), ["1".repeat(32), "x".repeat(64)]);
+  assert.equal((await ben.ask(windows)).ok, true);
+  // Two devices: the one in voice speaks for the person, or else the one used last.
+  const pc = await connect(3, "cy", makeDevice(3));
+  assert.equal((await pc.ask({ op: "client.info", version: "1.14.0", os: "Debian 13" })).ok, true);
+  assert.deepEqual(await client(3), [undefined, undefined]);
+  assert.equal((await cy.ask({ op: "client.info", version: "1.12.0", os: "Android 16" })).ok, true);
+  await pc.ask({ op: "activity" });
+  assert.deepEqual(await client(3), ["1.12.0", "Android 16"]);
+  assert.equal((await cy.ask({ op: "channel.leave" })).ok, true);
+  assert.deepEqual(await client(3), ["1.14.0", "Debian 13"]);
+  await cy.ask({ op: "activity" });
+  assert.deepEqual(await client(3), ["1.12.0", "Android 16"]);
+  // Saying so is not using the device.
+  assert.equal((await pc.ask({ op: "client.info", version: "1.14.1", os: "Debian 13" })).ok, true);
+  assert.deepEqual(await client(3), ["1.12.0", "Android 16"]);
+  await pc.ask({ op: "activity" });
+  assert.deepEqual(await client(3), ["1.14.1", "Debian 13"]);
+  // It goes with the device's connection.
+  const alone = async () => {
+    for (let i = 0; (await about(3)).devices !== 1; i++) { assert(i < 50, "the other device is still listed"); await sleep(100); }
+  };
+  pc.process.stdin.end();
+  await alone();
+  assert.deepEqual(await client(3), ["1.12.0", "Android 16"]);
+  const again = await connect(3, "cy", pc.device);
+  await again.ask({ op: "activity" });
+  assert.deepEqual(await client(3), [undefined, undefined]);
+  again.process.stdin.end();
+  await alone();
+  assert.equal((await cy.ask({ op: "channel.join", channelId: studio.id })).ok, true);
+
   // A second device of Ben's that says less narrows what he is listed as able to do.
   const phone = await connect(2, "ben", makeDevice(2));
   assert.equal((await phone.ask({ op: "client.caps", caps: [long] })).ok, true);
