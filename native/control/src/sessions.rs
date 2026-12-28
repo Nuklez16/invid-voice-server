@@ -251,6 +251,10 @@ const OPEN_WINDOW: Duration = Duration::from_secs(60);
 /// told to everyone and written down in the audit log.
 const ICON_BURST: usize = 10;
 const ICON_WINDOW: Duration = Duration::from_secs(60);
+/// Changes to the server's name and name colour one person may ask for in a
+/// window, for the same reason.
+const RENAME_BURST: usize = 10;
+const RENAME_WINDOW: Duration = Duration::from_secs(60);
 /// Recordings one person may start in a window: each start, and its stop, is
 /// an entry in the audit log.
 const RECORD_BURST: usize = 5;
@@ -331,6 +335,8 @@ struct Voice {
     invites: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change the server's icon.
     icons: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change the server's name or name colour.
+    renames: HashMap<u64, Vec<Instant>>,
     /// When each person last opened an invite.
     opened: HashMap<u64, Vec<Instant>>,
     /// When each person last started a recording. By person and not by
@@ -379,6 +385,9 @@ pub(super) struct Sessions {
     server: std::sync::RwLock<Value>,
     /// Held while the icon changes, so `server` ends with the latest one.
     icon: tokio::sync::Mutex<()>,
+    /// Held while the name, name colour and address are changed or read
+    /// again, so `server` ends with the latest ones. Taken after `icon`.
+    naming: tokio::sync::Mutex<()>,
     /// The names of the server's own emoji, for custom statuses. Lock it
     /// only while holding the sessions lock, or on its own.
     emojis: std::sync::RwLock<HashSet<String>>,
@@ -482,6 +491,7 @@ impl Sessions {
             admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
             server: std::sync::RwLock::new(server),
             icon: Default::default(),
+            naming: Default::default(),
             emojis: std::sync::RwLock::new(emoji_names(&info.emojis)),
             port,
             max_users: (info.max_users as usize).into(),
@@ -503,6 +513,7 @@ impl Sessions {
     /// ban): what each session may do is read again, and what changed is sent.
     /// False when it could not be read, and is owed again.
     async fn resync(&self) -> bool {
+        let _one = self.naming.lock().await;
         self.security.database.adopt().await;
         let Ok(now) = self.internal(None, json!({"op":"resync"})).await else {
             return false;
@@ -538,25 +549,37 @@ impl Sessions {
                 self.changed.notify_one();
             }
         }
-        let renamed = {
-            let mut server = self.server.write().expect("server");
-            let before = server.clone();
+        self.describe_as(|server| {
             if let Some(name) = now["name"].as_str() {
                 server["name"] = name.into();
             }
             server["nameColour"] = now["nameColour"].clone();
-            set_address(&mut server, &now["address"], self.port);
-            (*server != before).then(|| server.clone())
-        };
-        if let Some(server) = renamed {
-            self.tell_server(&server);
-        }
+            set_address(server, &now["address"], self.port);
+        });
         true
     }
 
+    /// Changes what apps are told of the server, tells everyone connected if
+    /// that made a difference, and answers it whole.
+    fn describe_as(&self, change: impl FnOnce(&mut Value)) -> Value {
+        let (server, changed) = {
+            let mut server = self.server.write().expect("server");
+            let before = server.clone();
+            change(&mut server);
+            (server.clone(), *server != before)
+        };
+        if changed {
+            self.tell_server();
+        }
+        server
+    }
+
     /// Tells everyone connected what the server is now called and looks like.
-    fn tell_server(&self, server: &Value) {
+    /// Read while holding the sessions lock, so of two changes at once the
+    /// record sent last has both.
+    fn tell_server(&self) {
         let entries = self.entries.lock().expect("sessions");
+        let server = self.server.read().expect("server").clone();
         for (id, _) in entries.iter().filter(|(_, e)| e.member.is_some()) {
             self.tell(id, json!({"event":"server","server":server}));
         }
@@ -614,16 +637,31 @@ impl Sessions {
             }
         })?;
         let icon = reply.remove("icon").unwrap_or_default();
-        let changed = {
-            let mut server = self.server.write().expect("server");
-            let changed = server["icon"] != icon;
-            server["icon"] = icon.clone();
-            changed.then(|| server.clone())
-        };
-        if let Some(server) = changed {
-            self.tell_server(&server);
-        }
+        self.describe_as(|server| server["icon"] = icon.clone());
         Ok(icon)
+    }
+
+    /// `server.update`: changes the server's name, name colour or both for
+    /// `session`, and answers its request `re`.
+    async fn rename(&self, session: &str, re: Value, record: Value) -> Value {
+        let _one = self.naming.lock().await;
+        match self.internal(Some(session), record).await {
+            Ok(now) => {
+                let server = self.describe_as(|server| {
+                    for field in ["name", "nameColour"] {
+                        server[field] = now[field].clone();
+                    }
+                });
+                json!({"re":re,"ok":true,"server":server})
+            }
+            Err((code, message, mut reply)) => {
+                reply.insert("re".into(), re);
+                reply.insert("ok".into(), false.into());
+                reply.insert("error".into(), code.into());
+                reply.insert("message".into(), message.into());
+                Value::Object(reply)
+            }
+        }
     }
 
     /// Refuses someone changing the icon over and over.
@@ -1452,6 +1490,17 @@ impl Sessions {
             }
             recent.push(now);
         }
+        if record["op"] == "server.update" {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.renames.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, RENAME_BURST, RENAME_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing the server's settings too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
+        }
         // Each of these can send everyone a channel list, so one person
         // looping them would flood every connection.
         if matches!(
@@ -1486,6 +1535,15 @@ impl Sessions {
         let Some(held) = hold(&entry.flight) else {
             return Some(too_many(&re));
         };
+        if record["op"] == "server.update" {
+            let (owner, id, record) = (self.clone(), id.to_owned(), record.clone());
+            tokio::spawn(async move {
+                let _held = held;
+                let reply = owner.rename(&id, re, record).await;
+                owner.tell(&id, reply);
+            });
+            return None;
+        }
         let request = self.request(entries, Some(id), record.clone());
         let text = record["op"]
             .as_str()

@@ -59,6 +59,10 @@ People can be connected from up to five devices at once (the People tab says how
 
 Forgot the panel password: run `invid-voice reset-panel-password` on the server, restart the service and set up again with the code it prints. Channels and history are untouched.
 
+### Server name and name colour
+
+**Server name** and **Default name colour** under Settings are what apps call your server, and the colour of people's names when none of their roles has one. Connected apps follow as soon as you save. People with **Manage server**, and Admins, can also change both from the app, on versions that offer it. **Logs** records who changed them, and to what when it was done from the app.
+
 ### Server icon
 
 **Server icon** under Settings, below the server's name, is the picture Invid Desktop shows for your server on its server rail, in place of the server's initials. **Upload** sets it, **Replace** swaps it and **Remove** goes back to the initials. It changes at once, without **Save settings**, and connected apps follow. People with **Manage server**, and Admins, can also change it from the app. **Logs** records who set or removed it. Apps that predate server icons keep showing the initials.

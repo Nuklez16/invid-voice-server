@@ -122,11 +122,11 @@ try {
     "member.info", "member.kick", "member.known", "member.list", "member.move", "member.mute", "member.poke", "member.refresh",
     "member.roles", "members.list", "member.timeout", "message.pin", "pins.list", "reaction.add", "read.mark", "role.create", "role.delete",
     "role.reorder", "role.update", "stats.report", "text.delete", "text.edit", "text.history", "text.send", "thread.create", "threads.list",
-    "thread.update", "poll.create", "poll.vote", "poll.end", "watch.add", "watch.join", "watch.leave", "watch.play", "watch.pause", "watch.seek", "watch.skip", "watch.ended", "watch.remove", "watch.move", "watch.handover", "watch.take", "watch.stop", "share.watch", "share.keyframe", "share.report", "client.caps", "client.info", "server.icon", "nickname.set", "invite.create", "invite.list", "invite.update", "invite.revoke", "invite.check", "invite.use", "voice.state", "voice.package", "voice.welcome", "voice.confirm", "voice.reject", "voice.priority", "whisper.targets", "whisper.open", "whisper.close", "no.such.op", "", "__proto__"];
+    "thread.update", "poll.create", "poll.vote", "poll.end", "watch.add", "watch.join", "watch.leave", "watch.play", "watch.pause", "watch.seek", "watch.skip", "watch.ended", "watch.remove", "watch.move", "watch.handover", "watch.take", "watch.stop", "share.watch", "share.keyframe", "share.report", "client.caps", "client.info", "server.icon", "server.update", "nickname.set", "invite.create", "invite.list", "invite.update", "invite.revoke", "invite.check", "invite.use", "voice.state", "voice.package", "voice.welcome", "voice.confirm", "voice.reject", "voice.priority", "whisper.targets", "whisper.open", "whisper.close", "no.such.op", "", "__proto__"];
   const fields = ["channelId", "userId", "id", "messageId", "threadId", "roleId", "categoryId", "deviceId", "name", "body", "sealed", "roles",
     "bundle", "commit", "epoch", "emoji", "position", "order", "permissions", "muted", "deafened", "until", "seconds", "reason", "mentions",
     "devices", "generation", "package", "welcome", "confirm", "before", "limit", "key", "enabled", "kind", "topic", "image", "share", "device",
-    "attachmentIds", "previewIds", "status", "token", "hours", "maxUses", "recording", "on", "users", "whisperId", "version", "os"];
+    "attachmentIds", "previewIds", "status", "token", "hours", "maxUses", "recording", "on", "users", "whisperId", "version", "os", "nameColour"];
   // Deeper than this, the peer's own JSON reader refuses it; deeper input goes as raw bytes below.
   let deep = []; for (let i = 0; i < 100; i++) deep = [deep];
   const big = "x".repeat(200_000);
@@ -172,6 +172,36 @@ try {
   }
   console.log(`  ${sent} malformed requests: ${answered} answered, ${ended} sessions ended; accepted only ${[...accepted].join(", ") || "none"}`);
   assert.deepEqual(counts(), kept, "malformed requests changed the server's data");
+
+  // Someone who may change the server's name and colour, sending the same: neither changes.
+  // Two people, as each may only ask ten times a minute.
+  {
+    const named = () => {
+      const db = new DatabaseSync(join(data, "voice.db"), { readOnly: true });
+      try { return db.prepare("SELECT key,value FROM settings WHERE key IN ('serverName','nameColour') ORDER BY key").all().map(r => ({ ...r })); } finally { db.close(); }
+    };
+    const was = named();
+    for (const [id, name, bad] of [[7, "namer", shapes.map(shape => ({ name: shape })).filter(r => ![big, "../../etc/passwd"].includes(r.name))],
+      [8, "painter", shapes.filter(shape => shape !== null && shape !== "").map(shape => ({ nameColour: shape }))]]) {
+      const manager = await connect(id, name);
+      const key = cli("privilege-key", name).split("\n").at(-1).trim();
+      // The server takes a moment to read what the command line wrote.
+      let redeemed;
+      for (const end = Date.now() + 5000; !redeemed?.ok && Date.now() < end; await sleep(200)) redeemed = await manager.ask({ op: "key.redeem", key });
+      assert.equal(redeemed?.ok, true, JSON.stringify(redeemed));
+      const codes = [];
+      for (const record of bad) {
+        const reply = await manager.ask({ op: "server.update", ...record });
+        assert.equal(reply?.ok, false, `${JSON.stringify(record).slice(0, 60)}: ${JSON.stringify(reply)}`);
+        codes.push(reply.error);
+      }
+      assert.deepEqual(codes, bad.map((_, n) => n < 10 ? "invalid" : "slow_down"));
+      manager.process.kill();
+    }
+    assert.deepEqual(named(), was, "hostile input renamed the server");
+    assert(await steady.next(r => r.event === "server", 300) === null, "a server event for nothing");
+    await check();
+  }
 
   const hex = text => Buffer.from(text).toString("hex");
   const frame = text => { const body = Buffer.from(text); const head = Buffer.alloc(4); head.writeUInt32BE(body.length); return Buffer.concat([head, body]).toString("hex"); };

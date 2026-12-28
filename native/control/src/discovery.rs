@@ -58,6 +58,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "invite.open",
     "client.info",
     "server.icon",
+    "server.update",
 ];
 
 #[derive(Serialize, Clone)]
