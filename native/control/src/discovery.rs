@@ -56,6 +56,8 @@ pub(crate) const FEATURES: &[&str] = &[
     "watch.twitch",
     "server.address",
     "invite.open",
+    "client.info",
+    "server.icon",
 ];
 
 #[derive(Serialize, Clone)]
@@ -73,6 +75,9 @@ pub(super) struct Info {
     /// The server's own emoji as `emojis` lists them: also not public.
     #[serde(skip)]
     pub(super) emojis: Vec<serde_json::Value>,
+    /// The path of the server's icon, or null: also not public.
+    #[serde(skip)]
+    pub(super) icon: serde_json::Value,
     pub(super) password_required: bool,
     pub(super) online: usize,
     pub(super) max_users: u32,
@@ -116,6 +121,7 @@ fn snapshot(
         name_colour: setting("nameColour")?.filter(|colour| !colour.is_empty()),
         address: crate::store::advertised(&tx)?,
         emojis: crate::admin::emojis(&tx)?,
+        icon: crate::icon::current(&tx)?,
         password_required: tx
             .prepare("SELECT 1 FROM settings WHERE key='serverPassword' AND value<>''")?
             .exists([])?,

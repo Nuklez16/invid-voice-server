@@ -87,11 +87,30 @@ struct Entry {
     flight: Arc<()>,
     /// What its app said it can do (`client.caps`), as given.
     caps: Vec<String>,
+    /// The app version and operating system it said it runs (`client.info`).
+    client: Option<Client>,
     /// Set while it records its voice channel.
     recording: Option<crate::recording::Active>,
     /// The channel it is a priority speaker in.
     priority: Option<String>,
     whispers: crate::whisper::Whispers,
+}
+
+/// What a device's app says it is (`client.info`), as `member.info` shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct Client {
+    version: String,
+    os: String,
+}
+
+impl Client {
+    /// Both are cleaned as names are, and neither may be empty.
+    fn parse(record: &Value) -> Result<Self, crate::device::Refused> {
+        Ok(Self {
+            version: crate::structure::name_text(&record["version"], 32, "The app version")?,
+            os: crate::structure::name_text(&record["os"], 64, "The operating system")?,
+        })
+    }
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -228,6 +247,10 @@ const INVITE_WINDOW: Duration = Duration::from_secs(60);
 /// Invites one person may open in a window, refused ones included.
 const OPEN_BURST: usize = 10;
 const OPEN_WINDOW: Duration = Duration::from_secs(60);
+/// Changes to the server's icon one person may ask for in a window: each is
+/// told to everyone and written down in the audit log.
+const ICON_BURST: usize = 10;
+const ICON_WINDOW: Duration = Duration::from_secs(60);
 /// Recordings one person may start in a window: each start, and its stop, is
 /// an entry in the audit log.
 const RECORD_BURST: usize = 5;
@@ -306,6 +329,8 @@ struct Voice {
     pokes: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change an invite.
     invites: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change the server's icon.
+    icons: HashMap<u64, Vec<Instant>>,
     /// When each person last opened an invite.
     opened: HashMap<u64, Vec<Instant>>,
     /// When each person last started a recording. By person and not by
@@ -352,6 +377,8 @@ pub(super) struct Sessions {
     security: Security,
     /// What apps are told of the server; its name can change while it runs.
     server: std::sync::RwLock<Value>,
+    /// Held while the icon changes, so `server` ends with the latest one.
+    icon: tokio::sync::Mutex<()>,
     /// The names of the server's own emoji, for custom statuses. Lock it
     /// only while holding the sessions lock, or on its own.
     emojis: std::sync::RwLock<HashSet<String>>,
@@ -447,13 +474,14 @@ impl Sessions {
         relay: Arc<Relay>,
     ) -> Self {
         let port = relay.local_addr().map_or(0, |at| at.port());
-        let mut server = json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour});
+        let mut server = json!({"id":info.server_id,"name":info.name,"version":info.version,"nameColour":info.name_colour,"icon":info.icon});
         if let Some(at) = &info.address {
             set_address(&mut server, &json!({"host":at.host,"port":at.port}), port);
         }
         Self {
             admission: Admission::new(Passes::new(info.server_id.clone(), 65536)),
             server: std::sync::RwLock::new(server),
+            icon: Default::default(),
             emojis: std::sync::RwLock::new(emoji_names(&info.emojis)),
             port,
             max_users: (info.max_users as usize).into(),
@@ -521,12 +549,99 @@ impl Sessions {
             (*server != before).then(|| server.clone())
         };
         if let Some(server) = renamed {
-            let entries = self.entries.lock().expect("sessions");
-            for (id, _) in entries.iter().filter(|(_, e)| e.member.is_some()) {
-                self.tell(id, json!({"event":"server","server":server}));
-            }
+            self.tell_server(&server);
         }
         true
+    }
+
+    /// Tells everyone connected what the server is now called and looks like.
+    fn tell_server(&self, server: &Value) {
+        let entries = self.entries.lock().expect("sessions");
+        for (id, _) in entries.iter().filter(|(_, e)| e.member.is_some()) {
+            self.tell(id, json!({"event":"server","server":server}));
+        }
+    }
+
+    /// Makes `image` the server's icon, or takes the icon away with None, for
+    /// `session`, or with none for the panel. Answers `icon` as apps are told
+    /// of it. Runs to its end even if whoever asked hangs up, or apps would
+    /// not hear of a change already made.
+    pub(super) async fn set_icon(
+        self: &Arc<Self>,
+        session: Option<String>,
+        image: Option<Vec<u8>>,
+    ) -> Result<Value, crate::transfer::Refusal> {
+        let owner = self.clone();
+        let done = tokio::spawn(async move { owner.change_icon(session, image).await });
+        done.await.unwrap_or_else(|_| {
+            let message = "The server could not save that.".to_owned();
+            Err(("unavailable", message, Default::default()))
+        })
+    }
+
+    async fn change_icon(
+        &self,
+        session: Option<String>,
+        image: Option<Vec<u8>>,
+    ) -> Result<Value, crate::transfer::Refusal> {
+        let _one = self.icon.lock().await;
+        if let Some(id) = &session {
+            // Whether they may comes before what is wrong with the picture.
+            let check = json!({"op":"server.icon","check":true});
+            self.internal(Some(id), check).await?;
+            self.icon_wait(id)?;
+        }
+        let mut record = json!({"op":"server.icon"});
+        let mut kept = None;
+        if let Some(data) = image {
+            let Some(dir) = self.storage() else {
+                let message = "File transfer is switched off on this server.".to_owned();
+                return Err(("files_off", message, Default::default()));
+            };
+            let _ = std::fs::create_dir_all(dir);
+            let (file, kind, size) = crate::files::keep_image(dir, &data, "A server icon")
+                .map_err(|(code, message)| (code, message, Default::default()))?;
+            kept = Some(dir.join(&file));
+            record = json!({"op":"server.icon","file":file,"type":kind,"size":size});
+        }
+        let done = match &session {
+            Some(id) => self.internal(Some(id), record).await,
+            None => self.panel(record).await,
+        };
+        let mut reply = done.inspect_err(|_| {
+            if let Some(path) = &kept {
+                let _ = std::fs::remove_file(path);
+            }
+        })?;
+        let icon = reply.remove("icon").unwrap_or_default();
+        let changed = {
+            let mut server = self.server.write().expect("server");
+            let changed = server["icon"] != icon;
+            server["icon"] = icon.clone();
+            changed.then(|| server.clone())
+        };
+        if let Some(server) = changed {
+            self.tell_server(&server);
+        }
+        Ok(icon)
+    }
+
+    /// Refuses someone changing the icon over and over.
+    fn icon_wait(&self, session: &str) -> Result<(), crate::transfer::Refusal> {
+        let entries = self.entries.lock().expect("sessions");
+        let Some(entry) = entries.get(session) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let mut voice = self.voice.lock().expect("voice");
+        let recent = voice.icons.entry(entry.user).or_default();
+        if let Some(wait) = too_soon(recent, ICON_BURST, ICON_WINDOW, now) {
+            let extra = serde_json::Map::from_iter([("retryAfter".to_owned(), wait.into())]);
+            let message = "You're changing the server's icon too quickly.".to_owned();
+            return Err(("slow_down", message, extra));
+        }
+        recent.push(now);
+        Ok(())
     }
 
     /// The address apps put in invite links, `{ host, port }`, or null.
@@ -1742,10 +1857,15 @@ impl Sessions {
             .map(|(_, stats)| stats.clone());
         let admin =
             (main.member.as_ref()).is_some_and(|m| m.roles.iter().any(|role| role == "admin"));
-        json!({"re":re,"ok":true,"info":{"id":main.user,"username":main.name,"admin":admin,
+        let mut info = json!({"id":main.user,"username":main.name,"admin":admin,
             "channelId":main.channel,"connectedMs":since(list.iter().map(|e| e.opened).min()),
             "idleMs":since(list.iter().map(|e| active(e)).max()),"ping":main.ping,"stats":stats,
-            "devices":list.len()}})
+            "devices":list.len()});
+        if let Some(client) = &main.client {
+            info["version"] = json!(client.version);
+            info["os"] = json!(client.os);
+        }
+        json!({"re":re,"ok":true,"info":info})
     }
 
     /// How good each person's connection is: the round trip of the device
@@ -2574,8 +2694,8 @@ impl Sessions {
         json!({"re":re,"ok":true})
     }
 
-    /// `client.caps`, `share.keyframe` and `share.report`: what an app can
-    /// do, and how a screen share it watches arrives.
+    /// `client.caps`, `client.info`, `share.keyframe` and `share.report`: what
+    /// an app can do, which app it is, and how a screen share it watches arrives.
     fn lag_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
         let re = &record["id"];
         let refuse =
@@ -2613,6 +2733,15 @@ impl Sessions {
                 red,
             });
             return json!({"re":re,"ok":true});
+        }
+        if record["op"] == "client.info" {
+            return match Client::parse(record) {
+                Ok(client) => {
+                    entries.get_mut(id).expect("current session").client = Some(client);
+                    json!({"re":re,"ok":true})
+                }
+                Err((code, message)) => refuse(code, &message),
+            };
         }
         // share.keyframe and share.report, about `userId`'s share.
         let Some(sharer) = record["userId"].as_u64() else {
@@ -3191,6 +3320,7 @@ impl Sessions {
                     verifying: false,
                     flight: Arc::new(()),
                     caps: Vec::new(),
+                    client: None,
                     recording: None,
                     priority: None,
                     whispers: Default::default(),
@@ -3529,7 +3659,7 @@ impl Sessions {
             && entry.member.is_some()
             && matches!(
                 event["record"]["op"].as_str(),
-                Some("client.caps" | "share.keyframe" | "share.report")
+                Some("client.caps" | "client.info" | "share.keyframe" | "share.report")
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
@@ -3803,6 +3933,44 @@ mod tests {
         assert_eq!(server["address"], json!({"host":"203.0.113.7","port":9000}));
         set_address(&mut server, &Value::Null, 9987);
         assert_eq!(server, json!({"name":"The Den"}));
+    }
+
+    #[test]
+    fn an_app_says_its_version_and_system_or_is_refused() {
+        let parse = |version: Value, os: Value| {
+            Client::parse(&json!({"op":"client.info","version":version,"os":os}))
+                .map(|c| (c.version, c.os))
+                .map_err(|(code, _)| code)
+        };
+        let good = |version: &str, os: &str| Ok((version.to_owned(), os.to_owned()));
+        assert_eq!(
+            parse(json!("1.13.0"), json!("Windows 11 24H2")),
+            good("1.13.0", "Windows 11 24H2")
+        );
+        let (version, os) = ("1".repeat(32), "x".repeat(64));
+        assert_eq!(parse(json!(version), json!(os)), good(&version, &os));
+        // Cleaned as a name is.
+        assert_eq!(
+            parse(json!(" 1.13\n.0\u{202e}"), json!("Deb\u{0}ian\t13 ")),
+            good("1.13.0", "Debian13")
+        );
+        for bad in [
+            Value::Null,
+            json!(""),
+            json!("  "),
+            json!("\n\u{200b}"),
+            json!(1.13),
+            json!(true),
+            json!(["1"]),
+            json!({"a":"1"}),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(parse(bad.clone(), json!("Linux")), Err("invalid"), "{bad}");
+            assert_eq!(parse(json!("1.13.0"), bad.clone()), Err("invalid"), "{bad}");
+        }
+        assert_eq!(parse(json!("1".repeat(33)), json!("Linux")), Err("invalid"));
+        assert!(Client::parse(&json!({"version":"1.13.0"})).is_err());
+        assert!(Client::parse(&json!({"os":"Linux"})).is_err());
     }
 
     #[test]

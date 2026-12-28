@@ -420,7 +420,7 @@ function IconSelect({ icons, value, label, onChange }: { icons: string[]; value:
   );
 }
 
-/** An image to upload (an emoji or a category icon), as the base64 the server takes. */
+/** An image to upload (an emoji or an icon), as the base64 the server takes. */
 async function base64(file: File): Promise<string> {
   let binary = "";
   for (const byte of new Uint8Array(await file.arrayBuffer())) binary += String.fromCharCode(byte);
@@ -596,7 +596,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
   "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
-  "server.manage": ["Manage server", "Anti-spam settings; see, change and revoke everyone's invites"],
+  "server.manage": ["Manage server", "The server's icon; anti-spam settings; see, change and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],
   "voice.connect": ["Connect", "Join the voice channel"],
   "voice.speak": ["Speak", "Use their microphone in voice"],
@@ -1246,8 +1246,64 @@ function KeysTab({ onSignedOut }: TabProps) {
   );
 }
 
+/** The largest image the server keeps as an icon. */
+const ICON_MAX_KB = 256;
+
+/** The picture the app shows for this server. It changes at once, apart from the form around it. */
+function ServerIcon({ initial, onSignedOut }: TabProps & { initial: string | null }) {
+  const [icon, setIcon] = useState(initial);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+
+  async function change(work: () => Promise<{ icon?: string }>) {
+    setBusy(true);
+    setError("");
+    try {
+      setIcon((await work()).icon ?? null);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 401) onSignedOut();
+      else setError(message(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div class="field" role="group" aria-labelledby="server-icon-label">
+      <span id="server-icon-label">Server icon</span>
+      <div class="row">
+        {icon
+          ? <img class="server-icon" src={icon} alt="The server's icon" width="64" height="64" />
+          : <span class="server-icon server-icon--none">None</span>}
+        <input
+          ref={picker}
+          type="file"
+          hidden
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          aria-label="Server icon image"
+          onChange={(event) => {
+            const chosen = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (!chosen) return;
+            if (chosen.size > ICON_MAX_KB * 1024) setError(`A server icon can be up to ${ICON_MAX_KB} KB.`);
+            else void change(async () => api("/server-icon", { method: "PUT", body: { data: await base64(chosen) } }));
+          }}
+        />
+        <button type="button" class="button button--sm" disabled={busy} aria-label={`${icon ? "Replace" : "Upload"} the server icon`} onClick={() => picker.current?.click()}>
+          {icon ? "Replace" : "Upload"}
+        </button>
+        {icon && <button type="button" class="button button--sm" disabled={busy} aria-label="Remove the server icon" onClick={() => void change(() => api("/server-icon", { method: "DELETE" }))}>Remove</button>}
+      </div>
+      <small>Square picture, 512 × 512 pixels works best. PNG, JPEG, WebP or GIF, up to {ICON_MAX_KB} KB.</small>
+      <Notice>{error}</Notice>
+    </div>
+  );
+}
+
 function SettingsTab({ onSignedOut }: TabProps) {
   const [form, setForm] = useState<Settings | null>(null);
+  const [icon, setIcon] = useState<string | null>(null);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [serverPassword, setServerPassword] = useState("");
   const [panelPassword, setPanelPassword] = useState("");
@@ -1256,7 +1312,10 @@ function SettingsTab({ onSignedOut }: TabProps) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api<{ settings: Settings }>("/settings").then((data) => setForm(data.settings), (failure) => {
+    api<{ settings: Settings; icon: string | null }>("/settings").then((data) => {
+      setIcon(data.icon);
+      setForm(data.settings);
+    }, (failure) => {
       if (failure instanceof ApiError && failure.status === 401) onSignedOut();
       else setError(message(failure));
     });
@@ -1307,6 +1366,7 @@ function SettingsTab({ onSignedOut }: TabProps) {
           <Field label="Server name"><input class="input" required maxLength={60} {...text("serverName")} /></Field>
           <Field label="User limit"><input class="input" type="number" min={1} max={1000} required {...text("maxUsers")} /></Field>
         </div>
+        <ServerIcon initial={icon} onSignedOut={onSignedOut} />
         <div class="field" role="group" aria-labelledby="name-colour-label">
           <span id="name-colour-label">Default name colour</span>
           <div class="row">

@@ -1,7 +1,7 @@
 //! Channel files, chat attachments and server images: the records the
 //! database keeps of them. The bytes travel over HTTPS (`transfer.rs`) and
-//! are ciphertext the server cannot read, except emoji and category icons,
-//! which are the server's own.
+//! are ciphertext the server cannot read, except emoji, category icons and
+//! the server's icon, which are the server's own.
 use crate::{
     admin::{Applied, Request, failed, now},
     device::Refused,
@@ -19,6 +19,47 @@ const META_MAX: usize = 1536;
 const UNSENT: i64 = 60 * 60_000;
 const THREAD_IDLE: i64 = 7 * 24 * 60 * 60_000;
 const MB: f64 = 1024.0 * 1024.0;
+
+/// The largest emoji, category icon or server icon, in bytes.
+pub(super) const IMAGE_MAX: usize = 256 * 1024;
+
+/// Checks an uploaded picture (an emoji, a category icon or the server's
+/// icon) and keeps it in `dir` under a new name: the name, the type its
+/// bytes prove, whatever it was called, and its size. `what` begins the
+/// refusals.
+pub(super) fn keep_image(
+    dir: &std::path::Path,
+    data: &[u8],
+    what: &str,
+) -> Result<(String, &'static str, usize), Refused> {
+    if data.is_empty() {
+        return Err(("invalid", "Choose an image.".into()));
+    }
+    if data.len() > IMAGE_MAX {
+        return Err((
+            "too_large",
+            format!("{what} can be up to {} KB.", IMAGE_MAX / 1024),
+        ));
+    }
+    let kind = match data {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        _ if data.starts_with(b"RIFF") && data[4..].get(4..8) == Some(b"WEBP") => "image/webp",
+        _ => {
+            return Err((
+                "invalid",
+                format!("{what} is a PNG, GIF, WebP or JPEG image."),
+            ));
+        }
+    };
+    let file = random_id("", 16)?;
+    crate::certificate::write_private(&dir.join(&file), data).map_err(|problem| {
+        crate::log::error("files", format!("An image could not be kept: {problem}"));
+        failed(problem)
+    })?;
+    Ok((file, kind, data.len()))
+}
 
 /// Requests an application sends.
 pub(super) fn handles(op: &str) -> bool {
@@ -278,6 +319,8 @@ fn begin(
             |r| r.get(0),
         )
         .map_err(failed)?;
+    let icon = crate::icon::stored(tx).map_err(failed)?;
+    let held = held + icon.map_or(0, |(_, size, _)| size);
     let quota = megabytes(tx, "filesQuotaMb", 2048.0)?;
     let incoming = record["incoming"].as_f64().unwrap_or(size);
     if held as f64 + incoming > quota {
@@ -409,6 +452,13 @@ fn download(
                 Some(image) => Some(image),
                 None => return Err(("not_found", "That category has no icon.".into())),
             }
+        }
+        // Everyone who connects may see the server's own icon.
+        "server-icon" => {
+            let image = crate::icon::stored(tx).map_err(failed)?;
+            let (file, size, kind) =
+                image.ok_or_else(|| ("not_found", crate::icon::NONE.to_owned()))?;
+            Some((file, size, kind, String::new()))
         }
         _ => None,
     };
