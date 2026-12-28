@@ -1,5 +1,5 @@
 //! File transfer over HTTPS: channel files and chat attachments in, and
-//! those, emoji and category icons out. A session token names who asks;
+//! those, emoji and icons out, and the server's icon in. A session token names who asks;
 //! the database decides what they may send or fetch (`files.rs`). Uploads
 //! are written as they arrive and kept only if they are exactly as long as
 //! they said.
@@ -106,7 +106,10 @@ pub(super) fn cors(builder: hyper::http::response::Builder) -> hyper::http::resp
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, Range, X-Invid-Meta",
         )
-        .header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .header(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, DELETE, OPTIONS",
+        )
         .header(
             "Access-Control-Expose-Headers",
             "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
@@ -354,6 +357,56 @@ async fn upload(
     Ok(Value::Object(reply))
 }
 
+/// How much of a picture that is too large is read and dropped, so whoever
+/// sends it gets the answer and not a broken connection.
+const ICON_READ: usize = 1024 * 1024;
+
+/// Sets the server's icon to the body of the request, or takes it away.
+async fn icon(
+    request: Request<Incoming>,
+    owner: &Arc<Sessions>,
+    pulse: &Pulse,
+) -> Result<Value, Failure> {
+    let caller = session(&request, owner).map_err(|mut failure| {
+        failure.2 = true;
+        failure
+    })?;
+    if request.method() == Method::DELETE {
+        owner.set_icon(Some(caller), None).await?;
+        return Ok(json!({"ok": true}));
+    }
+    let mut body = request.into_body();
+    let (mut data, mut received) = (Vec::new(), 0);
+    while let Some(frame) = body.frame().await {
+        let cut = |_| {
+            failure(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "The upload was cut short.",
+            )
+        };
+        let Ok(part) = frame.map_err(cut)?.into_data() else {
+            continue;
+        };
+        received += part.len();
+        // One part past the limit is enough to be refused for it.
+        if data.len() <= crate::files::IMAGE_MAX {
+            data.extend_from_slice(&part);
+        }
+        pulse.beat();
+        if received > ICON_READ {
+            break;
+        }
+    }
+    let icon = owner.set_icon(Some(caller), Some(data)).await;
+    let icon = icon.map_err(|refusal| {
+        let mut failure = Failure::from(refusal);
+        failure.2 = received > ICON_READ;
+        failure
+    })?;
+    Ok(json!({"ok": true, "icon": icon}))
+}
+
 /// Sends a stored file with `typed` (its type, disposition and caching):
 /// never as anything a browser would run, and in ranges when asked.
 async fn send(
@@ -447,6 +500,7 @@ async fn download(
         "files" => "That file no longer exists.",
         "attachments" => "That attachment no longer exists.",
         "emojis" => "That emoji no longer exists.",
+        "server-icon" => crate::icon::NONE,
         _ => "That category has no icon.",
     };
     let gone: Refusal = ("not_found", what.to_owned(), Map::new());
@@ -461,7 +515,7 @@ async fn download(
     };
     let size = found["size"].as_u64().unwrap_or(0);
     let saved = format!("attachment; filename*=UTF-8''{}", encode(&text("name")));
-    // Emoji and category icons are server assets, shown as the image their
+    // Emoji and icons are server assets, shown as the image their
     // bytes proved. Files and attachments are only ever handed over to be saved.
     let typed = match kind {
         "files" | "attachments" => [
@@ -504,7 +558,7 @@ async fn download(
 /// Answers a file transfer request, or None for a path that is not one.
 pub(super) async fn route(
     request: Request<Incoming>,
-    owner: &Sessions,
+    owner: &Arc<Sessions>,
     pulse: &Pulse,
 ) -> Result<Reply, Box<Request<Incoming>>> {
     let path = request.uri().path().to_owned();
@@ -512,6 +566,15 @@ pub(super) async fn route(
     let result = if method == Method::POST && (path == "/api/files" || path == "/api/attachments") {
         let done = upload(request, owner, path == "/api/attachments", pulse).await;
         done.map(|body| json_reply(StatusCode::OK, &body))
+    } else if path == "/api/server-icon" {
+        match method {
+            Method::GET | Method::HEAD => download(&request, owner, "server-icon", "", pulse).await,
+            Method::PUT | Method::DELETE => {
+                let done = icon(request, owner, pulse).await;
+                done.map(|body| json_reply(StatusCode::OK, &body))
+            }
+            _ => return Err(Box::new(request)),
+        }
     } else if let Some(id) = path
         .strip_prefix("/api/files/")
         .filter(|_| method == Method::GET)

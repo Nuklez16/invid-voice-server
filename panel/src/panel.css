@@ -606,3 +606,20 @@ input[type="checkbox"] {
   height: 32px;
   object-fit: contain;
 }
+
+/* As the app's server rail shows it: rounded, on its dark background. */
+.server-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 16px;
+  background: var(--ui-raised);
+  object-fit: cover;
+}
+
+.server-icon--none {
+  border: 1px dashed var(--ui-control-border);
+  color: var(--ui-text-3);
+  font-size: 12px;
+}

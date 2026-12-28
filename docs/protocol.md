@@ -26,7 +26,7 @@ QUIC uses the same TLS 1.3 policy with one addition: `TLS_AES_128_GCM_SHA256` is
 
 **Session lifetime.** HTTP transfers require an attached session. A reconnect requires a new pass, ticket and signed challenge.
 
-**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`, `/api/category-icons`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
+**HTTP routes** (`/api/files`, `/api/attachments`, `/api/emojis`, `/api/category-icons`, `/api/server-icon`) take the session token as `Authorization: Bearer <token>` (preferred) or, for plain links, `?token=`. Either way it must be the session of one of the person's open connections. Uploads need `text.attach` in the channel (and are refused while timed out); files and attachments are only served from channels the person can view.
 
 HTTP errors are `{ ok: false, error, message }`; `message` is written for people.
 
@@ -62,8 +62,9 @@ HTTP errors are `{ ok: false, error, message }`; `message` is written for people
 | `server.address` | `address` on `server`, in `hello` and the `server` event: where people reach the server from outside, for invite links (see Invite links) |
 | `invite.open` | The `invite.open` request: someone connected already asks which channel an invite leads to (see Invite links) |
 | `client.info` | The `client.info` request, and `version` and `os` in what `member.info` answers: which app version and operating system someone uses |
+| `server.icon` | `icon` on `server`, in `hello` and the `server` event: the server's own picture, and the `/api/server-icon` routes that send, set and remove it |
 
-The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, `watch.stop` 1.5.0 or later, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` 1.6.0 or later, `member.nickname`, `member.status`, `invite`, `invite.member`, `voice.record`, `voice.priority` and `voice.whisper` 1.7.0 or later, `watch.twitch` 1.8.0 or later, `server.address` and `invite.open` 1.9.0 or later, and `client.info` a later server than 1.9.0. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch`, `watch.stop`, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk`, `link.preview`, `member.nickname`, `member.status`, `invite`, `invite.member`, `voice.record`, `voice.priority`, `voice.whisper`, `watch.twitch`, `server.address`, `invite.open` and `client.info` by name: an empty or missing list means a server without them.
+The native server (1.2.0 and later) lists every feature above. Polls need a later server than 1.2.0, watch together 1.4.0 or later, `watch.stop` 1.5.0 or later, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk` and `link.preview` 1.6.0 or later, `member.nickname`, `member.status`, `invite`, `invite.member`, `voice.record`, `voice.priority` and `voice.whisper` 1.7.0 or later, `watch.twitch` 1.8.0 or later, `server.address` and `invite.open` 1.9.0 or later, and `client.info` and `server.icon` a later server than 1.9.0. Apps should check `share.viewers`, `channel.password`, `poll.create`, `watch`, `watch.stop`, `member.gone`, `share.feedback`, `voice.red`, `watch.sync`, `channel.afk`, `link.preview`, `member.nickname`, `member.status`, `invite`, `invite.member`, `voice.record`, `voice.priority`, `voice.whisper`, `watch.twitch`, `server.address`, `invite.open`, `client.info` and `server.icon` by name: an empty or missing list means a server without them.
 
 ## Live connection
 
@@ -116,7 +117,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
 | `moved` | `channelId`, `reason`, `cause?` | Leave the old media group. A null channel removes you from voice. `cause: "afk"` when the server moved you to the AFK channel for being idle (`reason` "AFK timeout moved you to {channel}."; feature `channel.afk`) |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
-| `server` | `server` | The server was renamed, or its default name colour or its address for invite links changed. `server` is `{ id, name, version, nameColour, address? }`, always whole, as in `hello`; `nameColour` is `#rrggbb` for people whose roles have no colour, or `null` for the app's own text colour. `address` (feature `server.address`) is `{ host, port }`: `host` is a host name in lower case or an IP address (IPv6 without brackets), `port` a number from 1 to 65535, always there. Left out when the owner has set none, so an event without it takes back an earlier one |
+| `server` | `server` | The server was renamed, or its default name colour, its icon or its address for invite links changed. `server` is `{ id, name, version, nameColour, icon, address? }`, always whole, as in `hello`; `nameColour` is `#rrggbb` for people whose roles have no colour, or `null` for the app's own text colour. `icon` (feature `server.icon`) is the path of the server's own picture, `/api/server-icon?v={n}`, or `null` when it has none, and always there; `n` goes up with every upload, so a kept copy can be used for as long as the path stays the same. `address` (feature `server.address`) is `{ host, port }`: `host` is a host name in lower case or an IP address (IPv6 without brackets), `port` a number from 1 to 65535, always there. Left out when the owner has set none, so an event without it takes back an earlier one |
 | `kicked`, `banned` | `reason`, `by` | You were removed by `by` (the moderator's name, `panel` from the web panel); the connection closes with code 4002 |
 | `left` | `reason` (empty) | Your `member.leave` went through; the connection closes with code 4002. Don't reconnect |
 | `replaced` | | You connected from somewhere else |
@@ -290,8 +291,11 @@ Images, video and sound can be sent in a channel's chat, encrypted by the app (d
 | `GET /api/attachments/{id}` | Sends it as `application/octet-stream`, `Content-Disposition: attachment`, `nosniff`, a sandboxing `Content-Security-Policy` and `Cache-Control: no-store`, for the app to decrypt. Supports `Range` |
 | `GET /api/emojis/{id}` | Sends a custom emoji's image as the type its bytes proved, inline, with `nosniff` and the sandboxing CSP |
 | `GET /api/category-icons/{id}` | Sends a category's custom icon the same way, only of a category you are told of (otherwise `not_found`). Take the path, with its `?v=`, from the category's `image` |
+| `GET /api/server-icon` | Sends the server's own icon the same way, to anyone connected; `not_found` when it has none. Take the path, with its `?v=`, from the server's `icon`. It is not in `/api/info` |
+| `PUT /api/server-icon` | Makes the body the server's icon, in place of any before it. Needs `server.manage` (403 `forbidden`). A PNG, JPEG, WebP or GIF image, told by its bytes whatever `Content-Type` says (400 `invalid`), up to 256 KB (413 `too_large`); its width and height are not checked. Replies `{ ok, icon }`, `icon` as in the `server` event that everyone connected gets |
+| `DELETE /api/server-icon` | Takes the icon away; fine when there is none. Needs `server.manage`. Replies `{ ok }` |
 
-All four authenticate with `Authorization: Bearer <token>` or `?token=`.
+All of them authenticate with `Authorization: Bearer <token>` or `?token=`. One person may send at most 10 `PUT` and `DELETE` requests for the icon a minute, refused images included (429 `slow_down` with `retryAfter` in ms); the web panel is not limited. A refusal is `{ ok: false, error, message }`.
 
 The largest image, video and sound are set in the panel (**Chat uploads**) and count towards the file storage limit. An attachment can be sent once, by its uploader, in the channel it was uploaded to; one never sent is removed after an hour. Deleting a message or channel deletes its attachments.
 

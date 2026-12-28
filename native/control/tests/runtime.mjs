@@ -143,7 +143,7 @@ try {
   }
   // The keys came from the source the service was pointed at, not from the build.
   const ana = await connect(1, "ana");
-  assert.deepEqual(ana.hello.server, { id: info.serverId, name: "Invid Voice Server", version: info.version, nameColour: null });
+  assert.deepEqual(ana.hello.server, { id: info.serverId, name: "Invid Voice Server", version: info.version, nameColour: null, icon: null });
   assert.deepEqual(ana.channels.map(c => c.name), ["Lobby", "Gaming"]);
   // The first privilege key makes its bearer an Admin, and is then no longer readable.
   assert.equal((await ana.ask({ op: "key.redeem", key })).ok, true);
@@ -153,7 +153,7 @@ try {
   assert.equal(cli("set", "serverName", "The Den").out, "Saved.");
   assert.equal(cli("set", "nameColour", "#AA00FF").out, "Saved.");
   const renamed = await ana.next(r => r.event === "server" && r.server.nameColour);
-  assert.deepEqual(renamed.server, { id: info.serverId, name: "The Den", version: info.version, nameColour: "#aa00ff" });
+  assert.deepEqual(renamed.server, { id: info.serverId, name: "The Den", version: info.version, nameColour: "#aa00ff", icon: null });
   // So does the address for invite links, with the port apps connect on unless it names another.
   const place = async address => {
     assert.equal(cli("set", "publicIp", address).out, "Saved.");

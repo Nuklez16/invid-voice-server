@@ -59,6 +59,17 @@ People can be connected from up to five devices at once (the People tab says how
 
 Forgot the panel password: run `invid-voice reset-panel-password` on the server, restart the service and set up again with the code it prints. Channels and history are untouched.
 
+### Server icon
+
+**Server icon** under Settings, below the server's name, is the picture Invid Desktop shows for your server on its server rail, in place of the server's initials. **Upload** sets it, **Replace** swaps it and **Remove** goes back to the initials. It changes at once, without **Save settings**, and connected apps follow. People with **Manage server**, and Admins, can also change it from the app. **Logs** records who set or removed it. Apps that predate server icons keep showing the initials.
+
+- **Shape and size**: square. 512 × 512 pixels is recommended; use at least 128 × 128.
+- **Composition**: the rail shows it 44 pixels wide with rounded corners, so keep the subject centred with a little margin and avoid small text.
+- **Format**: PNG for flat art and logos, or when you want transparency (transparent areas show the app's dark background). JPEG or WebP for photos, which would be too large as PNG. GIF is accepted too.
+- **File size**: up to 256 KB.
+
+Everyone who connects to the server can see it, so don't use a picture you wouldn't show them. It is kept in the data folder with the other files and is part of its backup.
+
 ## Addresses and certificates
 
 - **By IP address** (default): people type the IP. The server makes its own certificate and the app shows its fingerprint the first time; compare it with the one on the panel's Overview. Reinstalling without the data folder makes a new certificate, and apps that connected before will warn that the server's identity changed.

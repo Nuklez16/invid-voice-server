@@ -49,6 +49,7 @@ mod feedback;
 pub mod fetch;
 mod files;
 mod history;
+mod icon;
 mod invite;
 mod keys;
 pub mod lease;

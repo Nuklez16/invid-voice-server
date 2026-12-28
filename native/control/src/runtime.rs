@@ -195,6 +195,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         name_colour: Some(setting("nameColour")?).filter(|colour| !colour.is_empty()),
         address: store::advertised(&db)?,
         emojis: crate::admin::emojis(&db.unchecked_transaction()?)?,
+        icon: crate::icon::current(&db)?,
         password_required: password.is_some(),
         online: 0,
         max_users: setting("maxUsers")?.parse()?,

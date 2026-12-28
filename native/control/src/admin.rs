@@ -692,6 +692,7 @@ pub(super) fn apply(
             | "member.unban"
             | "channel.permissions"
             | "category.image"
+            | "server.icon"
             | "invite.create"
             | "invite.list"
             | "invite.update"
@@ -701,6 +702,11 @@ pub(super) fn apply(
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
+    }
+    // Only from the panel or an app's HTTPS request: `handles` leaves it out.
+    if op == "server.icon" {
+        crate::icon::apply(tx, &actor, record, &mut out)?;
+        return Ok(out);
     }
     if crate::files::handles(op) || crate::files::internal(op) {
         crate::files::apply(tx, request, &mut out)?;
