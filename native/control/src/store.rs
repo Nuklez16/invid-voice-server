@@ -417,10 +417,8 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
     let mut next: Vec<(&str, String)> = Vec::new();
     let given = |key: &str| input.get(key);
     if let Some(value) = given("serverName") {
-        let name = text(value).trim().to_owned();
-        if name.is_empty() || name.encode_utf16().count() > 60 {
-            return Err("The server name must be 1 to 60 characters.".into());
-        }
+        let name = crate::structure::name_text(value, 60, "The server name")
+            .map_err(|_| "The server name must be 1 to 60 characters.")?;
         next.push(("serverName", name));
     }
     if let Some(value) = given("nameColour") {
@@ -923,6 +921,9 @@ mod tests {
         assert_eq!(save(json!({"serverName":"  The Den "})), Ok((false, true)));
         assert_eq!(setting(&db, "serverName").unwrap(), "The Den");
         assert_eq!(save(json!({"serverName":"The Den"})), Ok((false, false)));
+        // Cleaned as other names are, and then it is the name it already has.
+        let unseen = "\u{202e}The\n\u{200b} Den\u{7}\u{85}";
+        assert_eq!(save(json!({"serverName":unseen})), Ok((false, false)));
         assert_eq!(
             save(json!({"clientPort":"9000","maxUsers":10})),
             Ok((true, false))
@@ -931,6 +932,14 @@ mod tests {
         for (input, refusal) in [
             (
                 json!({"serverName":" "}),
+                "The server name must be 1 to 60 characters.",
+            ),
+            (
+                json!({"serverName":"\u{0}\u{200b}\n"}),
+                "The server name must be 1 to 60 characters.",
+            ),
+            (
+                json!({"serverName":null}),
                 "The server name must be 1 to 60 characters.",
             ),
             (

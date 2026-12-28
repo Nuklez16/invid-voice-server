@@ -571,6 +571,43 @@ try {
   // Saving the settings form leaves it alone.
   await good("PUT", "/settings", { serverName: "Iconic" });
   assert.deepEqual((await gus.next(r => r.event === "server")).server, { ...gus.hello.server, name: "Iconic", icon: iconAt(5) });
+
+  // The name and name colour from the app: whoever may manage the server, one or both at a time.
+  assert(gus.hello.features.includes("server.update"));
+  const update = (client, id, fields) => { client.send({ op: "server.update", id, ...fields }); return client.next(r => r.re === id); };
+  // Everything before this is read, then dropped.
+  await ana.next(r => r.event === "server" && r.server.name === "Iconic");
+  ana.forget(r => r.event === "server");
+  const current = { ...gus.hello.server, icon: iconAt(5) };
+  const ida = await connect(23, "ida");
+  assert.deepEqual(await update(ida, "no", { name: "Ida's" }), { re: "no", ok: false, error: "forbidden", message: denied });
+  const both = { ...current, name: "The Den", nameColour: "#3e63dd" };
+  assert.deepEqual(await update(gus, "u1", { name: " The\u202e Den\n", nameColour: "#3E63DD" }), { re: "u1", ok: true, server: both });
+  for (const client of [ana, gus, ida]) assert.deepEqual(await client.next(r => r.event === "server"), { event: "server", server: both });
+  assert.equal((await https("GET", "/api/info")).name, "The Den");
+  // What is already set is news to nobody, and neither is what is refused.
+  assert.deepEqual((await update(gus, "u2", { name: "The Den", nameColour: "#3e63DD" })).server, both);
+  const [badName, badColour] = ["The server name must be 1 to 60 characters.", "The name colour must be #rrggbb, or empty for none."];
+  for (const [id, fields, message] of [["u3", {}, "Give a name or a name colour to change."], ["u4", { name: "x".repeat(61) }, badName],
+    ["u5", { name: null }, badName], ["u6", { name: "Half", nameColour: "red" }, badColour]]) {
+    assert.deepEqual(await update(gus, id, fields), { re: id, ok: false, error: "invalid", message });
+  }
+  assert(await ana.quiet(r => r.event === "server", 300), "a server event for nothing");
+  const form = (await good("GET", "/settings")).settings;
+  assert.deepEqual([form.serverName, form.nameColour], ["The Den", "#3e63dd"]);
+  assert.deepEqual((await update(gus, "u7", { nameColour: null })).server, { ...both, nameColour: null });
+  assert.deepEqual((await update(gus, "u8", { name: "Iconic" })).server, { ...both, name: "Iconic", nameColour: null });
+  for (const client of [ana, gus]) for (const name of ["The Den", "Iconic"]) assert.equal((await client.next(r => r.event === "server")).server.name, name);
+  // Ten a minute for one person, refused ones included; the panel goes on.
+  for (const id of ["u9", "u10"]) assert.equal((await update(gus, id, {})).error, "invalid");
+  const slowed = await update(gus, "u11", { name: "Too soon" });
+  assert.deepEqual([slowed.ok, slowed.error, slowed.message], [false, "slow_down", "You're changing the server's settings too quickly."]);
+  assert(slowed.retryAfter > 0 && slowed.retryAfter <= 60_000, JSON.stringify(slowed));
+  assert.equal((await good("PUT", "/settings", { serverName: "Icon\u200bic 2" })).settings.serverName, "Iconic 2");
+  assert.equal((await gus.next(r => r.event === "server")).server.name, "Iconic 2");
+  assert.deepEqual((await good("GET", "/audit")).entries.filter(e => e.action === "server.update").map(e => `${e.actor}|${e.detail}`).reverse(),
+    ["gus|name: The Den, name colour: #3e63dd", "gus|name colour: none", "gus|name: Iconic"]);
+  ida.process.stdin.end();
   gus.process.stdin.end();
 
   // The AFK channel from the Settings tab: checked as channel.update checks it, and told to apps.

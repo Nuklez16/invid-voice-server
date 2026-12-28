@@ -85,6 +85,7 @@ pub(super) fn handles(op: &str) -> bool {
             | "member.leave"
             | "member.poke"
             | "key.redeem"
+            | "server.update"
     ) || crate::keys::handles(op)
         || crate::structure::handles(op)
         || crate::messages::handles(op)
@@ -706,6 +707,10 @@ pub(super) fn apply(
     // Only from the panel or an app's HTTPS request: `handles` leaves it out.
     if op == "server.icon" {
         crate::icon::apply(tx, &actor, record, &mut out)?;
+        return Ok(out);
+    }
+    if op == "server.update" {
+        crate::naming::apply(tx, &actor, record, &mut out)?;
         return Ok(out);
     }
     if crate::files::handles(op) || crate::files::internal(op) {
