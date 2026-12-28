@@ -124,6 +124,8 @@ try {
     client.limits = (await client.next(r => r.event === "limits")).limits;
     client.emojis = (await client.next(r => r.event === "emojis")).emojis;
     client.deviceId = device.deviceId;
+    client.hello = hello;
+    client.token = grant.token;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
     return client;
   }
@@ -466,6 +468,111 @@ try {
   for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed image stayed on disk");
   refused(await api("GET", `/category-icons/${made.id}`), 404, "not_found", "That category has no icon.");
 
+  // The server's own icon, from the panel and from the app: the same checks,
+  // and everyone connected is told either way.
+  const iconAt = n => `/api/server-icon?v=${n}`;
+  const appIcon = (method, token, body, { path = "/api/server-icon", headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port: clientPort, path, method, ca: cert, agent: false, servername: "localhost",
+      minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", signal: AbortSignal.timeout(8000),
+      headers: { ...(token && { Authorization: `Bearer ${token}` }), ...(body && { "Content-Type": "image/png", ...(!headers["Transfer-Encoding"] && { "Content-Length": body.length }) }), ...headers } }, res => {
+      const parts = [];
+      res.on("data", part => parts.push(part));
+      res.on("end", () => {
+        const bytes = Buffer.concat(parts);
+        const json = res.headers["content-type"]?.startsWith("application/json") && method !== "HEAD" ? JSON.parse(bytes) : {};
+        resolve({ status: res.statusCode, headers: res.headers, bytes, ...json });
+      });
+    }).on("error", reject);
+    req.end(body);
+  });
+  const nextIcon = async client => (await client.next(r => r.event === "server")).server.icon;
+  const gus = await connect(21, "gus");
+  assert(gus.hello.features.includes("server.icon"));
+  assert.equal(gus.hello.server.icon, null);
+  for (const client of [ana, gus]) client.forget(r => r.event === "server");
+  assert.equal((await good("GET", "/settings")).icon, null);
+  refused(await api("GET", "/server-icon"), 404, "not_found", "This server has no icon.");
+  refused(await appIcon("GET", gus.token), 404, "not_found", "This server has no icon.");
+  // Removing when there is none is fine, and is news to nobody.
+  assert.deepEqual(await good("DELETE", "/server-icon"), { status: 200, ok: true });
+
+  // The panel.
+  const tooMuch = Buffer.concat([png, Buffer.alloc(256 * 1024)]);
+  refused(await api("PUT", "/server-icon", {}), 400, "invalid", "Choose an image.");
+  refused(await api("PUT", "/server-icon", { data: Buffer.from("<svg onload=alert(1)>").toString("base64") }), 400, "invalid", "A server icon is a PNG, GIF, WebP or JPEG image.");
+  refused(await api("PUT", "/server-icon", { data: tooMuch.toString("base64") }), 413, "too_large", "A server icon can be up to 256 KB.");
+  assert.equal((await good("PUT", "/server-icon", { data: png.toString("base64") })).icon, iconAt(1));
+  const toldServer = (await gus.next(r => r.event === "server")).server;
+  assert.deepEqual(toldServer, { ...gus.hello.server, icon: iconAt(1) });
+  assert.equal(await nextIcon(ana), iconAt(1));
+  assert.equal((await good("GET", "/settings")).icon, iconAt(1));
+  const preview = await fetch(`http://127.0.0.1:${panelPort}${iconAt(1)}`, { headers: { Cookie: cookie } });
+  assert.deepEqual([preview.status, preview.headers.get("content-type"), Buffer.from(await preview.arrayBuffer())], [200, "image/png", png]);
+  assert.equal((await fetch(`http://127.0.0.1:${panelPort}${iconAt(1)}`)).status, 401);
+  assert(!("icon" in await https("GET", "/api/info")), "the public description names the icon");
+
+  // The app fetches it with its session, as a header or in the link, and not without.
+  const fetched = await appIcon("GET", gus.token, undefined, { path: iconAt(1) });
+  assert.deepEqual([fetched.status, fetched.headers["content-type"], fetched.headers["x-content-type-options"], fetched.headers["content-security-policy"], fetched.headers["cache-control"]],
+    [200, "image/png", "nosniff", "default-src 'none'; sandbox", "private, max-age=86400, immutable"]);
+  assert.deepEqual(fetched.bytes, png);
+  assert.deepEqual((await appIcon("GET", "", undefined, { path: `${iconAt(1)}&token=${gus.token}` })).bytes, png);
+  assert.equal((await appIcon("HEAD", gus.token)).headers["content-length"], String(png.length));
+  for (const token of ["", "wrong"]) for (const method of ["GET", "PUT", "DELETE"]) {
+    refused(await appIcon(method, token, method === "PUT" ? gif : undefined), 401, "signed_out", "Connect to the server first.");
+  }
+
+  // Changing it from the app needs server.manage, said before anything wrong with the picture.
+  const denied = "You don't have permission to do that.";
+  refused(await appIcon("PUT", gus.token, gif), 403, "forbidden", denied);
+  refused(await appIcon("PUT", gus.token, tooMuch), 403, "forbidden", denied);
+  refused(await appIcon("DELETE", gus.token), 403, "forbidden", denied);
+  const keeper = (await good("POST", "/roles", { name: "Keeper", permissions: ["server.manage"] })).role;
+  await good("POST", "/members/21/roles", { roleIds: [keeper.id] });
+  const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4, 1), Buffer.from("WEBP"), Buffer.alloc(20, 2)]);
+  const jpeg = Buffer.concat([Buffer.from("ffd8ffe0", "hex"), Buffer.alloc(20, 2)]);
+  const swapped = await appIcon("PUT", gus.token, webp);
+  assert.deepEqual([swapped.status, JSON.parse(swapped.bytes)], [200, { ok: true, icon: iconAt(2) }]);
+  for (const client of [ana, gus]) assert.equal(await nextIcon(client), iconAt(2));
+  assert.equal((await appIcon("GET", ana.token, undefined, { path: iconAt(2) })).headers["content-type"], "image/webp");
+  // The type is what the bytes prove, whatever the request calls them.
+  assert.equal((await appIcon("PUT", gus.token, jpeg, { headers: { "Content-Type": "text/html" } })).icon, iconAt(3));
+  assert.equal((await appIcon("GET", ana.token)).headers["content-type"], "image/jpeg");
+  refused(await appIcon("PUT", gus.token, Buffer.from("<svg onload=alert(1)>")), 400, "invalid", "A server icon is a PNG, GIF, WebP or JPEG image.");
+  refused(await appIcon("PUT", gus.token), 400, "invalid", "Choose an image.");
+  refused(await appIcon("PUT", gus.token, tooMuch), 413, "too_large", "A server icon can be up to 256 KB.");
+  // Exactly the limit is taken; without a Content-Length too.
+  const most = Buffer.concat([png, Buffer.alloc(256 * 1024 - png.length, 9)]);
+  const chunked = await appIcon("PUT", gus.token, most, { headers: { "Transfer-Encoding": "chunked" } });
+  assert.equal(chunked.icon, iconAt(4), JSON.stringify(chunked));
+  assert.deepEqual((await appIcon("GET", gus.token)).bytes, most);
+  // Only the picture in use stays on disk.
+  for (const end = Date.now() + 3000; kept() !== 1; await sleep(50)) assert(Date.now() < end, `${kept()} files for one icon`);
+
+  for (const client of [ana, gus]) for (const n of [3, 4]) assert.equal(await nextIcon(client), iconAt(n));
+
+  // Removed from the app: nothing to fetch, and everyone is told.
+  const taken = await appIcon("DELETE", gus.token);
+  assert.deepEqual([taken.status, JSON.parse(taken.bytes)], [200, { ok: true }]);
+  for (const client of [ana, gus]) assert.equal(await nextIcon(client), null);
+  refused(await appIcon("GET", gus.token), 404, "not_found", "This server has no icon.");
+  for (const end = Date.now() + 3000; kept() !== 0; await sleep(50)) assert(Date.now() < end, "a removed icon stayed on disk");
+  assert.equal((await appIcon("DELETE", gus.token)).ok, true);
+  // Ten changes a minute for one person, refused pictures included; the panel goes on.
+  let last;
+  for (let n = 0; n < 10 && !last?.error; n++) last = await appIcon("DELETE", gus.token);
+  assert.deepEqual([last.status, last.error, last.message], [429, "slow_down", "You're changing the server's icon too quickly."]);
+  assert(last.retryAfter > 0 && last.retryAfter <= 60_000, JSON.stringify(last));
+  // It counts on from the last one, so a kept copy is never taken for the new icon.
+  assert.equal((await good("PUT", "/server-icon", { data: gif.toString("base64") })).icon, iconAt(5));
+  assert.equal(await nextIcon(gus), iconAt(5));
+  assert.deepEqual((await good("GET", "/audit")).entries.filter(e => e.action === "server.icon").map(e => `${e.actor}|${e.detail}`).reverse(),
+    ["panel|set", "gus|set", "gus|set", "gus|set", "gus|removed", "panel|set"]);
+  // Saving the settings form leaves it alone.
+  await good("PUT", "/settings", { serverName: "Iconic" });
+  assert.deepEqual((await gus.next(r => r.event === "server")).server, { ...gus.hello.server, name: "Iconic", icon: iconAt(5) });
+  gus.process.stdin.end();
+
   // The AFK channel from the Settings tab: checked as channel.update checks it, and told to apps.
   const settings = (await good("GET", "/settings")).settings;
   assert.deepEqual([settings.afkChannel, settings.afkMinutes], ["", 15]);
@@ -542,6 +649,10 @@ try {
   await good("POST", "/restart", {});
   assert.deepEqual(await eli.next(r => r.event === "closing"), { event: "closing", reason: "The server is restarting.", kind: "restart" });
   for (const end = Date.now() + 15000; !log.slice(mark).some(line => line.includes("Web panel: ")); await sleep(50)) assert(Date.now() < end, log.join("\n"));
+  // The icon is still there after the restart.
+  const hal = await connect(22, "hal");
+  assert.equal(hal.hello.server.icon, iconAt(5));
+  assert.deepEqual((await appIcon("GET", hal.token, undefined, { path: iconAt(5) })).bytes, gif);
   child.kill("SIGTERM");
   assert.equal((await once(child, "exit"))[0], 0);
   console.log("The web panel managed channels, roles and people on a live server");

@@ -132,6 +132,18 @@ pub(crate) fn assets() -> PathBuf {
         .unwrap_or_else(|| program.with_file_name("panel").join("dist"))
 }
 
+/// The base64 in `data`, decoded; empty when there is none.
+fn image_data(body: &Map<String, Value>) -> Vec<u8> {
+    use base64::{Engine, engine::general_purpose as base};
+    let text: String = (body.get("data").and_then(Value::as_str).unwrap_or(""))
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '=')
+        .collect();
+    (base::STANDARD_NO_PAD.decode(&text))
+        .or_else(|_| base::URL_SAFE_NO_PAD.decode(&text))
+        .unwrap_or_default()
+}
+
 pub(crate) struct Panel {
     /// The panel's own connection. What it writes the service reads again.
     db: Arc<Mutex<Connection>>,
@@ -140,7 +152,7 @@ pub(crate) struct Panel {
     assets: PathBuf,
     /// The data folder: the update request and status live there.
     data: PathBuf,
-    /// Where emoji and category icons are kept, with the other files.
+    /// Where emoji and icons are kept, with the other files.
     files: PathBuf,
     secure: bool,
     started: i64,
@@ -333,9 +345,9 @@ impl Panel {
                     "Send JSON.",
                 ));
             }
-            // An emoji or category icon arrives as base64 in JSON, so its route takes a larger body.
-            let image =
-                path == "/emojis" || (path.starts_with("/categories/") && path.ends_with("/image"));
+            // An emoji or icon arrives as base64 in JSON, so its route takes a larger body.
+            let image = matches!(path, "/emojis" | "/server-icon")
+                || (path.starts_with("/categories/") && path.ends_with("/image"));
             let data = Limited::new(
                 request.into_body(),
                 if image { 512 * 1024 } else { 64 * 1024 },
@@ -640,7 +652,12 @@ impl Panel {
                 ))
             }
             (&Method::GET, "/settings") => {
-                let settings = self.with(|db| store::view(db).map_err(broken)).await?;
+                let (settings, icon) = self
+                    .with(|db| {
+                        let icon = crate::icon::current(db).map_err(broken)?;
+                        Ok((store::view(db).map_err(broken)?, icon))
+                    })
+                    .await?;
                 let defaults: Map<String, Value> = store::DEFAULTS
                     .iter()
                     .map(|(key, value)| ((*key).to_owned(), (*value).into()))
@@ -651,7 +668,7 @@ impl Panel {
                     .collect();
                 Ok(send(
                     StatusCode::OK,
-                    &json!({"settings": settings, "defaults": defaults}),
+                    &json!({"settings": settings, "defaults": defaults, "icon": icon}),
                 ))
             }
             (&Method::PUT, "/settings") => {
@@ -856,56 +873,12 @@ impl Panel {
         body: &Map<String, Value>,
         what: &str,
     ) -> Result<(String, &'static str, usize), Refusal> {
-        use base64::{Engine, engine::general_purpose as base};
-        let text: String = (body.get("data").and_then(Value::as_str).unwrap_or(""))
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '=')
-            .collect();
-        let data = (base::STANDARD_NO_PAD.decode(&text))
-            .or_else(|_| base::URL_SAFE_NO_PAD.decode(&text))
-            .unwrap_or_default();
-        if data.is_empty() {
-            return Err(invalid("Choose an image."));
-        }
-        if data.len() > 256 * 1024 {
-            return Err(Refusal(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                format!("{what} can be up to 256 KB."),
-            ));
-        }
-        // Kept and served as the type its bytes prove, whatever it was called.
-        let kind = match &data[..] {
-            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
-            [0xff, 0xd8, 0xff, ..] => "image/jpeg",
-            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
-            [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..,
-            ] => "image/webp",
-            _ => {
-                return Err(invalid(format!(
-                    "{what} is a PNG, GIF, WebP or JPEG image."
-                )));
-            }
-        };
-        let file = crate::structure::random_id("", 16).map_err(|(_, message)| broken(message))?;
-        crate::certificate::write_private(&self.files.join(&file), &data).map_err(broken)?;
-        Ok((file, kind, data.len()))
+        let data = image_data(body);
+        crate::files::keep_image(&self.files, &data, what)
+            .map_err(|(code, message)| refusal(code, message))
     }
 
-    /// Sends an emoji or category icon as the image type its bytes proved,
+    /// Sends an emoji or icon as the image type its bytes proved,
     /// never as anything a browser would run.
     fn image(&self, file: &str, kind: &str, gone: &str) -> Result<Reply, Refusal> {
         let data = (word(file)
@@ -1043,6 +1016,24 @@ impl Panel {
                     )
                 })?;
                 self.image(&file, &kind, "That category has no icon.")
+            }
+            (&Method::PUT, ["server-icon"]) => {
+                let icon = self.sessions.set_icon(None, Some(image_data(&body))).await;
+                let icon = icon.map_err(|(code, message, _)| refusal(code, message))?;
+                Ok(ok(json!({"icon": icon})))
+            }
+            (&Method::DELETE, ["server-icon"]) => {
+                let icon = self.sessions.set_icon(None, None).await;
+                icon.map_err(|(code, message, _)| refusal(code, message))?;
+                Ok(ok(json!({})))
+            }
+            (&Method::GET, ["server-icon"]) => {
+                let found = self
+                    .with(|db| crate::icon::stored(db).map_err(broken))
+                    .await?;
+                let (file, _, kind) = found
+                    .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "not_found", crate::icon::NONE))?;
+                self.image(&file, &kind, crate::icon::NONE)
             }
             (&Method::GET, ["emojis"]) => {
                 let emojis = self

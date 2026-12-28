@@ -96,6 +96,7 @@ try {
   // Settings: read back without hashes, checked as the command line checks them, and applied.
   const before = await api("GET", "/settings");
   assert.deepEqual([before.settings.serverName, before.settings.hasServerPassword, before.settings.maxUsers, before.defaults.maxUsers], ["The Den", false, 64, "64"]);
+  assert.equal(before.icon, null);
   assert(!JSON.stringify(before).includes("scrypt") && !("panelPassword" in before.settings));
   refused(await api("PUT", "/settings", { maxUsers: 0 }), 400, "invalid", "The user limit must be between 1 and 1000.");
   const saved = await api("PUT", "/settings", { maxUsers: 5, serverPassword: "open sesame", nameColour: "#00AAFF" });
