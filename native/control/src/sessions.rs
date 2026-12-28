@@ -87,11 +87,30 @@ struct Entry {
     flight: Arc<()>,
     /// What its app said it can do (`client.caps`), as given.
     caps: Vec<String>,
+    /// The app version and operating system it said it runs (`client.info`).
+    client: Option<Client>,
     /// Set while it records its voice channel.
     recording: Option<crate::recording::Active>,
     /// The channel it is a priority speaker in.
     priority: Option<String>,
     whispers: crate::whisper::Whispers,
+}
+
+/// What a device's app says it is (`client.info`), as `member.info` shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct Client {
+    version: String,
+    os: String,
+}
+
+impl Client {
+    /// Both are cleaned as names are, and neither may be empty.
+    fn parse(record: &Value) -> Result<Self, crate::device::Refused> {
+        Ok(Self {
+            version: crate::structure::name_text(&record["version"], 32, "The app version")?,
+            os: crate::structure::name_text(&record["os"], 64, "The operating system")?,
+        })
+    }
 }
 
 /// Why a session ends, as everyone else is told when it was the person's
@@ -1742,10 +1761,15 @@ impl Sessions {
             .map(|(_, stats)| stats.clone());
         let admin =
             (main.member.as_ref()).is_some_and(|m| m.roles.iter().any(|role| role == "admin"));
-        json!({"re":re,"ok":true,"info":{"id":main.user,"username":main.name,"admin":admin,
+        let mut info = json!({"id":main.user,"username":main.name,"admin":admin,
             "channelId":main.channel,"connectedMs":since(list.iter().map(|e| e.opened).min()),
             "idleMs":since(list.iter().map(|e| active(e)).max()),"ping":main.ping,"stats":stats,
-            "devices":list.len()}})
+            "devices":list.len()});
+        if let Some(client) = &main.client {
+            info["version"] = json!(client.version);
+            info["os"] = json!(client.os);
+        }
+        json!({"re":re,"ok":true,"info":info})
     }
 
     /// How good each person's connection is: the round trip of the device
@@ -2574,8 +2598,8 @@ impl Sessions {
         json!({"re":re,"ok":true})
     }
 
-    /// `client.caps`, `share.keyframe` and `share.report`: what an app can
-    /// do, and how a screen share it watches arrives.
+    /// `client.caps`, `client.info`, `share.keyframe` and `share.report`: what
+    /// an app can do, which app it is, and how a screen share it watches arrives.
     fn lag_op(&self, entries: &mut HashMap<String, Entry>, id: &str, record: &Value) -> Value {
         let re = &record["id"];
         let refuse =
@@ -2613,6 +2637,15 @@ impl Sessions {
                 red,
             });
             return json!({"re":re,"ok":true});
+        }
+        if record["op"] == "client.info" {
+            return match Client::parse(record) {
+                Ok(client) => {
+                    entries.get_mut(id).expect("current session").client = Some(client);
+                    json!({"re":re,"ok":true})
+                }
+                Err((code, message)) => refuse(code, &message),
+            };
         }
         // share.keyframe and share.report, about `userId`'s share.
         let Some(sharer) = record["userId"].as_u64() else {
@@ -3191,6 +3224,7 @@ impl Sessions {
                     verifying: false,
                     flight: Arc::new(()),
                     caps: Vec::new(),
+                    client: None,
                     recording: None,
                     priority: None,
                     whispers: Default::default(),
@@ -3529,7 +3563,7 @@ impl Sessions {
             && entry.member.is_some()
             && matches!(
                 event["record"]["op"].as_str(),
-                Some("client.caps" | "share.keyframe" | "share.report")
+                Some("client.caps" | "client.info" | "share.keyframe" | "share.report")
             )
             && let Some(admitted) = entry.status.admitted(&event["record"])
         {
@@ -3803,6 +3837,44 @@ mod tests {
         assert_eq!(server["address"], json!({"host":"203.0.113.7","port":9000}));
         set_address(&mut server, &Value::Null, 9987);
         assert_eq!(server, json!({"name":"The Den"}));
+    }
+
+    #[test]
+    fn an_app_says_its_version_and_system_or_is_refused() {
+        let parse = |version: Value, os: Value| {
+            Client::parse(&json!({"op":"client.info","version":version,"os":os}))
+                .map(|c| (c.version, c.os))
+                .map_err(|(code, _)| code)
+        };
+        let good = |version: &str, os: &str| Ok((version.to_owned(), os.to_owned()));
+        assert_eq!(
+            parse(json!("1.13.0"), json!("Windows 11 24H2")),
+            good("1.13.0", "Windows 11 24H2")
+        );
+        let (version, os) = ("1".repeat(32), "x".repeat(64));
+        assert_eq!(parse(json!(version), json!(os)), good(&version, &os));
+        // Cleaned as a name is.
+        assert_eq!(
+            parse(json!(" 1.13\n.0\u{202e}"), json!("Deb\u{0}ian\t13 ")),
+            good("1.13.0", "Debian13")
+        );
+        for bad in [
+            Value::Null,
+            json!(""),
+            json!("  "),
+            json!("\n\u{200b}"),
+            json!(1.13),
+            json!(true),
+            json!(["1"]),
+            json!({"a":"1"}),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(parse(bad.clone(), json!("Linux")), Err("invalid"), "{bad}");
+            assert_eq!(parse(json!("1.13.0"), bad.clone()), Err("invalid"), "{bad}");
+        }
+        assert_eq!(parse(json!("1".repeat(33)), json!("Linux")), Err("invalid"));
+        assert!(Client::parse(&json!({"version":"1.13.0"})).is_err());
+        assert!(Client::parse(&json!({"os":"Linux"})).is_err());
     }
 
     #[test]
