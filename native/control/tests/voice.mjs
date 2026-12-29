@@ -225,6 +225,14 @@ try {
   assert.equal((await phone.ask({ op: "channel.join", channelId: lobby.id })).ok, true);
   assert.equal((await ana.next(r => r.event === "voice.elsewhere")).channelId, lobby.id);
   await negotiate(lobby.id, [phone]);
+  // Their mute is the phone's, though the first device was used since and isn't muted.
+  assert.equal((await phone.ask({ op: "voice.state", muted: true, deafened: false })).ok, true);
+  assert.equal((await ana.ask({ op: "activity" })).ok, true);
+  assert.equal((await ana.ask({ op: "voice.state", muted: false, deafened: false, status: { text: "at the desk" } })).ok, true);
+  const atDesk = (await ben.next(r => r.event === "presence" && r.members.find(m => m.id === 1)?.status?.text === "at the desk")).members;
+  assert.equal(atDesk.find(m => m.id === 1).muted, true);
+  assert.equal((await ana.ask({ op: "voice.state", muted: false, deafened: false, status: null })).ok, true);
+  assert.equal((await phone.ask({ op: "voice.state", muted: false, deafened: false })).ok, true);
 
   // A dropped connection keeps its place in a full channel until it returns.
   cal.process.kill();

@@ -3107,9 +3107,11 @@ impl Sessions {
         let members: Vec<_> = users
                     .values()
                     .map(|devices| {
+                        // Mute and deafen are those of the device in voice,
+                        // whatever the others say; in none, the last used.
                         let e = devices
                             .iter()
-                            .max_by_key(|d| d.status.active)
+                            .max_by_key(|d| (d.channel.is_some(), d.status.active))
                             .expect("nonempty");
                         let member = e.member.as_ref().expect("registered");
                         let nickname = member.nickname.as_deref();
