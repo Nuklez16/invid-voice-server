@@ -59,6 +59,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "client.info",
     "server.icon",
     "server.update",
+    "voice.device",
 ];
 
 #[derive(Serialize, Clone)]
