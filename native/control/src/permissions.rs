@@ -289,8 +289,8 @@ impl Access {
         self.server
     }
     /// What a bot with this access may do that `other` may not: permissions by
-    /// channel, and under "" the server's own, which are not listed again for
-    /// each channel. Empty when `other` may do all of it.
+    /// channel, and under "" the server's own. All are 0, or there are none,
+    /// when `other` may do all of it.
     pub(crate) fn beyond(&mut self, other: &mut Self) -> BTreeMap<String, u32> {
         let mut found = BTreeMap::new();
         if other.admin {
@@ -299,9 +299,7 @@ impl Access {
         let used = ((1 << PERMISSIONS) - 1) & !Grants::from_keys(NOT_FOR_BOTS).0;
         let server = self.server.0 & !other.server.0 & used;
         let admin = if self.admin { ADMIN } else { 0 };
-        if server | admin != 0 {
-            found.insert(String::new(), server | admin);
-        }
+        found.insert(String::new(), server | admin);
         let ids: Vec<String> = self.channels.iter().cloned().collect();
         for id in ids {
             // Someone who can't see a channel can do nothing in it.
@@ -310,10 +308,8 @@ impl Access {
                     .filter(|grants| grants.contains(Permission::View))
                     .map_or(0, |grants| grants.0)
             };
-            let more = seen(self) & !seen(other) & used & !server;
-            if more != 0 {
-                found.insert(id, more);
-            }
+            let more = seen(self) & !seen(other) & used;
+            found.insert(id, more);
         }
         found
     }

@@ -166,9 +166,13 @@ pub(super) fn settle(
             .map_err(failed)?;
         let access = policy.access(by).map_err(failed)?;
         let manages = person.is_some() && access.server().contains(Permission::ManageServer);
-        let had = before.get(&id);
+        // In a channel made just now, a bot has what it has as a rule.
+        let had = |place: &String| {
+            let had = before.get(&id)?;
+            had.get(place).or_else(|| had.get("")).copied()
+        };
         let gained = (after.get(&id).into_iter().flatten())
-            .any(|(place, more)| more & !had.and_then(|had| had.get(place)).unwrap_or(&0) != 0);
+            .any(|(place, more)| more & !had(place).unwrap_or(0) != 0);
         let why = match (manages, gained && actor != Some(by)) {
             (false, _) => "whoever had it may no longer manage the server",
             (_, true) => "the bot may now do more than whoever had it",
@@ -199,7 +203,7 @@ fn holds_all(tx: &Transaction<'_>, actor: i64, id: i64, name: &str) -> Result<()
     let policy = Policy::load(tx).map_err(failed)?;
     let mut bot = policy.access(id).map_err(failed)?;
     let mut person = policy.access(actor).map_err(failed)?;
-    match bot.beyond(&mut person).is_empty() {
+    match bot.beyond(&mut person).values().all(|more| *more == 0) {
         true => Ok(()),
         false => Err((
             "forbidden",
@@ -797,6 +801,30 @@ mod tests {
         permit(&mut db, "chiefs", &["channel.view"], &[]);
         about(&mut db, 2, "bot.token").unwrap();
         about(&mut db, 2, "bot.delete").unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_channel_opened_to_a_bot_counts_though_it_may_view_others_already() {
+        let (dir, mut db) = server();
+        chiefs(&db);
+        let old = token(&make(&mut db, 2, "Helper").unwrap());
+        // It may view channels as a rule, which its token's holder may not,
+        // but for this one.
+        db.execute_batch("UPDATE roles SET permissions='[]' WHERE id='everyone'")
+            .unwrap();
+        db.execute_batch("UPDATE roles SET permissions='[\"channel.view\"]' WHERE id='mods'")
+            .unwrap();
+        permit(&mut db, "mods", &[], &["channel.view"]);
+        db.execute(
+            "INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (?1,'mods',0,'test')",
+            [FIRST],
+        )
+        .unwrap();
+        let done = permit(&mut db, "mods", &[], &[]);
+        assert!(done.reply.contains_key("botsNeedToken"));
+        assert!(found(&mut db, &old).is_none());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
