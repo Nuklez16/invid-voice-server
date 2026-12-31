@@ -7,6 +7,7 @@
 use crate::{
     admin::{Actor, Applied, Request, audit, failed, known, now},
     device::{Refused, snapshot},
+    messages::ANTI_SPAM,
     pass::{Identity, RESERVED},
     permissions::{Permission, Policy, read_access},
     structure::name_text,
@@ -32,6 +33,14 @@ pub(super) const READS: &str =
 /// an id this high, and webhooks, which do, are neither.
 pub(super) fn is(user: u64) -> bool {
     user >= RESERVED
+}
+
+/// Who did something, as the audit log says it: a bot is marked as one.
+pub(super) fn label(user: u64, name: &str) -> String {
+    match is(user) {
+        true => format!("{name} (bot)"),
+        false => name.to_owned(),
+    }
 }
 
 pub(super) fn handles(op: &str) -> bool {
@@ -237,15 +246,6 @@ fn named(
         .and_then(|id| i64::try_from(id).ok())
         .ok_or_else(gone)?;
     let name = name(tx, id).map_err(failed)?.ok_or_else(gone)?;
-    let rank = read_access(tx, id).map_err(failed)?.highest();
-    if !actor.admin && rank > 0 && rank >= actor.highest {
-        return Err((
-            "forbidden",
-            format!("{name}'s role is as high as yours or higher."),
-        ));
-    }
-    Ok(())
-}
     below(tx, actor, id, &name)?;
     Ok((id, name))
 }
@@ -257,6 +257,15 @@ pub(super) fn below(
     id: i64,
     name: &str,
 ) -> Result<(), Refused> {
+    let rank = read_access(tx, id).map_err(failed)?.highest();
+    if !actor.admin && rank > 0 && rank >= actor.highest {
+        return Err((
+            "forbidden",
+            format!("{name}'s role is as high as yours or higher."),
+        ));
+    }
+    Ok(())
+}
 
 /// Bots as applications are told of them, oldest first: all that are not
 /// deleted, or `only` one.
@@ -312,13 +321,46 @@ fn answer(
     Ok(())
 }
 
+/// A bot's name as asked for, unless it would pass for someone else: what
+/// acts by itself in the audit log, or a member or another bot.
+fn free_name(tx: &Transaction<'_>, value: &Value, own: Option<i64>) -> Result<String, Refused> {
+    let name = name_text(value, LONGEST, "A bot's name")?;
+    let plain = name.to_lowercase();
+    let mut taken = [
+        crate::panel::ACTOR,
+        crate::afk::ACTOR,
+        ANTI_SPAM,
+        "server",
+        "system",
+    ]
+    .iter()
+    .any(|actor| actor.to_lowercase() == plain);
+    let mut names = tx
+        .prepare_cached(
+            "SELECT m.username FROM members m WHERE m.kind!='webhook' AND m.left_server_at IS NULL AND m.id IS NOT ?1
+            UNION ALL SELECT n.name FROM nicknames n JOIN members m ON m.id=n.user_id WHERE m.left_server_at IS NULL",
+        )
+        .map_err(failed)?;
+    let mut rows = names.query([own]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        taken |= row.get::<_, String>(0).map_err(failed)?.to_lowercase() == plain;
+    }
+    match taken {
+        true => Err((
+            "invalid",
+            format!("{name} is taken by someone here. Give the bot another name."),
+        )),
+        false => Ok(name),
+    }
+}
+
 fn create(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
     request: &Request,
     out: &mut Applied,
 ) -> Result<(), Refused> {
-    let name = name_text(&request.record["name"], LONGEST, "A bot's name")?;
+    let name = free_name(tx, &request.record["name"], None)?;
     let total: i64 = tx
         .query_row(
             "SELECT count(*) FROM bots WHERE deleted_at IS NULL",
@@ -358,26 +400,6 @@ fn create(
     answer(tx, request, id, out)
 }
 
-/// Takes away a bot's devices and the keys wrapped for them.
-fn forget_devices(tx: &Transaction<'_>, id: i64, out: &mut Applied) -> Result<(), Refused> {
-    tx.execute(
-        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
-        [id],
-    )
-    .map_err(failed)?;
-    let devices = tx
-        .execute("DELETE FROM devices WHERE user_id=?1", [id])
-        .map_err(failed)?;
-    if devices > 0 {
-        let devices = crate::device::bundles(tx).map_err(failed)?;
-        out.everyone
-            .push(json!({"event":"devices","devices":devices}));
-        // It may have held the key of any channel. Without a device, of none.
-        out.rekey = Some(None);
-    }
-    Ok(())
-}
-
 fn rename(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
@@ -385,7 +407,7 @@ fn rename(
     out: &mut Applied,
 ) -> Result<(), Refused> {
     let (id, old) = named(tx, actor, request)?;
-    let name = name_text(&request.record["name"], LONGEST, "A bot's name")?;
+    let name = free_name(tx, &request.record["name"], Some(id))?;
     if name != old {
         for sql in [
             "UPDATE bots SET name=?1 WHERE id=?2",
@@ -408,6 +430,26 @@ fn rename(
         out.bots.push(Change::Renamed(user, name));
     }
     answer(tx, request, id, out)
+}
+
+/// Takes away a bot's devices and the keys wrapped for them.
+fn forget_devices(tx: &Transaction<'_>, id: i64, out: &mut Applied) -> Result<(), Refused> {
+    tx.execute(
+        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+        [id],
+    )
+    .map_err(failed)?;
+    let devices = tx
+        .execute("DELETE FROM devices WHERE user_id=?1", [id])
+        .map_err(failed)?;
+    if devices > 0 {
+        let devices = crate::device::bundles(tx).map_err(failed)?;
+        out.everyone
+            .push(json!({"event":"devices","devices":devices}));
+        // It may have held the key of any channel. Without a device, of none.
+        out.rekey = Some(None);
+    }
+    Ok(())
 }
 
 /// Everything that let it take part goes; its messages and their author stay.
@@ -835,6 +877,88 @@ mod tests {
         let left = did(&mut db, 2, json!({"op":"member.leave"})).unwrap();
         assert!(left.reply.contains_key("botsNeedToken"));
         assert!(found(&mut db, &old).is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn registered(db: &Connection, id: &str, user: i64) {
+        db.execute(
+            "INSERT INTO devices (device_id,user_id,bundle,created_at,last_seen) VALUES (?1,?2,'{}',5,6)",
+            params![id, user],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bots_devices_are_listed_and_can_go_with_its_token() {
+        let (dir, mut db) = server();
+        chiefs(&db);
+        make(&mut db, 2, "Helper").unwrap();
+        registered(&db, "one", FIRST);
+        registered(&db, "mine", 2);
+        let listed = |done: Done| done.reply["bots"][0].clone();
+        let list = did(&mut db, 2, json!({"op":"bot.list"})).unwrap();
+        let bot = listed(list);
+        assert_eq!(
+            bot["devices"],
+            json!([{"id":"one","createdAt":5,"lastSeen":6,"connected":false}])
+        );
+        assert_eq!(bot["tokenBy"], json!({"id":2,"username":"ben"}));
+        assert_eq!(bot["needsToken"], false);
+        // Whoever may not make a token for it may not take a device from it.
+        let remove = json!({"op":"device.remove","deviceId":"one"});
+        give(&mut db, 1, &["admin"]).unwrap();
+        assert_eq!(did(&mut db, 2, remove.clone()).unwrap_err().0, "forbidden");
+        assert_eq!(did(&mut db, 5, remove.clone()).unwrap_err().0, "forbidden");
+        give(&mut db, 1, &[]).unwrap();
+        did(&mut db, 2, remove).unwrap();
+        registered(&db, "two", FIRST);
+        let kept = about(&mut db, 1, "bot.token").unwrap();
+        assert_eq!(kept.reply["bot"]["devices"][0]["id"], "two");
+        let record = json!({"op":"bot.token","botId":FIRST,"removeDevices":true});
+        let gone = did(&mut db, 1, record).unwrap();
+        assert_eq!(gone.reply["bot"]["devices"], json!([]));
+        assert_eq!(gone.everyone.last().unwrap()["event"], "devices");
+        let left: String = db
+            .query_row("SELECT group_concat(device_id) FROM devices", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, "mine");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bot_has_no_name_that_passes_for_someone_else() {
+        let (dir, mut db) = server();
+        for name in [
+            "panel",
+            " PANEL\n",
+            "Anti-Spam",
+            "afk timeout",
+            "Ana",
+            "b\u{202e}en",
+        ] {
+            assert_eq!(make(&mut db, 1, name).unwrap_err().0, "invalid", "{name}");
+        }
+        make(&mut db, 1, "Helper").unwrap();
+        assert_eq!(make(&mut db, 1, "HELPER").unwrap_err().0, "invalid");
+        let rename = |db: &mut Connection, name: &str| {
+            did(db, 1, json!({"op":"bot.update","botId":FIRST,"name":name}))
+        };
+        assert_eq!(rename(&mut db, "Panel").unwrap_err().0, "invalid");
+        rename(&mut db, "helper").unwrap();
+        // The log says that it was a bot.
+        give(&mut db, 1, &["admin"]).unwrap();
+        let record = json!({"op":"nickname.set","userId":3,"name":"Cyan"});
+        did(&mut db, FIRST, record).unwrap();
+        assert!(
+            audited(&db)
+                .last()
+                .unwrap()
+                .starts_with("helper (bot)|nickname.set|")
+        );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -31,6 +31,16 @@ pub(super) struct Request {
     pub generations: HashMap<String, String>,
 }
 
+impl Request {
+    /// Who asked, for the audit log.
+    pub fn label(&self) -> String {
+        match self.panel {
+            true => self.actor_name.clone(),
+            false => crate::bot::label(self.actor, &self.actor_name),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Applied {
     /// Fields of the successful reply, beside `re` and `ok`.
@@ -174,7 +184,7 @@ impl Actor<'_> {
 
 /// The person or bot a request names, whose roles can be changed, and never a
 /// webhook.
-fn holder(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+pub(super) fn holder(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
     let unknown = || ("not_found", UNKNOWN.to_owned());
     let id = id
         .as_u64()
@@ -644,9 +654,10 @@ pub(super) fn apply(
         return Err(("forbidden", "A bot can't do that.".into()));
     }
     let id = i64::try_from(request.actor).map_err(failed)?;
+    let who = request.label();
     let actor = if request.panel {
         Actor {
-            name: &request.actor_name,
+            name: &who,
             admin: true,
             highest: u32::MAX,
             server: crate::permissions::Grants::all(),
@@ -654,7 +665,7 @@ pub(super) fn apply(
     } else {
         let access = read_access(tx, id).map_err(failed)?;
         Actor {
-            name: &request.actor_name,
+            name: &who,
             admin: access.admin(),
             highest: if access.admin() {
                 u32::MAX

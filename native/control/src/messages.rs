@@ -23,6 +23,8 @@ const ATTACH_WINDOW: i64 = 60_000;
 const STRIKES: usize = 3;
 const STRIKE_WINDOW: i64 = 60_000;
 const AUTO_TIMEOUT: i64 = 5 * 60_000;
+/// Who times people out for that, in the audit log.
+pub(super) const ANTI_SPAM: &str = "anti-spam";
 const REACTIONS_MAX: i64 = 20;
 const REACT_BURST: usize = 20;
 const PINS_MAX: i64 = 50;
@@ -687,7 +689,7 @@ impl Work<'_, '_> {
                 .map_err(failed)
                 .and_then(|_| {
                     let detail = format!("{}: {} minutes", self.me.name, AUTO_TIMEOUT / 60_000);
-                    self.log("anti-spam", "member.timeout", &detail)
+                    self.log(ANTI_SPAM, "member.timeout", &detail)
                 })
                 .and_then(|()| snapshot(tx, id).map_err(failed));
             match timed {
@@ -1285,7 +1287,7 @@ impl Work<'_, '_> {
         }
         if current.author != self.me.id {
             let detail = format!("{} in {}", current.username, current.channel);
-            self.log(self.me.name, "message.delete", &detail)?;
+            self.log(&self.request.label(), "message.delete", &detail)?;
         }
         if let Some(thread) = channel(tx, &current.channel)?.filter(|c| c.kind == "thread") {
             self.origin_changed(&thread)?;
@@ -1539,7 +1541,7 @@ impl Work<'_, '_> {
             .map_err(failed)?;
             if current.author != self.me.id {
                 let detail = format!("{} in {}", current.username, current.channel);
-                self.log(self.me.name, "poll.end", &detail)?;
+                self.log(&self.request.label(), "poll.end", &detail)?;
             }
         }
         let updated = message(tx, current.id)?;
@@ -1590,7 +1592,7 @@ impl Work<'_, '_> {
         .map_err(failed)?;
         let detail = format!("{} in {}", current.username, current.channel);
         let action = if on { "message.pin" } else { "message.unpin" };
-        self.log(self.me.name, action, &detail)?;
+        self.log(&self.request.label(), action, &detail)?;
         self.tell(
             &current.channel,
             json!({"event":"message.updated","message":message(tx, current.id)?}),
@@ -1832,7 +1834,7 @@ impl Work<'_, '_> {
             }
             if !changed.is_empty() {
                 let detail = format!("{}: {}", found.name, changed.join(", "));
-                self.log(self.me.name, "thread.update", &detail)?;
+                self.log(&self.request.label(), "thread.update", &detail)?;
             }
         }
         let updated = self.thread_changed(&found.id)?;
@@ -1983,7 +1985,7 @@ pub(super) fn delete_thread(
     .map_err(failed)?;
     tx.execute(
         "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,'thread.delete',?3)",
-        params![now(), request.actor_name, gone.name],
+        params![now(), request.label(), gone.name],
     )
     .map_err(failed)?;
     if let Some(parent) = &gone.parent {

@@ -555,7 +555,7 @@ pub(super) fn takes(
     let Some(keys) = keys(tx)? else {
         return Ok(false);
     };
-    let (who, from) = (request.actor_name.as_str(), commit.sender.as_str());
+    let (who, from) = (&*request.label(), commit.sender.as_str());
     let Ok(secret) = keys.unwrap(wrap, channel, epoch, from) else {
         note(
             tx,
