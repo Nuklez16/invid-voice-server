@@ -41,6 +41,7 @@ jobs:
           node native/control/tests/invite.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/webhook.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/webhook-post.mjs native/target/debug/invid-control native/target/debug/examples/peer
+          node native/control/tests/bot.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/record.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/whisper.mjs native/target/debug/invid-control native/target/debug/examples/peer
           node native/control/tests/preview.mjs native/target/debug/invid-control native/target/debug/examples/peer

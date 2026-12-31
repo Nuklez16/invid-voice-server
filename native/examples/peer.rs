@@ -151,7 +151,11 @@ async fn main() -> Result<()> {
     };
     let media = async {
         loop {
-            let data = conn.read_datagram().await?;
+            // The streams say how the connection ended, once what the server
+            // sent before that is read. Ending here could lose the last of it.
+            let Ok(data) = conn.read_datagram().await else {
+                std::future::pending().await
+            };
             let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
             println!("{{\"datagram\":\"{hex}\"}}");
         }

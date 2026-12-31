@@ -85,9 +85,20 @@ fn canonical(value: &Value) -> String {
     }
 }
 
-/// What a member's message is bound to.
-fn written(channel: &str, epoch: u64, author: u64, device: &str) -> Vec<u8> {
-    format!("invid-e2ee-msg-v1\0{channel}\0{epoch}\0{author}\0{device}").into_bytes()
+/// What a member's message is bound to, `sealed` being all but its ciphertext.
+fn written(channel: &str, author: u64, sealed: &Value) -> Vec<u8> {
+    let part = |name: &str| sealed[name].clone();
+    json!([
+        "invid-archive-v2",
+        channel,
+        part("epoch"),
+        author,
+        part("device"),
+        part("generation"),
+        part("mls")
+    ])
+    .to_string()
+    .into_bytes()
 }
 
 /// What the device that wrote a member's message signs.
@@ -227,8 +238,9 @@ impl Keeper {
         Some(json!({"id":order["id"],"op":"e2ee.commit","commit":commit}))
     }
 
-    /// `{ "id", "channelId", "epoch", "body" }`: a message sealed as an app
-    /// seals one.
+    /// `{ "id", "channelId", "epoch", "generation", "body" }`: a message whose
+    /// archive is sealed as an app seals it. This has no text group to seal
+    /// the live copy with, so random bytes stand in for that.
     pub fn seal(&self, order: &Value) -> Option<Value> {
         let (channel, epoch) = (order["channelId"].as_str()?, order["epoch"].as_u64()?);
         let author = self.bundle["userId"].as_u64()?;
@@ -237,18 +249,18 @@ impl Keeper {
         let signed = signed(channel, epoch, author, &plain)?;
         plain["sig"] = B64.encode(self.ed25519.sign(&signed)).into();
         let iv = random::<12>();
+        let mut sealed = json!({"v":2,"epoch":epoch,"device":self.device,"iv":B64.encode(iv),
+            "generation":order["generation"],"mls":B64.encode(random::<64>())});
         let mut ct = plain.to_string().into_bytes();
         cipher(&self.key(channel, epoch)?)
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(iv),
-                Aad::from(written(channel, epoch, author, &self.device)),
+                Aad::from(written(channel, author, &sealed)),
                 &mut ct,
             )
             .ok()?;
-        Some(
-            json!({"id":order["id"],"op":"text.send","channelId":channel,"sealed":{"epoch":epoch,
-            "device":self.device,"iv":B64.encode(iv),"ct":B64.encode(ct)}}),
-        )
+        sealed["ct"] = B64.encode(ct).into();
+        Some(json!({"id":order["id"],"op":"text.send","channelId":channel,"sealed":sealed}))
     }
 
     /// The key of a channel's messages.
@@ -355,7 +367,7 @@ impl Keeper {
             sealed["device"].as_str()?,
         );
         let ct = B64.decode(sealed["ct"].as_str()?).ok()?;
-        let aad = written(channel, epoch, author, device);
+        let aad = written(channel, author, sealed);
         let key = self.key(channel, epoch)?;
         let plain = open(&key, bytes(&sealed["iv"])?, &aad, &ct)?;
         let plain: Value = serde_json::from_slice(&plain).ok()?;
