@@ -49,6 +49,8 @@ struct Entry {
     ping: Option<u64>,
     /// A digest of the session token, which opens file transfers over HTTPS.
     token: [u8; 32],
+    /// The hash of the token a bot signed in with.
+    bot_token: Option<String>,
     user: u64,
     name: String,
     avatar: Option<String>,
@@ -3715,8 +3717,9 @@ impl Sessions {
                 Entry {
                     ping: None,
                     token: digest(token.as_bytes()),
+                    bot_token: bot.clone(),
                     user,
-                    name,
+                    name: name.clone(),
                     avatar,
                     challenge,
                     device,
@@ -3767,9 +3770,18 @@ impl Sessions {
         // token replaced or a bot deleted since the first look would live on.
         if let Some(hash) = bot {
             let still = self.bot(hash).await;
-            if !matches!(&still, Ok(Some(found)) if found.id == user) {
-                self.entries.lock().expect("sessions").remove(&session);
+            let mut entries = self.entries.lock().expect("sessions");
+            let Some(found) = (still.as_ref().ok())
+                .and_then(Option::as_ref)
+                .filter(|found| found.id == user)
+            else {
+                entries.remove(&session);
                 return Err(still.err().unwrap_or(Error::WrongBot));
+            };
+            // Renamed before there was a session to rename. One that has another
+            // name by now was given it since, by a later change.
+            if let Some(entry) = entries.get_mut(&session).filter(|e| e.name == name) {
+                entry.name = found.username.clone();
             }
         }
         let payload = Zeroizing::new(
@@ -4219,6 +4231,7 @@ impl Sessions {
                 avatar: entry.avatar.clone(),
                 record: record.clone(),
                 deadline,
+                token: entry.bot_token.clone(),
             };
             let reserved: HashSet<_> = entries
                 .values()

@@ -201,7 +201,22 @@ fn holds_all(tx: &Transaction<'_>, actor: i64, id: i64, name: &str) -> Result<()
     }
 }
 
-/// The name of a bot that is not deleted, for its sign-in.
+/// The name of a bot whose token still has `hash`.
+pub(super) fn signed_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    hash: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let found: Option<(String, String)> = tx
+        .prepare_cached("SELECT name,token_hash FROM bots WHERE id=?1 AND deleted_at IS NULL")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(found
+        .filter(|(_, kept)| matches(Some(kept), &json!(hash)))
+        .map(|(name, _)| name))
+}
+
+/// The name of a bot that is not deleted.
 pub(super) fn name(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<String>> {
     tx.prepare_cached("SELECT name FROM bots WHERE id=?1 AND deleted_at IS NULL")?
         .query_row([id], |r| r.get(0))

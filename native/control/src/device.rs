@@ -152,6 +152,8 @@ pub(super) struct Registration {
     pub challenge: String,
     pub record: Value,
     pub deadline: Instant,
+    /// The hash of the token a bot signed in with.
+    pub token: Option<String>,
 }
 
 impl Registration {
@@ -195,11 +197,12 @@ impl Registration {
                 "That device is the server's own.",
             ));
         }
-        // A bot may have been deleted or renamed since it signed in.
+        // A bot may have been deleted, renamed or given a new token since it
+        // signed in, also while this waited its turn.
         let bot = crate::bot::is(self.user);
         let name = match bot {
-            true => crate::bot::name(&tx, user)?
-                .ok_or_else(|| unregistered("not_found", "That bot no longer exists."))?,
+            true => crate::bot::signed_in(&tx, user, self.token.as_deref())?
+                .ok_or_else(|| unregistered("bad_token", "That bot token isn't valid."))?,
             false => self.name.clone(),
         };
         let (who, most) = match bot {
