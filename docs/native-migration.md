@@ -59,6 +59,8 @@ Hub operations — activity, stats.report, member.info, member.list, files.list,
 | panelPassword | (empty) |
 | clientPort | 9987 |
 | panelPort | 9988 |
+| integrationsPort | 0 (off) |
+| webhookPictures | 1 |
 | panelHost | 127.0.0.1 |
 | tlsMode | self-signed |
 | domain | (empty) |
@@ -106,6 +108,7 @@ Each SCHEMA entry and user_version increment share one transaction. Preserve the
 | 15 | invites, invite_uses |
 | 16 | invites (`kept`) |
 | 17 | invite_links |
+| 18 | webhooks, webhooks_channel, members (`kind`: everyone there is a `user`), text_rekeys |
 
 Before any real upgrade, validate signed input and installation ownership, stop writers, create a consistent database and files backup including certificates, settings, credentials and installation mode. Verify integrity, stage code, migrate a copy, then test identity, encrypted reads, authorisation and service health before switching. Keep writes gated until committed. Restore both code and data on failure before accepting writes. After writes, isolate and reconcile with explicit operator recovery. No automated rollback has been verified.
 
@@ -243,7 +246,7 @@ Evidence: `control/tests/voice.mjs`.
 
 `e2ee.keys`, `e2ee.commit` and `device.remove` are handled (`control/src/keys.rs`). A commit's shape, wrap hashes, signer (a registered device of the person sending it) and recipients (registered devices of people who can see the channel, and the history device) are checked as the 1.0.0 server checks them; a new epoch and its wraps are stored in one transaction and each wrap is passed to its device if connected. A second key for an existing epoch is dropped, a share adds wraps, and wraps for someone kicked and not yet back are withheld. A device that lacks epochs has the connected holders who can still see the channel asked with `e2ee.need`, at most every 30 seconds per channel and device. Registration and changes send `history` (the history device's public keys, or null).
 
-Channels with text keys are owed a new epoch after a ban, a kick, a device removal or a person leaving (all of them), and when who can read a channel changes through roles, overrides or channel changes (those channels). The longest-connected device that can still see the channel is asked with `e2ee.rekey`; one silent for 30 seconds is passed over for the next, and the request is dropped once the epoch exists. What is owed is held in memory, as in the 1.0.0 server.
+Channels with text keys are owed a new epoch after a ban, a kick, a device removal or a person leaving (all of them), and when who can read a channel changes through roles, overrides or channel changes (those channels). The longest-connected device that can still see the channel is asked with `e2ee.rekey`; one silent for 30 seconds is passed over for the next, and the request is dropped once the epoch exists. What is owed is held in memory, as in the 1.0.0 server, except two that are also in `text_rekeys`: the epoch owed when a channel's last webhook leaves, and the one asked for when a webhook posts under an epoch over 24 hours old, with when it was last asked for.
 
 Evidence: `control/tests/voice.mjs` and a unit test for commit parsing and the signed bytes.
 

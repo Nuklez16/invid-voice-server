@@ -37,6 +37,8 @@ Open these ports to the internet:
 | 9987/tcp | The app connects here (TLS) |
 | 9987/udp | QUIC control, text, voice and screen sharing |
 
+If you turn on webhooks, also open the TCP port you chose for them ([operating guide](docs/operating.md#webhooks)).
+
 See the [operating guide](docs/operating.md) for domains and certificates, updates, backups and troubleshooting.
 
 ## Channel audio

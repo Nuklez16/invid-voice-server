@@ -39,6 +39,7 @@ fn validate_snapshot(
     Ok(())
 }
 mod acme;
+mod address_guard;
 mod admin;
 pub mod admission;
 mod afk;
@@ -50,6 +51,7 @@ pub mod fetch;
 mod files;
 mod history;
 mod icon;
+mod integrations;
 mod invite;
 mod keys;
 pub mod lease;
@@ -63,6 +65,7 @@ mod panel_data;
 pub mod pass;
 pub mod password;
 pub mod permissions;
+mod pictures;
 mod recording;
 mod rooms;
 pub mod runtime;
@@ -79,6 +82,10 @@ mod transfer;
 pub mod update;
 pub mod updater;
 pub mod upgrade;
+mod webhook;
+mod webhook_device;
+mod webhook_payload;
+mod webhook_seal;
 mod whisper;
 pub mod windows;
 

@@ -147,6 +147,19 @@ export interface Invite {
   links?: Record<string, string>;
 }
 
+/** A name another program posts under in one channel. Its token is never shown here. */
+export interface Webhook {
+  id: number;
+  name: string;
+  channelId: string;
+  creator: { id: number; username: string };
+  createdAt: number;
+  /** Null until its first post. */
+  lastUsed: number | null;
+  /** Whether the server holds the channel's text key, without which it can't pass a post on. */
+  ready: boolean;
+}
+
 export interface Ban {
   memberId: number;
   username: string;
@@ -172,6 +185,10 @@ export interface Settings {
   clientPort: number;
   voiceFrameMs: number;
   panelPort: number;
+  /** Where other programs post to webhooks; 0 is off. */
+  integrationsPort: number;
+  /** Fetch the pictures webhook posts name, so that apps can show them. */
+  webhookPictures: boolean;
   panelHost: string;
   tlsMode: string;
   domain: string;

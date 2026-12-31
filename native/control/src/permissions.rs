@@ -53,6 +53,8 @@ pub enum Permission {
     ManageNicknames,
     #[serde(rename = "invite.create")]
     CreateInvites,
+    #[serde(rename = "webhook.manage")]
+    ManageWebhooks,
     #[serde(rename = "role.manage")]
     ManageRoles,
     #[serde(rename = "server.manage")]
@@ -249,6 +251,7 @@ impl Access {
             Ban,
             ManageNicknames,
             CreateInvites,
+            ManageWebhooks,
             ManageRoles,
             ManageServer,
         ]

@@ -23,6 +23,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("panelPassword", ""),
     ("clientPort", "9987"),
     ("panelPort", "9988"),
+    // Where programs outside post to webhooks; 0 is off.
+    ("integrationsPort", "0"),
+    // Whether the pictures webhook posts name are fetched.
+    ("webhookPictures", "1"),
     ("panelHost", "127.0.0.1"),
     ("tlsMode", "self-signed"),
     ("domain", ""),
@@ -72,6 +76,8 @@ const LIVE: &[&str] = &[
     "afkMinutes",
     "inviteSite",
     "publicIp",
+    "integrationsPort",
+    "webhookPictures",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -83,7 +89,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -394,7 +400,7 @@ pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
         let shown = match *key {
             "serverPassword" => ("hasServerPassword", json!(!value.is_empty())),
             "panelPassword" | "voiceEnabled" => continue,
-            "historyEscrow" | "autoUpdate" => (*key, json!(value == "1")),
+            "historyEscrow" | "autoUpdate" | "webhookPictures" => (*key, json!(value == "1")),
             "serverName" | "nameColour" | "panelHost" | "tlsMode" | "domain" | "acmeEmail"
             | "certFile" | "keyFile" | "publicIp" | "afkChannel" | "inviteSite" => {
                 (*key, json!(value))
@@ -491,7 +497,7 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             next.push((key, whole(value, 0.0, 4096.0, &refusal)?));
         }
     }
-    for key in ["autoUpdate", "historyEscrow"] {
+    for key in ["autoUpdate", "historyEscrow", "webhookPictures"] {
         if let Some(value) = given(key) {
             let on = match value {
                 Value::Bool(on) => *on,
@@ -547,6 +553,10 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             let refusal = format!("{key} must be a port between 1 and 65535.");
             next.push((key, whole(value, 1.0, 65535.0, &refusal)?));
         }
+    }
+    if let Some(value) = given("integrationsPort") {
+        let refusal = "The webhook port must be between 1 and 65535, or 0 for off.";
+        next.push(("integrationsPort", whole(value, 0.0, 65535.0, refusal)?));
     }
     if let Some(value) = given("voiceFrameMs") {
         let ms = text(value);
@@ -611,6 +621,22 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
     };
     if after("tlsMode")? == "acme" && after("domain")?.is_empty() {
         return Err("A Let's Encrypt certificate needs a domain.".into());
+    }
+    let outside = after("integrationsPort")?;
+    if outside != "0" {
+        for (key, what) in [
+            ("clientPort", "the app port"),
+            ("panelPort", "the panel port"),
+        ] {
+            if after(key)? == outside {
+                return Err(format!("The webhook port can't be the same as {what}.").into());
+            }
+        }
+        if outside == "80" && after("tlsMode")? == "acme" {
+            return Err(
+                "The webhook port can't be 80: Let's Encrypt checks the domain there.".into(),
+            );
+        }
     }
     let (mut restart, mut told) = (false, false);
     for (key, value) in &next {
@@ -784,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn nicknames_and_invites_come_to_an_older_server_without_touching_its_roles() {
+    fn nicknames_invites_and_webhooks_come_to_an_older_server_without_touching_its_roles() {
         let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("voice.db");
@@ -810,16 +836,28 @@ mod tests {
         // Nobody is given the new permissions.
         assert_eq!(roles(&db), before);
         assert!(before.iter().all(|role| {
-            ["nickname.", "invite.", "record", "priority", "whisper"]
-                .iter()
-                .all(|key| !role.contains(key))
+            [
+                "nickname.",
+                "invite.",
+                "record",
+                "priority",
+                "whisper",
+                "webhook.",
+            ]
+            .iter()
+            .all(|key| !role.contains(key))
         }));
-        for table in ["nicknames", "invites", "invite_uses"] {
+        for table in ["nicknames", "invites", "invite_uses", "webhooks"] {
             let rows: i64 = db
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(rows, 0, "{table}");
         }
+        // Everyone there already is a person.
+        let kind: String = db
+            .query_row("SELECT kind FROM members WHERE id=7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "user");
         let tx = db.transaction().unwrap();
         crate::validate_snapshot(&tx, SCHEMA_VERSION).unwrap();
         // A new table with a column missing is noticed, as an old one is.
@@ -976,6 +1014,10 @@ mod tests {
             ),
             (json!({"autoUpdate":"yes"}), "autoUpdate is on or off."),
             (
+                json!({"webhookPictures":2}),
+                "webhookPictures is on or off.",
+            ),
+            (
                 json!({"inviteSite":"http://voice.invid.au"}),
                 "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
             ),
@@ -994,6 +1036,51 @@ mod tests {
         ] {
             assert_eq!(save(input), Err(refusal.to_owned()));
         }
+        // Off until it is given a port, which no other listener has.
+        assert_eq!(setting(&db, "integrationsPort").unwrap(), "0");
+        assert_eq!(save(json!({"integrationsPort":"9443"})), Ok((false, false)));
+        for (input, refusal) in [
+            (
+                json!({"integrationsPort":65536}),
+                "The webhook port must be between 1 and 65535, or 0 for off.",
+            ),
+            (
+                json!({"integrationsPort":9000}),
+                "The webhook port can't be the same as the app port.",
+            ),
+            (
+                json!({"integrationsPort":9988}),
+                "The webhook port can't be the same as the panel port.",
+            ),
+            (
+                json!({"clientPort":9443}),
+                "The webhook port can't be the same as the app port.",
+            ),
+            (
+                json!({"integrationsPort":80,"tlsMode":"acme","domain":"voice.example.org"}),
+                "The webhook port can't be 80: Let's Encrypt checks the domain there.",
+            ),
+        ] {
+            assert_eq!(save(input), Err(refusal.to_owned()));
+        }
+        // Moving both at once is fine, and so is turning it off.
+        assert_eq!(
+            save(json!({"clientPort":9443,"integrationsPort":9000})),
+            Ok((true, false))
+        );
+        assert_eq!(save(json!({"integrationsPort":0})), Ok((false, false)));
+        assert!(
+            view(&db)
+                .unwrap()
+                .contains(&("webhookPictures", json!(true)))
+        );
+        assert_eq!(save(json!({"webhookPictures":"0"})), Ok((false, false)));
+        assert!(
+            view(&db)
+                .unwrap()
+                .contains(&("webhookPictures", json!(false)))
+        );
+        assert!(view(&db).unwrap().contains(&("integrationsPort", json!(0))));
         assert_eq!(
             save(json!({"tlsMode":"acme","domain":"Voice.Example.org"})),
             Ok((true, true))

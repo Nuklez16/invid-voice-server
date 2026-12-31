@@ -2,7 +2,7 @@
 
 Protocol 2 retains the device identities, signatures, key wraps, files and text archive described below. The v1 voice protocol is historical. [Native communications](native-communications.md) supersedes its media sections and defines the live text group and archive envelope.
 
-Voice, text and attachments are encrypted end to end by the apps. The server relays and stores ciphertext and the public keys and wrapped keys needed to read it; it never holds a key that decrypts content. There is no unencrypted mode: an app that cannot encrypt does not send.
+Voice, text and attachments are encrypted end to end by the apps. The server relays and stores ciphertext and the public keys and wrapped keys needed to read it; it holds a key that decrypts content in two cases only, both set out under Trust model: text channels that have a webhook, and text history while the operator has the history device on. There is no unencrypted mode: an app that cannot encrypt does not send.
 
 Invid E2EE v1 supplies durable archive and file keys. Protocol 2 uses MLS for live groups and SFrame for media.
 
@@ -17,6 +17,11 @@ Invid E2EE v1 supplies durable archive and file keys. Protocol 2 uses MLS for li
 ## Trust model
 
 Who can join a server is decided by the server: its password, if it has one, and its bans. Encryption devices are trusted on first use. A new device for anyone, yourself included, joins voice and text groups straight away, with a "security keys changed" notice; people who want certainty compare security codes. There is no step where someone approves a new device. That is a deliberate choice, to keep joining and adding a computer easy; the cost is that a server that adds a device for someone is only caught by comparing codes. The server enforces the rest: it refuses a changed key for a registered device, a device registered for someone else, and devices of banned people.
+
+The server's operator can read text in two cases, and apps say so in the channel header:
+
+- **A channel that has a webhook.** What a webhook posts reaches the server as plain text, and the server seals it with the channel's own text key, so it has to hold that key. From the epoch that was newest when it was first given one, the server can therefore read everything said in that channel, people's messages and files included, and not only what the webhook posted. Epochs from before that, the channel's threads (they have keys of their own) and channels without a webhook stay closed to it. The server keeps only the newest of these keys, but could have copied the others. When the last webhook leaves the channel, deleted or moved, the server deletes its keys and asks for a new epoch without it; what was sent under the epochs it held could have been read. The **webhook device** that holds these keys only ever receives them: it never signs a commit, so it can't bring in an epoch or a recipient.
+- **History for newcomers**, when the operator turned it on (below).
 
 ## Encoding
 
@@ -81,8 +86,8 @@ Apps accept a commit only if the signature verifies against a pinned device of s
 
 ### Rules
 
-- **Text.** A new epoch is made when someone is banned or kicked or a device is removed, and for one channel when who can view it changes (a role, a channel override or a role being deleted) (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned who can view the channel (`channel.view`), plus the history device. Older epochs stay readable: history persists.
-- **Threads.** A thread has its own text epochs, with the thread's id as `channelId`, and the same recipients as its channel.
+- **Text.** A new epoch is made when someone is banned or kicked or a device is removed, and for one channel when who can view it changes (a role, a channel override or a role being deleted) (the server asks with `e2ee.rekey`), and by a sender whose current epoch is older than 24 hours (rotation). The new secret is wrapped for every registered device of everyone not banned who can view the channel (`channel.view`), plus the history device, plus the webhook device in a channel that has a webhook. Older epochs stay readable: history persists.
+- **Threads.** A thread has its own text epochs, with the thread's id as `channelId`, and the same recipients as its channel, except the webhook device, which gets no thread's key.
 - **Kicked people.** A kick's rekey leaves out the kicked person's devices, and until they reconnect the server keeps no new wraps for them (it drops any a commit carries). Once back, they ask with `e2ee.keys` and members share what they missed, as for newcomers.
 - **Leaving the server.** `member.leave` removes all of the leaver's devices as below (their wraps go and every channel with a text epoch is rekeyed without them), along with their roles. If they come back they register a new device and, like any newcomer, read older history only once a member shares keys.
 - **Removed devices.** A person may remove their own devices other than the one in use, and an admin (`member.ban`) any device that is not connected; the server also removes devices unseen for 90 days. A removed device's bundle and wraps are deleted and every channel with a text epoch is rekeyed, so it gets no later keys. It can register again later as a fresh device.
@@ -113,9 +118,97 @@ A message's text is sent **sealed**:
 
 **Replay protection:** the AAD binds a message to its channel, epoch, author and device; apps also hide any message whose `uid` was already seen under a different message id. An edit keeps its `uid` and is accepted only for the same message id.
 
+A message a webhook posted has a `sealed` of its own, version 3: see Webhook messages.
+
 The server stores `sealed` and an empty `body`. A reply carries the original's `sealed` in `replyTo` so the app can show the quote. Reactions (emoji), typing, presence, sizes and times are metadata the server sees.
 
 Messages sent before encryption existed keep their plain `body` and are labelled as not encrypted. New plain messages are refused.
+
+## Webhook messages
+
+A webhook (feature `webhook`) is posted to by a program outside, in plain text. The server seals the post like this. `native/control/tests/webhook-v3.json` is one such message with every input and every step between; an implementation should reproduce its `sealed` from its inputs, byte for byte, and open it.
+
+### The webhook device
+
+The server holds one **webhook device**: a bundle like any other (Devices), signed by itself, whose `userId` is 9007199254740991 (2^53 - 1). That number is nobody's: a voice pass can't name an id from 2^52 up, webhooks are numbered from 2^52 and stop before it, and the history device is 0. It is made with the server's first webhook and kept for the server's life, with or without webhooks, because apps check old webhook messages by it: it is never rotated, and nobody can register, replace or remove it. It is not in `devices`. Its private keys are in the server's database, as the history device's are.
+
+The `webhooks` event brings its bundle and the ids of the channels that have a webhook, only those the person told can view. Apps check the bundle's signature and its `userId`, pin it for the server the first time they see it, and warn if it ever changes.
+
+- Apps wrap every new text epoch of a listed channel for it, and of no other channel or thread; the server refuses a commit that does.
+- They answer `e2ee.need` for it, for a listed channel. The server asks for the newest epoch only, and keeps no older one it is sent.
+- They never accept it as the sender of a commit or a share. The server never sends one.
+- An app that does this says so by declaring `webhook` in `client.caps`. For a listed channel, the server asks such an app first when an epoch is due (`e2ee.rekey`); one that knows nothing of the device leaves it out of the epochs it makes, and the server then asks for the key. Only apps that declared `webhook` get `e2ee.need` for the device, and one at a time: the next is asked if the key hasn't come after 5 seconds, there are at least 5 seconds between two requests for a channel, and once every app has been asked, 30 seconds pass before it starts over.
+
+**One key a channel.** The server seals with the newest epoch only, so when a wrap for a newer one is stored it deletes the older ones it held for that channel.
+
+**Wrong keys.** Whoever answers first could wrap a made-up secret, and then nobody else could read what webhooks post. So the server tries a secret on what people wrote under that epoch: the newest two messages of each person among the channel's newest 500. But it stores messages without being able to tell whether they open, so anyone could also write one that no key opens to make a good key look bad. The rule is:
+
+- The messages of whoever gave the secret don't count: they could be sealed with the same made-up secret. When someone offers another secret than the one held, theirs don't count against the held one either.
+- A secret that opens one of the messages that count is **right**.
+- One that opens none of them is **wrong** if they include one by the person who made the epoch, or are by two people or more. The maker of an epoch made its key, and could spoil it for everyone in other ways.
+- Anything else shows nothing: nobody else wrote, or only one person who didn't make the epoch. A message in a version the server doesn't know, or a damaged one, never counts.
+
+A wrong secret is refused, or dropped if it was held, and another app is asked. A held secret gives way to another only if it is wrong itself, or if the other is right and it isn't. So while nobody else has written, the first wrap stays, and when someone gives a different secret, the audit log records it. It records who gave each key that was stored, too.
+
+What this leaves:
+
+- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. The server only asks for another key once it dropped the one it held.
+- The maker of an epoch alone, or two accounts together, can have a good key dropped or refused by writing what it doesn't open, as long as nobody has written what it does open. Two accounts together can also put one of their own in its place.
+- Someone who is the only one to have written in the channel can give any key.
+
+**Rotation.** People's apps make a new epoch when they write under one older than 24 hours, but where only webhooks post, nobody writes. So when a webhook posts and the channel's newest epoch is over 24 hours old, the server asks for a new one (`e2ee.rekey`), at most once an hour for a channel. The epoch owed when the last webhook leaves a channel is remembered through a restart until it is made.
+
+The server seals with the newest epoch the device holds. While a newer one is on its way that is an older one, so someone who lost access since, and still has the older key, could open what webhooks post until the newer key arrives, if they also got hold of the ciphertext. The server does not send it to them.
+
+### Sealed
+
+```json
+"sealed": { "v": 3, "epoch": 4, "device": "webhook deviceId", "iv": "b64(12)", "ct": "b64" }
+```
+
+This is the archive layer alone: there is no `generation` and no `mls`, because the server is in no MLS group. `ct` = AES-256-GCM(`key(text)` of that channel and epoch, iv = random 12, plaintext, aad = `bytes(JSON.stringify(["invid-webhook-v1", channelId, epoch, authorId, device]))`), with the 16-byte tag at its end. `authorId` is the webhook's id, the message's `author.id`, and like `epoch` it is a number. `ct` is at most 12,288 bytes, tag included, so the plaintext is at most 12,272 bytes of UTF-8.
+
+The plaintext is compact JSON, its fields in this order:
+
+```json
+{ "v": 3, "uid": "b64(16)", "body": "text", "sentAt": 1765500000000,
+  "webhook": { "name": "CI", "avatar": "picture id" },
+  "embeds": [{ "title": "Build passed", "color": 3066993 }],
+  "pictures": [{ "id": "picture id", "key": "b64(32)", "iv": "b64(12)", "type": "image/png", "size": 5120 }],
+  "sig": "b64(64)" }
+```
+
+- `body` is Discord's `content`, and may be empty when there are embeds.
+- `webhook.name` is the name this one message goes under (Discord's `username`), or null for the webhook's own, which is `author.username`. `webhook.avatar` is the `id` of one of `pictures`, or null.
+- `embeds` are Discord's embed objects, `[]` for none. Numbers in them are whole and from -(2^53 - 1) to 2^53 - 1, member names are one or more of `A-Z a-z 0-9 _` and never digits alone (JavaScript would order those by value), and they nest at most 8 deep, counting `embeds` itself as 0. Nothing else is sealed. From a post the server keeps only the members Discord documents and the app shows (docs/protocol.md, Posting to a webhook).
+- `pictures` are those the server fetched for this message, `[]` for none (see Pictures below). Each is stored encrypted like an attachment, with AES-256-GCM over the whole file under its own `key` and `iv`; `size` is its size before that. Inside an embed a picture is named by its `id`: `picture` beside `url` in `image` and `thumbnail`, and `icon_picture` beside `icon_url` in `author` and `footer`. Apps never load a `url` or `icon_url` themselves; a picture without an `id` here is not shown. The server signs no message whose `webhook.avatar`, `picture` or `icon_picture` names a picture that is not in `pictures`; null is none. `size` is below 2^53.
+
+`sig` = Ed25519(webhook device, `bytes("invid-webhook-sig-v1\0" + channelId + "\0" + epoch + "\0" + authorId + "\0" + uid + "\0") ‖ SHA-256(bytes(fields)))`, where `fields` is the compact JSON of
+
+`[3, body, sentAt, [webhook.name, webhook.avatar], embeds, [[id, key, iv, type, size], ...]]`
+
+with one inner array for each picture, in order. `embeds` is written here, and in the plaintext, with the members of every object sorted by name; arrays keep their order. To check a signature, sort the members again: don't rely on the order a parser gives. Text is escaped as `JSON.stringify` does: `"`, `\` and U+0000 to U+001F only (`\b \f \n \r \t` where there is one, else `\u00xx` in lower case).
+
+### Pictures
+
+A post names pictures by address (`avatar_url`, and those in embeds). Apps never load them, because that would show each reader's network address, and when they read, to whoever chose the picture. The server fetches them instead, once, before it seals the message. **The picture's host sees the server's address and that it asked, and nothing of the readers.** Like the rest of the post the picture reaches the server in the clear, and the server keeps up to 32 MB of recent ones in memory and uses each for up to an hour (none once the operator turns pictures off), so that an avatar that comes with every post is fetched once.
+
+Each is encrypted for each message anew, exactly as an app encrypts an attachment: a fresh random 256-bit key and 12-byte IV, AES-256-GCM over the whole file, no additional data, the tag at the end. The ciphertext is stored as an attachment of the channel and fetched with `GET /api/attachments/{id}`; it is `size` + 16 bytes. The key is only in the sealed message. The `type` is what the picture's first bytes prove, one of `image/png`, `image/jpeg`, `image/gif` and `image/webp`, whatever its host called it. The server does not decode the picture: apps must hold what they decode to a size of their own.
+
+At most 6 different pictures are fetched for a message, of up to 2 MB each. One that can't be had, or whose key no longer fits in the 12,288 bytes, is left out of `pictures`, and nothing names it; its `url` or `icon_url` stays. The message record lists the ids outside the seal too, in its own `pictures` (docs/protocol.md). Apps go by the sealed list, which is signed, and show no picture that is only in the record.
+
+### What apps check
+
+An app shows a version 3 message as a webhook's only if all of this holds, and otherwise as one it can't verify:
+
+1. The message's `author.kind` is `webhook`.
+2. `sealed.device` is the pinned webhook device of this server.
+3. `ct` opens with the epoch's key and the AAD above, and `v` in the plaintext is 3.
+4. `sig` verifies with the webhook device's Ed25519 key.
+5. Its `uid` was not already seen under a different message id, as for every message. A version 3 message is never edited, so an edit of one is not accepted.
+6. When it arrives live (a `message` event), its channel is one the server lists as having a webhook. The two come on different streams in no fixed order, so look again when the next `webhooks` arrives. A message read from history needs no listing: its webhook may have been deleted since.
+
+The other way round, a message of version 1 or 2, or one with no `kind`, is never taken as a webhook's, and the webhook device never signs one. What the signature says is that the server posted it, not who sent it to the server: whoever has the webhook's token can. A webhook message never notifies as a mention, whatever its text says.
 
 ## Attachments and channel files
 
@@ -177,6 +270,7 @@ Turning it off deletes the history device's keys and its wraps. Shares it alread
 | `e2ee.commit` `share: true` | unsigned flag on a share | Marks a commit that adds wraps to an existing epoch. Without it, a commit for an existing epoch is a new epoch that lost a race: the server stores and delivers none of it |
 | `e2ee.commit` reply | `created`, `stored` | `created` is false when another device made that epoch first; the sender then drops its secret and waits for the other commit, which it receives as an `e2ee.commit` event |
 | `e2ee.rekey` event | `scope`, `channelId`, `epoch`, `devices` | Asks this device to commit epoch `epoch` for `devices` (text rekeys include the history device when there is one, and leave out people kicked and not yet back) |
+| `webhooks` event | `device: bundle \| null`, `channels: [id]`, `integrationsPort` | The server's webhook device, once there is one, and the channels you can view that have a webhook. Sent before `device.register` is answered and whenever any of the three changes for you |
 | `hello.history`, `history` event | `history: bundle \| null` | The server's history device, when the operator has turned it on |
 | `text.send`, `text.edit` | `sealed` instead of `body`, `mentions?` | `body` must be absent or empty. `mentions` is the plaintext's v2 `mentions`, as metadata |
 | `POST /api/attachments` | `kind` query parameter | Body is ciphertext |
