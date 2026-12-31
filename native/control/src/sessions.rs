@@ -3531,14 +3531,9 @@ impl Sessions {
             struct Peek<'a> {
                 pass: std::borrow::Cow<'a, str>,
             }
-            let known =
-                serde_json::from_slice::<Peek>(body).is_ok_and(|peek| keys.knows(&peek.pass));
-            if source.due(known)
-                && let Some(newer) = source.load().await
-            {
-                keys = Arc::new(newer);
-                *self.security.keys.write().expect("keys") = keys.clone();
-            }
+            let peek = serde_json::from_slice::<Peek>(body).ok();
+            let known = |keys: &Keys| peek.as_ref().is_some_and(|peek| keys.knows(&peek.pass));
+            keys = source.renew(&self.security.keys, known).await;
         }
         let invites = |token: String,
                        user: u64|

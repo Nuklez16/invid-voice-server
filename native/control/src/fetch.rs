@@ -13,7 +13,7 @@ use rustls::{
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -248,20 +248,59 @@ impl Source {
 
     /// Whether to load now: the keys are an hour old, or `known` is false
     /// for the key a pass names, and loading was not just tried.
-    pub fn due(&self, known: bool) -> bool {
+    fn due(&self, known: bool) -> bool {
         let (tried, fetched) = *self.times.lock().expect("key times");
         let stale = fetched.is_none_or(|at| at.elapsed() > KEYS_MAX_AGE);
         (stale || !known) && tried.is_none_or(|at| at.elapsed() > KEYS_RETRY)
     }
 
-    /// The current keys from the source, or None (logged) to keep the ones held.
-    pub async fn load(&self) -> Option<Keys> {
+    /// The keys to check a pass with: the ones `held`, loaded anew first if
+    /// that is due. `known` says whether some keys have the one it was signed
+    /// with. If not, and they are being loaded for someone else, it waits for
+    /// those: after a restart many sign in at once.
+    pub async fn renew(
+        &self,
+        held: &RwLock<Arc<Keys>>,
+        known: impl Fn(&Keys) -> bool,
+    ) -> Arc<Keys> {
+        let now = || held.read().expect("keys").clone();
+        let keys = now();
+        let known_now = known(&keys);
+        if !self.due(known_now) && (known_now || self.loading.try_lock().is_ok()) {
+            // What was being loaded until just now is held by now.
+            return now();
+        }
         let _one = self.loading.lock().await;
+        let keys = now();
+        if !self.due(known(&keys)) {
+            return keys;
+        }
+        let Some(newer) = self.load().await else {
+            return keys;
+        };
+        let newer = Arc::new(newer);
+        *held.write().expect("keys") = newer.clone();
+        newer
+    }
+
+    /// The current keys from the source, or None (logged) to keep the ones held.
+    async fn load(&self) -> Option<Keys> {
+        /// Whoever they are loaded for may hang up: then it was not tried.
+        struct Trying<'a>(&'a Source, bool);
+        impl Drop for Trying<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.times.lock().expect("key times").0 = None;
+                }
+            }
+        }
         self.times.lock().expect("key times").0 = Some(Instant::now());
+        let mut trying = Trying(self, false);
         let document = match self.remote() {
             true => get(&self.origin, 256 * 1024).await,
             false => tokio::fs::read(&self.origin).await.map_err(Into::into),
         };
+        trying.1 = true;
         let keys = document.and_then(|data| match Keys::from_jwks(&data) {
             Ok(keys) => Ok((keys, data)),
             Err(_) => Err("no usable keys".into()),
@@ -303,6 +342,51 @@ mod tests {
             r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"{kid}","x":"{}"}}]}}"#,
             "A".repeat(43)
         )
+    }
+
+    #[tokio::test]
+    async fn everyone_with_a_key_not_held_waits_for_the_one_load() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys.json", listener.local_addr().unwrap());
+        let source = Source::new(Some(url));
+        let held = RwLock::new(Arc::new(Keys::from_jwks(jwks("k1").as_bytes()).unwrap()));
+        let knows = |kid: &'static str| move |keys: &Keys| keys.knows(&naming(kid));
+        // The first hangs up halfway, which counts for nothing.
+        tokio::select! {
+            _ = source.renew(&held, knows("k2")) => panic!("nobody answered"),
+            _ = listener.accept() => {}
+        }
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Someone whose key is held waits for nobody.
+            let keys = source.renew(&held, knows("k1")).await;
+            assert!(keys.knows(&naming("k1")) && !keys.knows(&naming("k2")));
+            let late = async {
+                let keys = source.renew(&held, knows("k2")).await;
+                assert!(keys.knows(&naming("k2")));
+            };
+            let answer = async {
+                tokio::task::yield_now().await;
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    asked.push(stream.read_u8().await.unwrap());
+                }
+                let body = jwks("k2");
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream.write_all((head + &body).as_bytes()).await.unwrap();
+            };
+            tokio::join!(late, answer);
+        };
+        let one = || source.renew(&held, knows("k2"));
+        let (a, b, c, ()) = tokio::join!(one(), one(), one(), serve);
+        for keys in [a, b, c] {
+            assert!(keys.knows(&naming("k2")));
+        }
+        // A key nobody has is not looked for again at once.
+        let keys = source.renew(&held, knows("k3")).await;
+        assert!(keys.knows(&naming("k2")) && !keys.knows(&naming("k3")));
+        let more = tokio::time::timeout(Duration::from_millis(50), listener.accept());
+        assert!(more.await.is_err());
     }
 
     #[tokio::test]
