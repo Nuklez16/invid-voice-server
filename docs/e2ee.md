@@ -141,7 +141,20 @@ The `webhooks` event brings its bundle and the ids of the channels that have a w
 
 **One key a channel.** The server seals with the newest epoch only, so when a wrap for a newer one is stored it deletes the older ones it held for that channel.
 
-**Wrong keys.** Whoever answers first could wrap a made-up secret, and then nobody else could read what webhooks post. The server tries a secret on what people other than its sender wrote under that epoch, if anyone did: a wrap whose secret opens none of it is refused, or dropped if it was already held, and another app is asked. The sender's own messages don't count, as they could be sealed with the same made-up secret. While nobody else has written, the first wrap stays; when someone else then gives another secret, the audit log records it. It records who gave each key that was stored, too. This does not stop two accounts working together, or someone who is the only one to have written in the channel.
+**Wrong keys.** Whoever answers first could wrap a made-up secret, and then nobody else could read what webhooks post. So the server tries a secret on what people wrote under that epoch: the newest two messages of each person among the channel's newest 500. But it stores messages without being able to tell whether they open, so anyone could also write one that no key opens to make a good key look bad. The rule is:
+
+- The messages of whoever gave the secret don't count: they could be sealed with the same made-up secret. When someone offers another secret than the one held, theirs don't count against the held one either.
+- A secret that opens one of the messages that count is **right**.
+- One that opens none of them is **wrong** if they include one by the person who made the epoch, or are by two people or more. The maker of an epoch made its key, and could spoil it for everyone in other ways.
+- Anything else shows nothing: nobody else wrote, or only one person who didn't make the epoch. A message in a version the server doesn't know, or a damaged one, never counts.
+
+A wrong secret is refused, or dropped if it was held, and another app is asked. A held secret gives way to another only if it is wrong itself, or if the other is right and it isn't. So while nobody else has written, the first wrap stays, and when someone gives a different secret, the audit log records it. It records who gave each key that was stored, too.
+
+What this leaves:
+
+- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. The server only asks for another key once it dropped the one it held.
+- The maker of an epoch alone, or two accounts together, can have a good key dropped or refused by writing what it doesn't open, as long as nobody has written what it does open. Two accounts together can also put one of their own in its place.
+- Someone who is the only one to have written in the channel can give any key.
 
 **Rotation.** People's apps make a new epoch when they write under one older than 24 hours, but where only webhooks post, nobody writes. So when a webhook posts and the channel's newest epoch is over 24 hours old, the server asks for a new one (`e2ee.rekey`), at most once an hour for a channel. The epoch owed when the last webhook leaves a channel is remembered through a restart until it is made.
 

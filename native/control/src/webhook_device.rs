@@ -299,11 +299,12 @@ fn rotate(tx: &Transaction<'_>, channel: &str, at: i64, out: &mut Applied) -> Re
 /// What messages people wrote under an epoch say of a secret given for it.
 #[derive(Clone, Copy, PartialEq)]
 enum Verdict {
-    /// It opens something written by someone other than whoever gave it.
+    /// It opens something that someone wrote who has no part in this.
     Right,
-    /// It opens nothing that others wrote.
+    /// It opens nothing that others wrote, and those are the maker of the
+    /// epoch or two people at least.
     Wrong,
-    /// Nobody else wrote anything.
+    /// Nobody else wrote anything, or one person did who may be making it up.
     Unknown,
 }
 
@@ -332,6 +333,19 @@ fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, 
         .collect())
 }
 
+/// Who made an epoch, and so its key. None once that device is removed.
+fn maker(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Option<i64>, Refused> {
+    tx.prepare_cached(
+        "SELECT d.user_id FROM text_epochs e JOIN devices d ON d.device_id=e.sender
+        WHERE e.channel_id=?1 AND e.epoch=?2",
+    )
+    .and_then(|mut s| {
+        s.query_row(params![channel, epoch as i64], |r| r.get(0))
+            .optional()
+    })
+    .map_err(failed)
+}
+
 /// What a person's message is bound to, by the version it was sealed in, as
 /// apps do (docs/e2ee.md, "Messages", and docs/native-communications.md, "Text
 /// and history"). None for a version this server doesn't know.
@@ -353,19 +367,24 @@ fn bound(sealed: &Value, channel: &str, epoch: u64, author: i64) -> Option<Vec<u
     }
 }
 
-/// Tries a secret from `giver` on what others wrote. Their own messages prove
-/// nothing: they could be sealed with the same made-up secret. Nor does one
-/// that this server can't tell how to open.
+/// Tries a secret on what people wrote. The messages of those in `besides` are
+/// left out: whoever gave it could have sealed theirs with the same made-up
+/// secret, and whoever offers another could have sealed theirs with that one.
+/// The server passes on what it can't open, so anyone can write a message that
+/// no key opens. One person's therefore don't show that a key is wrong, unless
+/// that is the `maker` of the epoch, who could spoil it for everyone anyway.
+/// One that this server can't tell how to open shows nothing.
 fn judge(
     written: &[(i64, Value)],
     channel: &str,
     epoch: u64,
     secret: &[u8; 32],
-    giver: Option<i64>,
+    besides: &[Option<i64>],
+    maker: Option<i64>,
 ) -> Verdict {
-    let mut verdict = Verdict::Unknown;
+    let mut closed = HashSet::new();
     for (author, sealed) in written {
-        if Some(*author) == giver {
+        if besides.contains(&Some(*author)) {
             continue;
         }
         let Some(aad) = bound(sealed, channel, epoch, *author) else {
@@ -384,9 +403,12 @@ fn judge(
         if opens().is_some() {
             return Verdict::Right;
         }
-        verdict = Verdict::Wrong;
+        closed.insert(*author);
     }
-    verdict
+    match closed.len() >= 2 || maker.is_some_and(|maker| closed.contains(&maker)) {
+        true => Verdict::Wrong,
+        false => Verdict::Unknown,
+    }
 }
 
 /// A key the device holds, and who gave it.
@@ -460,9 +482,10 @@ fn recheck(tx: &Transaction<'_>, keys: &Keys, channel: &str) -> Result<(), Refus
     if written.is_empty() {
         return Ok(());
     }
+    let maker = maker(tx, channel, epoch)?;
     let secret = held.secret(keys, channel, epoch);
     let verdict = secret.map_or(Verdict::Wrong, |secret| {
-        judge(&written, channel, epoch, &secret, held.giver)
+        judge(&written, channel, epoch, &secret, &[held.giver], maker)
     });
     if verdict == Verdict::Wrong {
         drop_held(tx, keys, channel, epoch)?;
@@ -530,7 +553,8 @@ pub(super) fn takes(
         return Ok(false);
     }
     let written = written(tx, channel, epoch)?;
-    let verdict = judge(&written, channel, epoch, &secret, Some(giver));
+    let maker = maker(tx, channel, epoch)?;
+    let verdict = judge(&written, channel, epoch, &secret, &[Some(giver)], maker);
     if verdict == Verdict::Wrong {
         note(
             tx,
@@ -541,7 +565,8 @@ pub(super) fn takes(
         return Ok(false);
     }
     if let (Some(held), Some(before)) = (&held, &before) {
-        let first = judge(&written, channel, epoch, before, held.giver);
+        let besides = [held.giver, Some(giver)];
+        let first = judge(&written, channel, epoch, before, &besides, maker);
         if first == Verdict::Right || (first == Verdict::Unknown && verdict == Verdict::Unknown) {
             note(
                 tx,
@@ -972,14 +997,17 @@ mod tests {
         let (ana, ben, cy) = (device(&db, 1), device(&db, 2), device(&db, 3));
         let now = |who: &Keys, secret| by_person(who, "c", 4, secret);
         let before = |who: &Keys, secret| by_person_before(who, "c", 4, secret);
-        let judged = |written: &[(i64, Value)]| judge(written, "c", 4, &SECRET, Some(1));
+        let judged =
+            |written: &[(i64, Value)]| judge(written, "c", 4, &SECRET, &[Some(1)], Some(2));
         let mut newer = now(&ben, &SECRET);
         newer["v"] = 9.into();
         // The same record by another version's rules opens nothing.
         let mut taken = now(&ben, &SECRET);
         taken["generation"] = "another".into();
+        // Ana gave the key, and ben made the epoch.
         for (written, wanted) in [
             (vec![], Verdict::Unknown),
+            (vec![(3, now(&cy, &WRONG))], Verdict::Unknown),
             (vec![(1, now(&ana, &SECRET))], Verdict::Unknown),
             (
                 vec![(1, now(&ana, &SECRET)), (2, now(&ben, &SECRET))],
@@ -1001,7 +1029,7 @@ mod tests {
             (vec![(2, taken)], Verdict::Wrong),
             // One from a later app says nothing either way.
             (vec![(2, newer.clone())], Verdict::Unknown),
-            (vec![(2, newer), (3, now(&cy, &WRONG))], Verdict::Wrong),
+            (vec![(2, newer), (3, now(&cy, &WRONG))], Verdict::Unknown),
         ] {
             assert!(judged(&written) == wanted, "{written:?}");
         }
@@ -1584,6 +1612,63 @@ mod tests {
 
     fn look(db: &mut Connection) {
         act(db, 0, &[], json!({"op":"webhook.keys"})).unwrap();
+    }
+
+    #[test]
+    fn one_member_cant_put_a_key_of_their_own_in_a_good_ones_place() {
+        // Whether whoever gave the good key made the epoch or not.
+        for giver in [0, 2] {
+            let (dir, mut db, lobby, who) = lobby_with_a_webhook();
+            assert!(give(&mut db, &who[giver], &lobby, &SECRET));
+            writes(&db, &who[1], &lobby, 1, &WRONG);
+            assert!(!give(&mut db, &who[1], &lobby, &WRONG));
+            writes(&db, &who[1], &lobby, 1, &WRONG);
+            assert!(!give(&mut db, &who[1], &lobby, &WRONG));
+            assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_member_cant_have_a_good_key_dropped_or_refused() {
+        let (dir, mut db, lobby, who) = lobby_with_a_webhook();
+        assert!(give(&mut db, &who[2], &lobby, &SECRET));
+        for _ in 0..3 {
+            writes(&db, &who[1], &lobby, 1, &WRONG);
+            look(&mut db);
+            assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        }
+        // Nor kept out, when what is held is lost.
+        let hook = ours(&mut db).device;
+        db.execute("DELETE FROM epoch_wraps WHERE device_id=?1", [hook])
+            .unwrap();
+        assert!(give(&mut db, &who[2], &lobby, &SECRET));
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_made_up_key_goes_when_its_epochs_maker_or_two_others_wrote() {
+        // Whoever made the epoch knows its key: ana's own message is enough.
+        // Of the others it takes two, or one whose message a better key opens.
+        for (writers, dropped) in [(&[0][..], true), (&[2], false), (&[2, 3], true)] {
+            let (dir, mut db, lobby, who) = lobby_with_a_webhook();
+            assert!(give(&mut db, &who[1], &lobby, &WRONG));
+            writes(&db, &who[1], &lobby, 1, &WRONG);
+            for writer in writers {
+                writes(&db, &who[*writer], &lobby, 1, &SECRET);
+            }
+            look(&mut db);
+            let left = (!dropped).then_some((1, WRONG));
+            assert_eq!(holds(&mut db, &lobby), left, "{writers:?}");
+            assert!(give(&mut db, &who[0], &lobby, &SECRET), "{writers:?}");
+            assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+            assert!(!give(&mut db, &who[1], &lobby, &WRONG));
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
