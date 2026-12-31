@@ -70,7 +70,10 @@ for (const table of ['channels', 'members', 'roles', 'member_roles', 'channel_ov
   // From 1.7.0 the server records a leave at startup for whoever was still
   // connected when it stopped. Member 92 may gain that time and nothing else;
   // member 91, who left before, has to stay exactly as stored.
-  if (table === 'members') rows = rows.map(row => {
+  // Schema step 18 (1.13.0) adds `kind`, which says a person from a webhook.
+  // Everyone stored before it has to be a person; nothing else may change.
+  if (table === 'members') rows = rows.map(({ kind, ...row }) => {
+    if (kind !== undefined && kind !== 'user') throw Error('A stored member became something other than a person');
     if (row.id !== 92 || row.left_at === null) return row;
     if (row.left_at < row.last_seen) throw Error('A leave was recorded before the last connection');
     return { ...row, left_at: null };
