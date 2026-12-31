@@ -90,7 +90,7 @@ pub(super) struct Info {
 
 // Use the same snapshot for integrity checks and settings. Do not fetch
 // the password hash into the HTTP process's response state.
-fn snapshot(
+pub(super) fn snapshot(
     path: &Path,
     keys: Option<Keys>,
 ) -> Result<(Info, Option<Security>), Box<dyn std::error::Error>> {

@@ -415,6 +415,8 @@ pub(super) struct Sessions {
     enabled: AtomicBool,
     /// The port posts to webhooks are taken on, and how that is going.
     pub(super) integrations: crate::integrations::Door,
+    /// Set while what another program wrote may not have been read yet.
+    owed: AtomicBool,
     /// Set when an app that can give the webhook device its keys connected.
     webhooks_owed: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
@@ -524,6 +526,7 @@ impl Sessions {
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             integrations: Default::default(),
+            owed: AtomicBool::new(false),
             webhooks_owed: AtomicBool::new(false),
             security,
             relay,
@@ -532,12 +535,15 @@ impl Sessions {
 
     /// Another program changed the database (a setting, a privilege key, a
     /// ban): what each session may do is read again, and what changed is sent.
-    /// False when it could not be read, and is owed again.
-    async fn resync(&self) -> bool {
+    /// When it can't be read, or whoever asked for it hangs up halfway, it is
+    /// owed, and `monitor` reads it.
+    async fn resync(&self) {
         let _one = self.naming.lock().await;
+        // Before the change is adopted, after which nothing else shows it.
+        self.owed.store(true, Ordering::Release);
         self.security.database.adopt().await;
         let Ok(now) = self.internal(None, json!({"op":"resync"})).await else {
-            return false;
+            return;
         };
         let bans: HashSet<u64> = (now["bans"].as_array().into_iter().flatten())
             .filter_map(Value::as_u64)
@@ -579,7 +585,7 @@ impl Sessions {
             server["nameColour"] = now["nameColour"].clone();
             set_address(server, &now["address"], self.port);
         });
-        true
+        self.owed.store(false, Ordering::Release);
     }
 
     /// Changes what apps are told of the server, tells everyone connected if
@@ -3016,8 +3022,6 @@ impl Sessions {
     pub(super) async fn monitor(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // A change seen but not yet read (a write landed in between).
-        let mut owed = false;
         let mut polls_checked = Instant::now();
         let mut afk_checked = Instant::now();
         let mut statuses_checked = Instant::now();
@@ -3035,10 +3039,13 @@ impl Sessions {
                 statuses_checked = Instant::now();
                 self.expire_statuses();
             }
+            // A change seen but not yet read: a write landed in between, or
+            // the database was busy.
+            let owed = self.security.adopt && self.owed.load(Ordering::Acquire);
             let check = self.security.database.check_policy();
             match tokio::time::timeout(Duration::from_secs(5), check).await {
                 Ok(true) if !owed => {}
-                Ok(_) if self.security.adopt => owed = !self.resync().await,
+                Ok(_) if self.security.adopt => self.resync().await,
                 _ => {
                     self.invalidate();
                     break;
@@ -4093,6 +4100,47 @@ mod tests {
         assert_eq!(server["address"], json!({"host":"203.0.113.7","port":9000}));
         set_address(&mut server, &Value::Null, 9987);
         assert_eq!(server, json!({"name":"The Den"}));
+    }
+
+    #[tokio::test]
+    async fn a_change_whose_reading_broke_off_is_read_later() {
+        let (dir, db) = crate::admin::tests::server();
+        let (info, security) = super::super::discovery::snapshot(
+            &dir.join("voice.db"),
+            Some(crate::pass::Keys::none()),
+        )
+        .unwrap();
+        let mut security = security.unwrap();
+        security.adopt = true;
+        let (cert, key) = crate::certificate::make_self_signed(&[]).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let (relay, _events) = Relay::bind(invid_relay::Setup { bind, cert, key }).unwrap();
+        let sessions = Sessions::new(security, &info, Arc::new(relay));
+        let mut port = sessions.integrations.subscribe();
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES ('integrationsPort','9443')",
+            [],
+        )
+        .unwrap();
+        // Whoever made the server read it hangs up once it is adopted, and
+        // from then on the database looks unchanged.
+        {
+            let mut read = std::pin::pin!(sessions.resync());
+            let begun = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(read.as_mut().poll(cx).is_ready())
+            });
+            assert!(!begun.await);
+        }
+        assert!(sessions.security.database.check_policy().await);
+        assert_eq!(*port.borrow(), 0);
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = sessions.monitor() => panic!("the sessions ended"),
+                moved = port.wait_for(|port| *port == 9443) => { moved.unwrap(); }
+            }
+        });
+        read.await.expect("the port as it was set");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
