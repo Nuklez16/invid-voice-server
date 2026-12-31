@@ -26,8 +26,9 @@ pub(super) struct Need {
     pub device: String,
     /// The holder's device and the epochs it holds.
     pub tells: Vec<(String, Vec<u64>)>,
-    /// Asked even if the same device was asked for a moment ago.
-    pub fresh: bool,
+    /// For the webhook device: only apps that know of it are asked, and one
+    /// at a time (webhook_device.rs, `Asking`).
+    pub webhook: bool,
 }
 
 pub(super) fn handles(op: &str) -> bool {
@@ -511,7 +512,7 @@ fn missing(tx: &Transaction<'_>, channel: &str, device: &str) -> Result<Vec<u64>
 
 /// Connected holders of the epochs `device` lacks, who can still see the
 /// channel; `except` is the device asking.
-pub(super) fn ask(
+fn ask(
     tx: &Transaction<'_>,
     viewers: &mut Viewers,
     request: &Request,
@@ -549,7 +550,7 @@ pub(super) fn ask(
         channel: channel.to_owned(),
         device: device.to_owned(),
         tells,
-        fresh: false,
+        webhook: false,
     }))
 }
 
@@ -703,7 +704,6 @@ pub(super) fn apply(
                 &mut viewers,
                 request,
                 &channel,
-                false,
             )?);
             let rows = tx
                 .prepare_cached("SELECT epoch,sender,created_at,pairs,sig,wrap FROM epoch_wraps WHERE channel_id=?1 AND device_id=?2 ORDER BY epoch")
@@ -779,6 +779,7 @@ pub(super) fn apply(
                         params![channel, commit.epoch as i64, commit.sender, crate::admin::now(), header.to_string()],
                     )
                     .map_err(failed)?;
+                    crate::webhook_device::remade(tx, &channel)?;
                     out.created = Some((channel.clone(), commit.epoch));
                 }
                 // A commit may still be wrapped for someone kicked: their
@@ -792,7 +793,7 @@ pub(super) fn apply(
                         continue;
                     }
                     let ours = webhook.as_deref() == Some(device);
-                    if ours && !crate::webhook_device::takes(tx, &commit, wrap)? {
+                    if ours && !crate::webhook_device::takes(tx, request, &commit, wrap)? {
                         continue;
                     }
                     let added = tx
@@ -815,15 +816,14 @@ pub(super) fn apply(
                         ));
                     }
                 }
-                // Made by an app that left the webhook device out: ask at once
-                // for what it lacks, or posts would stay on the older key.
+                // Made by an app that left the webhook device out: ask for
+                // what it lacks, or posts would stay on the older key.
                 if create {
                     out.needs.extend(crate::webhook_device::need(
                         tx,
                         &mut viewers,
                         request,
                         &channel,
-                        true,
                     )?);
                 }
             }

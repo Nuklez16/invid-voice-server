@@ -150,7 +150,7 @@ fn outside(place: &Place<'_>, device: &str) -> Vec<u8> {
 }
 
 /// The channel's text key for an epoch, from its secret.
-fn text_key(place: &Place<'_>, secret: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
+pub(super) fn text_key(place: &Place<'_>, secret: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
     let info = format!("invid-e2ee-v1 text\0{}\0{}", place.channel, place.epoch);
     hkdf384(secret, info.as_bytes())
 }

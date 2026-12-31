@@ -21,5 +21,10 @@
     ["created_at","INTEGER",1,0],
     ["last_used","INTEGER",0,0],
     ["deleted_at","INTEGER",0,0]
+  ],
+  "text_rekeys": [
+    ["channel_id","TEXT",1,1],
+    ["owed","INTEGER",1,0],
+    ["asked_at","INTEGER",1,0]
   ]
 }

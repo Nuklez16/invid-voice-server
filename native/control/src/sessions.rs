@@ -94,6 +94,10 @@ struct Entry {
     /// The channel it is a priority speaker in.
     priority: Option<String>,
     whispers: crate::whisper::Whispers,
+    /// Whether it ever declared that it knows of webhooks.
+    declared: bool,
+    /// A webhook changed while it signed in, so what it was told may be old.
+    outdated: bool,
 }
 
 impl Entry {
@@ -291,8 +295,6 @@ const WRONG_WINDOW: Duration = Duration::from_secs(60);
 /// How long a device has to answer a request for a text epoch, and how
 /// often holders are asked to share one.
 const TEXT_ASK: Duration = Duration::from_secs(30);
-/// The least time between looking for apps to give the webhook device its keys.
-const WEBHOOK_ASK: Duration = Duration::from_secs(3);
 
 /// Who is watching one person's screen share.
 struct Watch {
@@ -407,6 +409,8 @@ struct Voice {
     /// Channels owed a new text epoch, and which device was asked for it.
     rekeys: HashMap<String, Pending>,
     wanted: Wanted,
+    /// Who was asked for the webhook device's key of each channel.
+    hooks: HashMap<String, crate::webhook_device::Asking>,
     /// Set when who is connected changed while an epoch is owed.
     redispatch: bool,
     /// When holders were last asked to share a channel's epochs with a device.
@@ -461,7 +465,7 @@ pub(super) struct Sessions {
     invalid: AtomicBool,
     /// Off while the operator has stopped voice from the panel.
     enabled: AtomicBool,
-    /// Set when an app that can give the webhook device its keys connected.
+    /// Set when the webhook device's missing keys are to be looked at soon.
     webhooks_owed: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
     voice: Mutex<Voice>,
@@ -1961,6 +1965,43 @@ impl Sessions {
         }
     }
 
+    /// Asks one app that knows of webhooks for the webhook device's key of a
+    /// channel. The next one's turn comes from the monitor, if it is still
+    /// lacking then.
+    fn ask_for_webhook(
+        &self,
+        entries: &HashMap<String, Entry>,
+        voice: &mut Voice,
+        need: &crate::keys::Need,
+        now: Instant,
+        asks: &mut Vec<(String, Value)>,
+    ) {
+        let able: HashMap<&str, &String> = (entries.iter())
+            .filter(|(_, e)| e.member.is_some() && e.knows_webhooks())
+            .map(|(id, e)| (e.device.as_str(), id))
+            .collect();
+        let holders: Vec<&str> = (need.tells.iter())
+            .map(|(holder, _)| holder.as_str())
+            .filter(|holder| able.contains_key(holder))
+            .collect();
+        let Some(epoch) = (need.tells.first()).and_then(|(_, epochs)| epochs.first()) else {
+            return;
+        };
+        voice.hooks.retain(|_, asking| asking.recent(now));
+        let asking = voice.hooks.entry(need.channel.clone()).or_default();
+        let (next, soon) = asking.next(*epoch, &holders, now);
+        if soon {
+            self.webhooks_owed.store(true, Ordering::Release);
+        }
+        if let Some(session) = next.and_then(|device| able.get(device.as_str())) {
+            asks.push((
+                (*session).clone(),
+                json!({"event":"e2ee.need","channelId":need.channel,
+                "device":need.device,"epochs":[epoch]}),
+            ));
+        }
+    }
+
     /// Take up what a member may now do, and return the sidebar and identity
     /// records that differ from what this session was last sent.
     fn adopt(entry: &mut Entry, state: &crate::device::Snapshot) -> Vec<Value> {
@@ -2100,9 +2141,13 @@ impl Sessions {
             }
             let now = Instant::now();
             for need in &change.needs {
+                if need.webhook {
+                    self.ask_for_webhook(&entries, &mut voice, need, now, &mut asks);
+                    continue;
+                }
                 let key = format!("{}\0{}", need.channel, need.device);
                 let recent = |at: &Instant| now.saturating_duration_since(*at) < TEXT_ASK;
-                if !need.fresh && voice.needs.get(&key).is_some_and(recent) {
+                if voice.needs.get(&key).is_some_and(recent) {
                     continue;
                 }
                 voice.needs.retain(|_, at| recent(at));
@@ -2143,6 +2188,14 @@ impl Sessions {
                 .filter(|(_, e)| e.user == *to && e.member.is_some())
             {
                 out.push((id.clone(), record.clone()));
+            }
+        }
+        // Someone who was signing in when this was decided is not among those it
+        // was worked out for, and may have been told how it was before.
+        if change.webhooks {
+            for entry in entries.values_mut() {
+                let missed = entry.member.is_some() && !change.states.contains_key(&entry.user);
+                entry.outdated |= entry.saving || missed;
             }
         }
         for (id, entry) in entries.iter_mut().filter(|(_, e)| e.member.is_some()) {
@@ -2895,9 +2948,9 @@ impl Sessions {
             let entry = entries.get_mut(id).expect("current session");
             let red = caps.iter().any(|c| c == "voice.red");
             if entry.caps != caps {
-                let before = entry.knows_webhooks();
                 entry.caps = caps;
-                if !before && entry.knows_webhooks() {
+                // Once a connection: declaring it again and again buys nothing.
+                if entry.knows_webhooks() && !std::mem::replace(&mut entry.declared, true) {
                     self.webhooks_owed.store(true, Ordering::Release);
                 }
                 self.changed.notify_one();
@@ -3054,6 +3107,9 @@ impl Sessions {
         let mut afk_checked = Instant::now();
         let mut statuses_checked = Instant::now();
         let mut webhooks_checked = Instant::now();
+        // Where the last look at the webhooks' channels ended.
+        let mut webhooks_after = Value::Null;
+        let mut restored = false;
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
@@ -3095,13 +3151,29 @@ impl Sessions {
             // The webhook device still lacks a key if nobody answered, or
             // nobody who could was connected: now someone may be.
             let since = webhooks_checked.elapsed();
-            if since >= TEXT_ASK
-                || (since >= WEBHOOK_ASK && self.webhooks_owed.load(Ordering::Acquire))
+            let soon = since >= crate::webhook_device::ASK;
+            if since >= crate::webhook_device::AGAIN
+                || (soon && self.webhooks_owed.load(Ordering::Acquire))
             {
                 webhooks_checked = Instant::now();
                 self.webhooks_owed.store(false, Ordering::Release);
-                let _ = self.internal(None, json!({"op":"webhook.keys"})).await;
+                let able = (self.entries.lock().expect("sessions").values())
+                    .any(|e| e.member.is_some() && e.knows_webhooks());
+                if able {
+                    let look = json!({"op":"webhook.keys","after":webhooks_after});
+                    let mut done = self.internal(None, look).await.unwrap_or_default();
+                    webhooks_after = done.remove("next").unwrap_or_default();
+                    if !webhooks_after.is_null() {
+                        self.webhooks_owed.store(true, Ordering::Release);
+                    }
+                }
             }
+            // Text epochs still owed when the server last stopped.
+            if !restored {
+                let owed = self.internal(None, json!({"op":"webhook.owed"})).await;
+                restored = owed.is_ok();
+            }
+            self.retell().await;
             // A device asked for a text epoch that stayed silent is passed over.
             let due = {
                 let mut voice = self.voice.lock().expect("voice");
@@ -3123,6 +3195,26 @@ impl Sessions {
         }
         // A stale service must continue refusing logins until restart.
         std::future::pending::<()>().await;
+    }
+
+    /// Reads again what those may see who signed in while a webhook changed,
+    /// and tells them what differs.
+    async fn retell(&self) {
+        let users: HashSet<u64> = (self.entries.lock().expect("sessions").values_mut())
+            .filter_map(|e| {
+                let owed = e.member.is_some() && std::mem::take(&mut e.outdated);
+                owed.then_some(e.user)
+            })
+            .collect();
+        if users.is_empty() {
+            return;
+        }
+        let told = self.internal(None, json!({"op":"webhook.tell","users":users}));
+        if told.await.is_err() {
+            for entry in self.entries.lock().expect("sessions").values_mut() {
+                entry.outdated |= users.contains(&entry.user);
+            }
+        }
     }
 
     /// Drops custom statuses whose time has passed, and announces it.
@@ -3516,6 +3608,8 @@ impl Sessions {
                     recording: None,
                     priority: None,
                     whispers: Default::default(),
+                    declared: false,
+                    outdated: false,
                 },
             );
             (session, sender, port, ticket, token)
