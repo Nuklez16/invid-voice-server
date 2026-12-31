@@ -114,7 +114,7 @@ curl -H "Content-Type: application/json" \
   "https://voice.example.org:9989/api/webhooks/4503599627370496/<token>"
 ```
 
-No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate, with an address that is in it, such as `https://localhost:9989` on the server itself (see **Certificate** above). The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. It can't be posted in a thread (`thread_id`). Files can't be sent, and pictures (`avatar_url`, and those in embeds) are not shown yet.
+No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate, with an address that is in it, such as `https://localhost:9989` on the server itself (see **Certificate** above). The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. It can't be posted in a thread (`thread_id`). Files can't be sent. Pictures are named by address (`avatar_url`, and those in embeds); see **Pictures** below.
 
 A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the message itself may be about 12 KB. Twenty different wrong webhook addresses from one network address in 10 minutes shut it out of the webhook port, but not out of signing in, for up to 10 minutes: its connections are closed without an answer. The same wrong one again doesn't count, so one program left with an old address does no harm. A network address can have 8 connections open at once, and more are closed in the same way.
 
@@ -132,6 +132,18 @@ When a post is refused the answer says why:
 | 503 | Try again after `Retry-After` seconds: the server is stopped or busy, no longer takes webhooks on this port, or doesn't have the channel's key yet. The key comes from an app of someone who can see the channel, so it needs one of them to connect with a version that knows webhooks. **Ready** in the panel's list says whether it has arrived |
 
 [protocol.md](protocol.md#posting-to-a-webhook) has every limit and code.
+
+### Pictures
+
+A post can name pictures by their address. **The server then makes HTTP and HTTPS requests to addresses that whoever has the webhook's address chooses**, so that your members' apps never have to: the picture's host sees the server's address, not theirs. It stores each picture encrypted, in `files/`, where it counts towards the storage limit and is deleted with its message.
+
+The server only asks on ports 80 and 443, follows no redirects, uses no proxy, and refuses anything that isn't on the public internet: private and local networks, loopback, cloud metadata services, reserved ranges, every network the machine itself is on, and its own domain and **Public address**. Set **Public address** (or a domain) if the server is behind a router, so that it knows that address as its own. If you use a NAT64 gateway with a prefix other than `64:ff9b::/96`, or have machines with public addresses on other networks that trust this server, block it from reaching them in your firewall, or turn pictures off.
+
+A picture that is refused, is over 2 MB, takes over 5 seconds or isn't a PNG, JPEG, GIF or WebP is left out, and the message is posted without it. The log says so once an hour for each webhook, with the reason of the first and never the address. [protocol.md](protocol.md#posting-to-a-webhook) has the other limits.
+
+To turn this off, clear **Show pictures in webhook messages** under **Settings**, **Webhooks**, or run `invid-voice set webhookPictures 0`. It takes effect within a second or so. Messages then come without pictures; those already stored stay.
+
+### The list
 
 **Settings**, **Webhooks** in the panel lists every webhook, with its channel, who made it and when it was last used, and can delete one. Deleting stops it at once and keeps its messages. **Logs** records who made, changed and deleted them, never their addresses.
 

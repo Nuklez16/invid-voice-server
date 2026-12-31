@@ -168,13 +168,21 @@ The plaintext is compact JSON, its fields in this order:
 - `body` is Discord's `content`, and may be empty when there are embeds.
 - `webhook.name` is the name this one message goes under (Discord's `username`), or null for the webhook's own, which is `author.username`. `webhook.avatar` is the `id` of one of `pictures`, or null.
 - `embeds` are Discord's embed objects, `[]` for none. Numbers in them are whole and from -(2^53 - 1) to 2^53 - 1, member names are one or more of `A-Z a-z 0-9 _` and never digits alone (JavaScript would order those by value), and they nest at most 8 deep, counting `embeds` itself as 0. Nothing else is sealed. From a post the server keeps only the members Discord documents and the app shows (docs/protocol.md, Posting to a webhook).
-- `pictures` are those the server fetched for this message, `[]` for none (this server fetches none yet). Each is stored encrypted like an attachment, with AES-256-GCM over the whole file under its own `key` and `iv`; `size` is its size before that. Inside an embed a picture is named by its `id`: `picture` beside `url` in `image` and `thumbnail`, and `icon_picture` beside `icon_url` in `author` and `footer`. Apps never load a `url` or `icon_url` themselves; a picture without an `id` here is not shown. The server signs no message whose `webhook.avatar`, `picture` or `icon_picture` names a picture that is not in `pictures`; null is none. `size` is below 2^53.
+- `pictures` are those the server fetched for this message, `[]` for none (see Pictures below). Each is stored encrypted like an attachment, with AES-256-GCM over the whole file under its own `key` and `iv`; `size` is its size before that. Inside an embed a picture is named by its `id`: `picture` beside `url` in `image` and `thumbnail`, and `icon_picture` beside `icon_url` in `author` and `footer`. Apps never load a `url` or `icon_url` themselves; a picture without an `id` here is not shown. The server signs no message whose `webhook.avatar`, `picture` or `icon_picture` names a picture that is not in `pictures`; null is none. `size` is below 2^53.
 
 `sig` = Ed25519(webhook device, `bytes("invid-webhook-sig-v1\0" + channelId + "\0" + epoch + "\0" + authorId + "\0" + uid + "\0") ‖ SHA-256(bytes(fields)))`, where `fields` is the compact JSON of
 
 `[3, body, sentAt, [webhook.name, webhook.avatar], embeds, [[id, key, iv, type, size], ...]]`
 
 with one inner array for each picture, in order. `embeds` is written here, and in the plaintext, with the members of every object sorted by name; arrays keep their order. To check a signature, sort the members again: don't rely on the order a parser gives. Text is escaped as `JSON.stringify` does: `"`, `\` and U+0000 to U+001F only (`\b \f \n \r \t` where there is one, else `\u00xx` in lower case).
+
+### Pictures
+
+A post names pictures by address (`avatar_url`, and those in embeds). Apps never load them, because that would show each reader's network address, and when they read, to whoever chose the picture. The server fetches them instead, once, before it seals the message. **The picture's host sees the server's address and that it asked, and nothing of the readers.** Like the rest of the post the picture reaches the server in the clear, and the server keeps up to 32 MB of recent ones in memory for up to an hour, so that an avatar that comes with every post is fetched once.
+
+Each is encrypted for each message anew, exactly as an app encrypts an attachment: a fresh random 256-bit key and 12-byte IV, AES-256-GCM over the whole file, no additional data, the tag at the end. The ciphertext is stored as an attachment of the channel and fetched with `GET /api/attachments/{id}`; it is `size` + 16 bytes. The key is only in the sealed message. The `type` is what the picture's first bytes prove, one of `image/png`, `image/jpeg`, `image/gif` and `image/webp`, whatever its host called it. The server does not decode the picture: apps must hold what they decode to a size of their own.
+
+At most 6 different pictures are fetched for a message, of up to 2 MB each. One that can't be had, or whose key no longer fits in the 12,288 bytes, is left out of `pictures`, and nothing names it; its `url` or `icon_url` stays. The message record lists the ids outside the seal too, in its own `pictures` (docs/protocol.md). Apps go by the sealed list, which is signed, and show no picture that is only in the record.
 
 ### What apps check
 
