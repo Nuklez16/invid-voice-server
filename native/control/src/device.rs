@@ -126,6 +126,24 @@ pub(super) struct Registered {
     pub visible: std::collections::HashSet<String>,
 }
 
+/// Why a device was not registered, when its app is to be told.
+#[derive(Debug)]
+struct Unregistered(Refused);
+
+impl std::fmt::Display for Unregistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.1)
+    }
+}
+impl std::error::Error for Unregistered {}
+
+fn unregistered(code: &'static str, message: &str) -> Box<dyn std::error::Error> {
+    Box::new(Unregistered((code, message.to_owned())))
+}
+
+/// What a registration came to; the reason is there when the app is told it.
+pub(super) type Saved = Result<Registered, Option<Refused>>;
+
 pub(super) struct Registration {
     pub user: u64,
     pub name: String,
@@ -154,7 +172,9 @@ impl Registration {
         db: &mut Connection,
         version: i64,
     ) -> Result<Registered, Box<dyn std::error::Error>> {
-        let (bundle, pin) = self.verified().ok_or("invalid device")?;
+        let (bundle, pin) = self.verified().ok_or_else(|| {
+            unregistered("invalid", "The device's keys or its proof are not valid.")
+        })?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // An external writer may have revoked access or changed server policy.
         // Refuse further grants until the staged service reloads the snapshot.
@@ -170,7 +190,10 @@ impl Registration {
         }
         // The server's own devices are in no list that this could replace.
         if crate::keys::is_own(&tx, &self.device)? {
-            return Err("the server's own device".into());
+            return Err(unregistered(
+                "forbidden",
+                "That device is the server's own.",
+            ));
         }
         let existing = tx
             .prepare_cached("SELECT user_id,bundle FROM devices WHERE device_id=?1")?
@@ -181,14 +204,20 @@ impl Registration {
         if let Some((owner, stored)) = existing {
             let old: Bundle = serde_json::from_str(&stored)?;
             if owner != user || old.pin(self.user, &self.device).as_ref() != Some(&pin) {
-                return Err("changed device".into());
+                return Err(unregistered(
+                    "forbidden",
+                    "That device is registered to someone else, or with other keys.",
+                ));
             }
         } else if tx
             .prepare_cached("SELECT count(*) FROM devices WHERE user_id=?1")?
             .query_row([user], |row| row.get::<_, i64>(0))?
             >= 10
         {
-            return Err("device limit".into());
+            return Err(unregistered(
+                "full",
+                "A person can have up to 10 devices on this server.",
+            ));
         }
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         // Someone new, renamed or back after leaving is announced to everyone.
@@ -596,7 +625,7 @@ enum Work {
     Policy(oneshot::Sender<bool>),
     /// Another program changed the database: what it holds now is the policy.
     Adopt(oneshot::Sender<()>),
-    Register(Box<Registration>, oneshot::Sender<Option<Registered>>),
+    Register(Box<Registration>, oneshot::Sender<Saved>),
     Moderate(Box<Moderation>, oneshot::Sender<Result<Moderated, Refused>>),
     /// Someone's last session ended: they were last seen now.
     Left(u64),
@@ -678,7 +707,10 @@ impl Worker {
                         }
                         Work::Register(request, done) => {
                             if !done.is_closed() {
-                                let _ = done.send(request.save(&mut db, version).ok());
+                                let saved = request.save(&mut db, version);
+                                let _ = done.send(saved.map_err(|why| {
+                                    why.downcast::<Unregistered>().ok().map(|why| why.0)
+                                }));
                             }
                         }
                         // Applied even if the moderator has gone: the
@@ -793,7 +825,7 @@ impl Worker {
             .ok()?;
         Some(rx)
     }
-    pub fn submit(&self, request: Registration) -> Option<oneshot::Receiver<Option<Registered>>> {
+    pub fn submit(&self, request: Registration) -> Option<oneshot::Receiver<Saved>> {
         let (done, rx) = oneshot::channel();
         self.0
             .try_send(Work::Register(Box::new(request), done))

@@ -3546,11 +3546,16 @@ impl Sessions {
             .collect()
     }
 
-    fn complete(&self, id: &str, re: Value, saved: Option<crate::device::Registered>) {
+    fn complete(&self, id: &str, re: Value, saved: crate::device::Saved) {
         let seen;
         let mut entries = self.entries.lock().expect("sessions");
         let Some(entry) = entries.get(id) else { return };
-        if let Some(crate::device::Registered {
+        // Why it was refused is told before the connection ends.
+        if let Err(Some((code, message))) = &saved {
+            let refusal = json!({"re":re,"ok":false,"error":code,"message":message});
+            self.tell(id, refusal);
+        }
+        if let Ok(crate::device::Registered {
             mut events,
             member,
             signing_key,
@@ -3958,7 +3963,7 @@ impl Sessions {
                 let id = id.to_owned();
                 let re = record["id"].clone();
                 tokio::spawn(async move {
-                    owner.complete(&id, re, done.await.ok().flatten());
+                    owner.complete(&id, re, done.await.unwrap_or(Err(None)));
                 });
                 return;
             }
