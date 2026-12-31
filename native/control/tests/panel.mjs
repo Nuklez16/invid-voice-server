@@ -91,9 +91,9 @@ try {
   assert.deepEqual([overview.tls.mode, overview.tls.problem, overview.connect.port, overview.connect.address], ["self-signed", "", clientPort, null]);
   assert.match(overview.tls.fingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
   assert.deepEqual([overview.online, overview.counts, overview.warnings], [[], { members: 0, admins: 0, channels: 2, bans: 0 }, []]);
-  // A webhook is a row among the members, and not one of them.
+  // Webhooks and bots are rows among the members, and not people.
   const direct = new DatabaseSync(join(data, "voice.db"));
-  direct.exec("INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES (9007199254740000,'GitHub',0,0,'webhook'),(7,'gus',0,0,'user')");
+  direct.exec("INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES (9007199254740000,'GitHub',0,0,'webhook'),(9007199254740001,'Helper',0,0,'bot'),(7,'gus',0,0,'user')");
   assert.equal((await api("GET", "/overview")).counts.members, 1);
   direct.exec("DELETE FROM members WHERE id IN (7,9007199254740000)");
   direct.close();

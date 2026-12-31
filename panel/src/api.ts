@@ -36,6 +36,8 @@ export interface Presence {
   admin: boolean;
   /** What they are called on this server; left out when it is their account name. */
   nickname?: string;
+  /** Only there for a bot. */
+  kind?: "bot";
 }
 
 export interface Overview {
@@ -127,6 +129,8 @@ export interface Member {
   timeoutUntil: number | null;
   /** What they are called on this server; left out when it is their account name. */
   nickname?: string;
+  /** Only there for a bot. */
+  kind?: "bot";
 }
 
 /** An invite link's token and what it allows. `link.ts` builds the link. */
@@ -158,6 +162,14 @@ export interface Webhook {
   lastUsed: number | null;
   /** Whether the server holds the channel's text key, without which it can't pass a post on. */
   ready: boolean;
+}
+
+/** A program that takes part as a member. Its token is never shown here. */
+export interface Bot {
+  id: number;
+  name: string;
+  creator: { id: number; username: string };
+  createdAt: number;
 }
 
 export interface Ban {

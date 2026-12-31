@@ -19,6 +19,7 @@ import {
   type ServiceInfo,
   type UpdateInfo,
   type Settings,
+  type Bot,
   type Webhook,
 } from "./api";
 import { guessAddress, inviteLink, isLocal, linkAddress } from "./link";
@@ -272,7 +273,7 @@ function OverviewTab({ onSignedOut }: TabProps) {
             <tbody>
               {data.online.map((person) => (
                 <tr key={person.id}>
-                  <td><MemberName member={person} />{person.admin && <span class="badge">Admin</span>}</td>
+                  <td><MemberName member={person} />{person.kind === "bot" && <span class="badge">Bot</span>}{person.admin && <span class="badge">Admin</span>}</td>
                   <td>{channelName(person.channelId)}</td>
                   <td class="muted">{[person.serverMuted && "Server muted", person.muted && "Muted", person.deafened && "Deafened"].filter(Boolean).join(", ") || "Listening"}</td>
                 </tr>
@@ -1029,7 +1030,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
     <>
       <Notice>{loadError || error}</Notice>
       <Card title="People">
-        <p class="muted">Everyone who has connected. Names come from their Invid account; a nickname on this server is shown first, with the account name after it.</p>
+        <p class="muted">Everyone who has connected. Names come from their Invid account; a nickname on this server is shown first, with the account name after it. Bots are deleted under Settings.</p>
         {data.members.length === 0 ? <p class="muted">Nobody has connected yet.</p> : (
           <table class="table">
             <thead><tr><th>Name</th><th>Roles</th><th>Last seen</th><th /></tr></thead>
@@ -1038,6 +1039,7 @@ function PeopleTab({ onSignedOut }: TabProps) {
                 <tr key={member.id}>
                   <td>
                     <MemberName member={member} />
+                    {member.kind === "bot" && <span class="badge">Bot</span>}
                     {member.serverMuted && <span class="badge badge--warn">Server muted</span>}
                     {member.timeoutUntil !== null && member.timeoutUntil > Date.now() && <span class="badge badge--warn">Timed out until {when(member.timeoutUntil)}</span>}
                   </td>
@@ -1045,9 +1047,11 @@ function PeopleTab({ onSignedOut }: TabProps) {
                   <td class="muted">{member.online ? <span class="status status--running">Online{member.devices > 1 ? ` on ${member.devices} devices` : ""}</span> : when(member.lastSeen)}</td>
                   <td class="table__actions">
                     <button class="button button--sm" disabled={busy || !roles} onClick={() => setEditing(member)}>Roles</button>
-                    <button class="button button--sm" disabled={busy} onClick={() => void post(member, "mute", { muted: !member.serverMuted })}>{member.serverMuted ? "Unmute" : "Server mute"}</button>
-                    <button class="button button--sm" disabled={busy || !member.online} onClick={() => { const reason = prompt(`Kick ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "kick", { reason }); }}>Kick</button>
-                    <button class="button button--sm is-danger" disabled={busy} onClick={() => { const reason = prompt(`Ban ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "ban", { reason }); }}>Ban</button>
+                    {member.kind !== "bot" && <>
+                      <button class="button button--sm" disabled={busy} onClick={() => void post(member, "mute", { muted: !member.serverMuted })}>{member.serverMuted ? "Unmute" : "Server mute"}</button>
+                      <button class="button button--sm" disabled={busy || !member.online} onClick={() => { const reason = prompt(`Kick ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "kick", { reason }); }}>Kick</button>
+                      <button class="button button--sm is-danger" disabled={busy} onClick={() => { const reason = prompt(`Ban ${member.username}? Reason (optional):`); if (reason !== null) void post(member, "ban", { reason }); }}>Ban</button>
+                    </>}
                   </td>
                 </tr>
               ))}
@@ -1486,6 +1490,11 @@ function SettingsTab({ onSignedOut }: TabProps) {
         <WebhookList channels={channels} onSignedOut={onSignedOut} />
       </Card>
 
+      <Card title="Bots">
+        <p class="muted">Bots are programs that take part as members: they read and write in the channels they can see. People with Manage server make them in the app. A bot connects on the app port as any app does, and doesn't count towards the user limit.</p>
+        <BotList onSignedOut={onSignedOut} />
+      </Card>
+
       <Card title="Invite links">
         <Field label="Website for short links" hint="It keeps the address and invite behind each link you get under People. Leave it empty to use direct links only.">
           <input class="input" placeholder="Direct links only" {...text("inviteSite")} />
@@ -1564,6 +1573,34 @@ function WebhookList({ channels, onSignedOut }: TabProps & { channels: Channel[]
                 <td class="muted">{webhook.ready ? "Yes" : "Waiting for the channel's key"}</td>
                 <td class="table__actions">
                   <button type="button" class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the webhook ${webhook.name}? Programs that use it can't post any more. Its messages stay.`)) void act(() => api(`/webhooks/${webhook.id}`, { method: "DELETE" })); }}>Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
+/** Every bot, made in the app; here they can only be deleted. */
+function BotList({ onSignedOut }: TabProps) {
+  const [data, loadError, refresh] = usePolled(() => api<{ bots: Bot[] }>("/bots"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  return (
+    <>
+      <Notice>{loadError || error}</Notice>
+      {!data ? null : !data.bots.length ? <p class="muted">No bots.</p> : (
+        <table class="table">
+          <thead><tr><th>Name</th><th>Made by</th><th>Made</th><th /></tr></thead>
+          <tbody>
+            {data.bots.map((bot) => (
+              <tr key={bot.id}>
+                <td>{bot.name}</td>
+                <td class="muted">{bot.creator.username || bot.creator.id}</td>
+                <td class="muted">{when(bot.createdAt)}</td>
+                <td class="table__actions">
+                  <button type="button" class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the bot ${bot.name}? It is disconnected at once and its token stops working. Its messages stay.`)) void act(() => api(`/bots/${bot.id}`, { method: "DELETE" })); }}>Delete</button>
                 </td>
               </tr>
             ))}
