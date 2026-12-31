@@ -170,6 +170,11 @@ export interface Bot {
   name: string;
   creator: { id: number; username: string };
   createdAt: number;
+  /** Who was told the token, and may have kept it. */
+  tokenBy: { id: number; username: string };
+  /** Its token stopped working, and it needs a new one from the app. */
+  needsToken: boolean;
+  devices: { id: string; createdAt: number; lastSeen: number; connected: boolean }[];
 }
 
 export interface Ban {

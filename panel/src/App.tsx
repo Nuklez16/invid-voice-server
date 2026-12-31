@@ -1592,13 +1592,21 @@ function BotList({ onSignedOut }: TabProps) {
       <Notice>{loadError || error}</Notice>
       {!data ? null : !data.bots.length ? <p class="muted">No bots.</p> : (
         <table class="table">
-          <thead><tr><th>Name</th><th>Made by</th><th>Made</th><th /></tr></thead>
+          <thead><tr><th>Name</th><th>Made by</th><th>Token told to</th><th>Devices</th><th /></tr></thead>
           <tbody>
             {data.bots.map((bot) => (
               <tr key={bot.id}>
-                <td>{bot.name}</td>
-                <td class="muted">{bot.creator.username || bot.creator.id}</td>
-                <td class="muted">{when(bot.createdAt)}</td>
+                <td>{bot.name}{bot.needsToken && <span class="badge badge--warn">Needs a new token</span>}</td>
+                <td class="muted">{bot.creator.username || bot.creator.id}, {when(bot.createdAt)}</td>
+                <td class="muted">{bot.tokenBy.username || bot.tokenBy.id}</td>
+                <td class="muted">
+                  {!bot.devices.length ? "None" : bot.devices.map((device) => (
+                    <div key={device.id}>
+                      <code>{device.id.slice(0, 8)}</code> added {when(device.createdAt)}, {device.connected ? "connected" : `last used ${when(device.lastSeen)}`}{" "}
+                      <button type="button" class="button button--sm" disabled={busy || device.connected} title={device.connected ? "Connected now. It can be removed once it isn't." : undefined} onClick={() => { if (confirm(`Remove this device of ${bot.name}? The channels' keys are made anew without it.`)) void act(() => api(`/bots/${bot.id}/devices/${device.id}`, { method: "DELETE" })); }}>Remove</button>
+                    </div>
+                  ))}
+                </td>
                 <td class="table__actions">
                   <button type="button" class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the bot ${bot.name}? It is disconnected at once and its token stops working. Its messages stay.`)) void act(() => api(`/bots/${bot.id}`, { method: "DELETE" })); }}>Delete</button>
                 </td>

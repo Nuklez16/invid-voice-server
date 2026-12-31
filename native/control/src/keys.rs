@@ -857,6 +857,13 @@ pub(super) fn apply(
             if owner != user && !bots {
                 actor.require(Permission::Ban)?;
             }
+            if crate::bot::is(owner as u64) && owner != user {
+                if let Some(name) = crate::bot::name(tx, owner).map_err(failed)? {
+                    crate::bot::below(tx, actor, owner, &name)?;
+                }
+            } else if request.panel {
+                return Err(invalid("Only a bot's device is removed here.".into()));
+            }
             if id == request.device {
                 return Err(invalid(
                     "This is the device you are using now. Remove it from another one.".into(),

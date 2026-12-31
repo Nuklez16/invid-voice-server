@@ -797,7 +797,8 @@ pub(super) fn apply(
             | "webhook.list"
             | "webhook.delete"
             | "bot.list"
-            | "bot.delete" => {}
+            | "bot.delete"
+            | "device.remove" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }

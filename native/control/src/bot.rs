@@ -244,36 +244,71 @@ fn named(
             format!("{name}'s role is as high as yours or higher."),
         ));
     }
+    Ok(())
+}
+    below(tx, actor, id, &name)?;
     Ok((id, name))
 }
 
+/// Refuses someone whose roles are not above a bot's.
+pub(super) fn below(
+    tx: &Transaction<'_>,
+    actor: &Actor<'_>,
+    id: i64,
+    name: &str,
+) -> Result<(), Refused> {
+
 /// Bots as applications are told of them, oldest first: all that are not
 /// deleted, or `only` one.
-fn list(tx: &Transaction<'_>, only: Option<i64>) -> Result<Vec<Value>, Refused> {
-    tx.prepare_cached(
-        "SELECT b.id,b.name,b.avatar,b.creator,COALESCE(m.username,''),b.created_at,
+fn list(tx: &Transaction<'_>, request: &Request, only: Option<i64>) -> Result<Vec<Value>, Refused> {
+    let mut bots: Vec<Value> = tx
+        .prepare_cached(
+            "SELECT b.id,b.name,b.avatar,b.creator,COALESCE(m.username,''),b.created_at,
             b.token_by,COALESCE(t.username,''),b.token_hash=''
         FROM bots b LEFT JOIN members m ON m.id=b.creator LEFT JOIN members t ON t.id=b.token_by
         WHERE b.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1) ORDER BY b.id",
-    )
-    .and_then(|mut s| {
-        s.query_map([only], |r| {
-            Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
+        )
+        .and_then(|mut s| {
+            s.query_map([only], |r| {
+                Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
                 "avatar":r.get::<_,Option<String>>(2)?,
                 "creator":{"id":r.get::<_,i64>(3)?,"username":r.get::<_,String>(4)?},
                 "createdAt":r.get::<_,i64>(5)?,
                 "tokenBy":{"id":r.get::<_,i64>(6)?,"username":r.get::<_,String>(7)?},
                 "needsToken":r.get::<_,bool>(8)?}))
-        })?
-        .collect()
-    })
-    .map_err(failed)
+            })?
+            .collect()
+        })
+        .map_err(failed)?;
+    for bot in &mut bots {
+        let devices: Vec<Value> = tx
+            .prepare_cached(
+                "SELECT device_id,created_at,last_seen FROM devices WHERE user_id=?1 ORDER BY created_at,device_id",
+            )
+            .and_then(|mut s| {
+                s.query_map([bot["id"].as_i64()], |r| {
+                    let id: String = r.get(0)?;
+                    let connected = request.devices.iter().any(|(device, _)| *device == id);
+                    Ok(json!({"id":id,"createdAt":r.get::<_,i64>(1)?,
+                        "lastSeen":r.get::<_,i64>(2)?,"connected":connected}))
+                })?
+                .collect()
+            })
+            .map_err(failed)?;
+        bot["devices"] = devices.into();
+    }
+    Ok(bots)
 }
 
 /// Puts the bot as it is now in the reply.
-fn answer(tx: &Transaction<'_>, id: i64, out: &mut Applied) -> Result<(), Refused> {
+fn answer(
+    tx: &Transaction<'_>,
+    request: &Request,
+    id: i64,
+    out: &mut Applied,
+) -> Result<(), Refused> {
     out.reply
-        .insert("bot".into(), list(tx, Some(id))?.pop().into());
+        .insert("bot".into(), list(tx, request, Some(id))?.pop().into());
     Ok(())
 }
 
@@ -320,7 +355,27 @@ fn create(
     // and asks for the keys there are when it registers one, as anyone does.
     out.everyone.extend(known(tx, id)?);
     out.reply.insert("token".into(), token.into());
-    answer(tx, id, out)
+    answer(tx, request, id, out)
+}
+
+/// Takes away a bot's devices and the keys wrapped for them.
+fn forget_devices(tx: &Transaction<'_>, id: i64, out: &mut Applied) -> Result<(), Refused> {
+    tx.execute(
+        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
+        [id],
+    )
+    .map_err(failed)?;
+    let devices = tx
+        .execute("DELETE FROM devices WHERE user_id=?1", [id])
+        .map_err(failed)?;
+    if devices > 0 {
+        let devices = crate::device::bundles(tx).map_err(failed)?;
+        out.everyone
+            .push(json!({"event":"devices","devices":devices}));
+        // It may have held the key of any channel. Without a device, of none.
+        out.rekey = Some(None);
+    }
+    Ok(())
 }
 
 fn rename(
@@ -352,7 +407,7 @@ fn rename(
         }
         out.bots.push(Change::Renamed(user, name));
     }
-    answer(tx, id, out)
+    answer(tx, request, id, out)
 }
 
 /// Everything that let it take part goes; its messages and their author stay.
@@ -370,14 +425,7 @@ fn delete(
     )
     .map_err(failed)?;
     // Without `invite::leaving`, so invites it made stop working with it.
-    for sql in [
-        "DELETE FROM member_roles WHERE member_id=?1",
-        "DELETE FROM epoch_wraps WHERE device_id IN (SELECT device_id FROM devices WHERE user_id=?1)",
-    ] {
-        tx.execute(sql, [id]).map_err(failed)?;
-    }
-    let devices = tx
-        .execute("DELETE FROM devices WHERE user_id=?1", [id])
+    tx.execute("DELETE FROM member_roles WHERE member_id=?1", [id])
         .map_err(failed)?;
     tx.execute(
         "UPDATE members SET left_server_at=?1,left_at=?1 WHERE id=?2",
@@ -387,13 +435,7 @@ fn delete(
     audit(tx, actor, "bot.delete", &name)?;
     out.everyone
         .push(json!({"event":"member.forgotten","userId":id}));
-    if devices > 0 {
-        let devices = crate::device::bundles(tx).map_err(failed)?;
-        out.everyone
-            .push(json!({"event":"devices","devices":devices}));
-        // It may have held the key of any channel. Without a device, of none.
-        out.rekey = Some(None);
-    }
+    forget_devices(tx, id, out)?;
     out.bots.push(Change::Ended(
         u64::try_from(id).map_err(failed)?,
         End::Deleted,
@@ -413,7 +455,8 @@ pub(super) fn apply(
         Some("bot.update") => rename(tx, actor, request, out),
         Some("bot.delete") => delete(tx, actor, request, out),
         // A new token, which ends the one before it and what it signed in.
-        // The bot's devices stay: it goes on with the keys it has.
+        // The bot's devices stay, and it goes on with the keys it has, unless
+        // they are to go too: whoever had the old one may have made one.
         Some("bot.token") => {
             let (id, name) = named(tx, actor, request)?;
             let by = i64::try_from(request.actor).map_err(failed)?;
@@ -424,16 +467,34 @@ pub(super) fn apply(
                 params![hash, by, id],
             )
             .map_err(failed)?;
-            audit(tx, actor, "bot.token", &name)?;
+            let remove = match &request.record["removeDevices"] {
+                Value::Null => false,
+                Value::Bool(remove) => *remove,
+                _ => return Err(("invalid", "removeDevices is true or false.".into())),
+            };
+            let what = if remove { ": devices removed" } else { "" };
+            audit(tx, actor, "bot.token", &format!("{name}{what}"))?;
+            if remove {
+                forget_devices(tx, id, out)?;
+            }
             out.bots.push(Change::Ended(
                 u64::try_from(id).map_err(failed)?,
                 End::Token,
             ));
             out.reply.insert("token".into(), token.into());
-            answer(tx, id, out)
+            answer(tx, request, id, out)?;
+            // The old token's sessions end with this.
+            for device in (out.reply["bot"]["devices"].as_array_mut())
+                .into_iter()
+                .flatten()
+            {
+                device["connected"] = false.into();
+            }
+            Ok(())
         }
         _ => {
-            out.reply.insert("bots".into(), list(tx, None)?.into());
+            out.reply
+                .insert("bots".into(), list(tx, request, None)?.into());
             Ok(())
         }
     }
@@ -492,7 +553,7 @@ mod tests {
         assert_eq!(
             bot,
             json!({"id":FIRST,"name":"Helper","avatar":null,"creator":{"id":1,"username":"ana"},
-                "createdAt":bot["createdAt"],"tokenBy":{"id":1,"username":"ana"},"needsToken":false})
+                "createdAt":bot["createdAt"],"tokenBy":{"id":1,"username":"ana"},"needsToken":false,"devices":[]})
         );
         assert_eq!(token.as_str().unwrap().len(), 43);
         assert_eq!(made.everyone[0]["event"], "member.known");

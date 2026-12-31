@@ -1127,10 +1127,10 @@ impl Panel {
                     "admin" => {
                         let admin = truthy(body.get("admin"));
                         body.insert("admin".into(), admin.into());
-                        self.change("member.admin", body).await?;
+                        return done(self.change("member.admin", body).await?);
                     }
                     "roles" => {
-                        self.change("member.roles", body).await?;
+                        return done(self.change("member.roles", body).await?);
                     }
                     "kick" | "ban" | "mute" | "move" | "timeout" => {
                         let muted = truthy(body.get("muted"));
@@ -1195,6 +1195,10 @@ impl Panel {
             (&Method::DELETE, ["bots", id]) if number(id).is_some() => {
                 body.insert("botId".into(), number(id).into());
                 done(self.change("bot.delete", body).await?)
+            }
+            (&Method::DELETE, ["bots", id, "devices", device]) if number(id).is_some() => {
+                body.insert("deviceId".into(), (*device).into());
+                done(self.change("device.remove", body).await?)
             }
             (&Method::GET, ["roles"]) => {
                 let roles = self
