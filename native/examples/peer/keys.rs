@@ -93,6 +93,8 @@ pub struct Keeper {
     ed25519: Ed25519KeyPair,
     /// Whether it knows of webhooks. An app that doesn't ignores their device.
     webhooks: bool,
+    /// Whether it leaves requests for a key unanswered.
+    silent: bool,
     webhook: Value,
     channels: HashSet<String>,
     /// Everyone's devices, by id.
@@ -103,7 +105,7 @@ pub struct Keeper {
 impl Keeper {
     /// `device` is `{ bundle, x25519, mlkem, ed25519 }`, the private keys in
     /// PKCS#8, whose last bytes are the raw key or seed.
-    pub fn new(device: &Value, webhooks: bool) -> Option<Self> {
+    pub fn new(device: &Value, webhooks: bool, silent: bool) -> Option<Self> {
         fn raw<const N: usize>(value: &Value) -> Option<[u8; N]> {
             let der = B64.decode(value.as_str()?).ok()?;
             der[der.len().checked_sub(N)?..].try_into().ok()
@@ -115,6 +117,7 @@ impl Keeper {
             mlkem: raw(&device["mlkem"])?,
             ed25519: Ed25519KeyPair::from_seed_unchecked(&raw::<32>(&device["ed25519"])?).ok()?,
             webhooks,
+            silent,
             webhook: Value::Null,
             channels: HashSet::new(),
             devices: HashMap::new(),
@@ -242,7 +245,7 @@ impl Keeper {
                     .filter_map(|d| Some((d["deviceId"].as_str()?.to_owned(), d.clone())))
                     .collect();
             }
-            Some("e2ee.need") => {
+            Some("e2ee.need") if !self.silent => {
                 let channel = record["channelId"].as_str().unwrap_or("");
                 let device = record["device"].as_str().unwrap_or("");
                 let webhook = self.channels.contains(channel) && self.webhook["deviceId"] == device;

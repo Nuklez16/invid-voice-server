@@ -142,6 +142,8 @@ try {
   await refused(ben, { op: "webhook.create", name: "No" }, "not_found");
   for (const name of [undefined, null, 5, "", " \n", "n".repeat(81)]) await refused(ben, { op: "webhook.create", name, channelId: news.id }, "invalid");
   assert.deepEqual(await list(ben), []);
+  // Only ana's app knows of webhooks.
+  await good(ana, { op: "client.caps", caps: ["webhook"] });
   // From here on, whatever anyone is told is kept for the check of keys below.
   for (const client of [ana, ben, cy]) {
     await client.quiet(() => false);
@@ -209,7 +211,7 @@ try {
     await client.quiet(() => false);
     assert(!client.seen.some(r => r.event === "member.known" || r.event === "devices"), `${client.name} was told of a webhook as of a person`);
     rekeys.push(...client.seen.filter(r => r.event === "e2ee.rekey"));
-    assert(client.seen.some(r => r.event === "e2ee.need" && r.channelId === news.id), `${client.name} holds the key of News and wasn't asked for it`);
+    assert.equal(client.seen.some(r => r.event === "e2ee.need" && r.channelId === news.id), client === ana, `${client.name}: only an app that knows of webhooks is asked for the key of News`);
     client.seen.splice(0);
   }
   assert.deepEqual(rekeys.map(r => [r.channelId, r.epoch, [...r.devices].sort()]), [[lobby.id, 2, [...everyone].sort()]]);
