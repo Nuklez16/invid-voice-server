@@ -134,6 +134,16 @@ fn stand_in() -> Option<SocketAddr> {
     None
 }
 
+/// Why nothing is fetched from an address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Refusal {
+    /// It isn't on the public internet, is the server's own, or has too many
+    /// addresses or none.
+    Address,
+    /// The server doesn't know its own public address of the same family.
+    Family,
+}
+
 /// A picture's address, taken apart. What is checked, what is connected to
 /// and what the host is told all come from here.
 #[derive(Debug, PartialEq, Clone)]
@@ -258,7 +268,7 @@ impl Target {
         self.ip.is_none()
     }
 
-    /// The addresses to connect to, looked up now and checked. None when the
+    /// The addresses to connect to, looked up now and checked. Refused when the
     /// name has none, or when any one of them is refused: a public host has
     /// no reason to name a private address beside its own. `places` are given
     /// back when the lookup ends, which may be long after this is dropped.
@@ -266,10 +276,10 @@ impl Target {
         &self,
         own: &Own,
         places: Vec<OwnedSemaphorePermit>,
-    ) -> Option<Vec<SocketAddr>> {
+    ) -> Result<Vec<SocketAddr>, Refusal> {
         let found = match self.ip {
             Some(ip) => vec![ip],
-            None => look_up(absolute(&self.host), places).await?,
+            None => (look_up(absolute(&self.host), places).await).ok_or(Refusal::Address)?,
         };
         self.checked(&found, own, stand_in())
     }
@@ -279,18 +289,21 @@ impl Target {
         found: &[IpAddr],
         own: &Own,
         stand_in: Option<SocketAddr>,
-    ) -> Option<Vec<SocketAddr>> {
+    ) -> Result<Vec<SocketAddr>, Refusal> {
         // Only when written as an address: no name leads there.
         if let Some(at) = stand_in.filter(|at| self.ip == Some(at.ip()) && self.port == at.port()) {
-            return Some(vec![at]);
+            return Ok(vec![at]);
         }
         let fine = |ip: &IpAddr| public(*ip) && !own.has(*ip);
         let some = (1..=ADDRESSES).contains(&found.len());
         if !some || own.is_called(&self.host) || !found.iter().all(fine) {
-            return None;
+            return Err(Refusal::Address);
+        }
+        if !found.iter().all(|ip| own.knows(*ip)) {
+            return Err(Refusal::Family);
         }
         let at = |ip: &IpAddr| SocketAddr::new(ip.to_canonical(), self.port);
-        Some(found.iter().take(TRIED).map(at).collect())
+        Ok(found.iter().take(TRIED).map(at).collect())
     }
 }
 
@@ -320,8 +333,9 @@ pub(super) type Found = Mutex<HashMap<String, Vec<IpAddr>>>;
 pub(super) struct Own {
     names: Vec<String>,
     networks: Vec<(IpAddr, u8)>,
-    /// Whether an interface has an address on the public internet.
-    outside: bool,
+    /// Whether a public address of the server's own is known, for each family.
+    v4: bool,
+    v6: bool,
 }
 
 /// The network of an interface to keep out of. An IPv6 one is never taken for
@@ -362,6 +376,7 @@ impl Own {
                 }
             };
             for ip in known {
+                own.learn(ip);
                 own.add(ip);
             }
         }
@@ -375,7 +390,7 @@ impl Own {
         let mut own = Self::called(names);
         let interfaces = tokio::task::spawn_blocking(if_addrs::get_if_addrs).await;
         for interface in interfaces.ok()?.ok()? {
-            own.outside |= public(interface.ip());
+            own.learn(interface.ip());
             own.networks.push(match interface.addr {
                 if_addrs::IfAddr::V4(at) => network(at.ip.into(), at.prefixlen),
                 if_addrs::IfAddr::V6(at) => network(at.ip.into(), at.prefixlen),
@@ -395,22 +410,47 @@ impl Own {
         look_up(host, vec![place]).await
     }
 
-    /// One more address that is the server's own.
+    /// Notes that an address is the server's, as it is or as its operator
+    /// says, if it is one on the public internet.
+    fn learn(&mut self, ip: IpAddr) {
+        if public(ip) {
+            match meant(ip) {
+                IpAddr::V4(_) => self.v4 = true,
+                IpAddr::V6(_) => self.v6 = true,
+            }
+        }
+    }
+
+    /// Whether the server's own public address of the family of `ip` is known.
+    /// Behind a router that lets its own network in by that address (hairpin
+    /// NAT), fetching without knowing it could reach the router itself.
+    fn knows(&self, ip: IpAddr) -> bool {
+        match meant(ip) {
+            IpAddr::V4(_) => self.v4,
+            IpAddr::V6(_) => self.v6,
+        }
+    }
+
+    /// One more address that is the server's own. Whoever posts can choose it,
+    /// so it isn't one that is known.
     pub fn add(&mut self, ip: IpAddr) {
         self.networks.push(network(ip.to_canonical(), 128));
     }
 
-    /// Whether anything says what the server's public address is: a domain,
-    /// a public address that is set, or an interface that has one. Behind a
-    /// router that lets its own network in by that address (hairpin NAT),
-    /// fetching without knowing it could reach the router itself.
+    /// Whether any public address of the server's own is known. Without one
+    /// nothing at all is fetched.
     pub fn is_placed(&self) -> bool {
-        self.outside || !self.names.is_empty()
+        self.v4 || self.v6
     }
 
-    /// `is_placed` for `names`, for the panel. Fine when it can't be told.
-    pub async fn placed(names: &[String]) -> bool {
-        (Self::interfaces(names).await).is_none_or(|own| own.is_placed())
+    /// What the operator should set, for the panel: `any` address when none is
+    /// known, or the `IPv4` one, which a machine behind a router can't tell.
+    pub fn lacks(&self) -> &'static str {
+        match (self.v4, self.v6) {
+            (true, _) => "",
+            (false, true) => "IPv4",
+            (false, false) => "any",
+        }
     }
 
     fn called(names: &[String]) -> Self {
@@ -423,7 +463,8 @@ impl Own {
                 .filter(|name| !name.is_empty())
                 .collect(),
             networks: Vec::new(),
-            outside: false,
+            v4: false,
+            v6: false,
         }
     }
 
@@ -695,6 +736,8 @@ mod tests {
     #[test]
     fn one_refused_address_refuses_them_all() {
         let own = Own {
+            v4: true,
+            v6: true,
             networks: vec![
                 network(ip("198.41.0.4"), 24),
                 network(ip("2a00:1450::7"), 128),
@@ -737,23 +780,27 @@ mod tests {
             &["2a00:1450:0:1::7"],
             &["2a00:1450:0:ff::7"],
         ] {
-            assert_eq!(checked("example.org", refused), None, "{refused:?}");
+            assert_eq!(
+                checked("example.org", refused),
+                Err(Refusal::Address),
+                "{refused:?}"
+            );
         }
-        assert!(checked("example.org", &["151.101.1.2"]).is_some());
-        assert!(checked("example.org", &["2a00:1450:0:100::7"]).is_some());
+        assert!(checked("example.org", &["151.101.1.2"]).is_ok());
+        assert!(checked("example.org", &["2a00:1450:0:100::7"]).is_ok());
         // Every address is checked, sixteen at most, and the first three used.
         let many: Vec<String> = (1..=17).map(|n| format!("8.8.8.{n}")).collect();
         let mut many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert_eq!(checked("example.org", &many), None);
+        assert_eq!(checked("example.org", &many), Err(Refusal::Address));
         assert_eq!(
             checked("example.org", &many[..16]).unwrap(),
             ["8.8.8.1:443", "8.8.8.2:443", "8.8.8.3:443"]
                 .map(|at| at.parse::<SocketAddr>().unwrap())
         );
         many[15] = "10.0.0.1";
-        assert_eq!(checked("example.org", &many[..16]), None);
+        assert_eq!(checked("example.org", &many[..16]), Err(Refusal::Address));
         for host in ["voice.example.org", "VOICE.example.ORG", "[2a00::1]"] {
-            assert_eq!(checked(host, &["8.8.8.8"]), None, "{host}");
+            assert_eq!(checked(host, &["8.8.8.8"]), Err(Refusal::Address), "{host}");
         }
         // A tunnel that claims every address doesn't shut out the internet.
         assert_eq!(network(ip("10.8.0.2"), 0), (ip("10.8.0.2"), 32));
@@ -767,7 +814,7 @@ mod tests {
         let reach = |url: &str| {
             let target = Target::read(url, Some(at))?;
             let found = target.ip.map_or(vec![at.ip()], |ip| vec![ip]);
-            target.checked(&found, &own, Some(at))
+            target.checked(&found, &own, Some(at)).ok()
         };
         assert_eq!(reach("http://127.0.0.1:8123/a.png"), Some(vec![at]));
         for other in [
@@ -795,7 +842,7 @@ mod tests {
             assert!(own.has(interface.ip()), "{interface:?}");
         }
         async fn reach(url: &str, own: &Own) -> Option<Vec<SocketAddr>> {
-            Target::parse(url).unwrap().resolve(own, Vec::new()).await
+            (Target::parse(url).unwrap().resolve(own, Vec::new()).await).ok()
         }
         for url in ["http://127.0.0.1/", "http://9.9.9.9/", "http://[::1]/"] {
             assert_eq!(reach(url, &own).await, None, "{url}");
@@ -826,14 +873,59 @@ mod tests {
     }
 
     #[test]
-    fn a_server_with_no_public_address_known_is_not_placed() {
-        assert!(!Own::default().is_placed());
-        assert!(!Own::called(&[String::new()]).is_placed());
-        assert!(Own::called(&["voice.example.org".into()]).is_placed());
-        let outside = Own {
-            outside: true,
-            ..Own::default()
-        };
-        assert!(outside.is_placed());
+    fn a_family_is_fetched_from_only_when_the_servers_own_address_in_it_is_known() {
+        const V4: &str = "198.41.0.4";
+        const V6: &str = "2a00:1450::7";
+        let (only4, only6) = (&["8.8.8.8"][..], &["2606:4700::1"][..]);
+        let (both, carried) = (&["2606:4700::1", "8.8.8.8"][..], &["64:ff9b::808:808"][..]);
+        for (known, lacks, open) in [
+            (&[][..], "any", &[][..]),
+            // What a domain looked up inside the network, or a wrong setting, says.
+            (&["192.168.1.2", "fd00::1", "127.0.0.1"], "any", &[]),
+            // An address that carries an IPv4 one is that one.
+            (&[V4], "", &[only4, carried]),
+            (&["10.0.0.2", "fe80::1", V4], "", &[only4, carried]),
+            (&[V6], "IPv4", &[only6]),
+            (&["192.168.1.2", V6], "IPv4", &[only6]),
+            (&[V6, V4], "", &[only4, only6, both, carried]),
+        ] {
+            let mut own = Own::default();
+            for text in known {
+                own.learn(ip(text));
+                own.add(ip(text));
+            }
+            // Where the post came to is no knowledge: whoever posts can say it.
+            own.add(ip("9.9.9.9"));
+            own.add(ip("2620:fe::fe"));
+            assert_eq!(own.lacks(), lacks, "{known:?}");
+            assert_eq!(own.is_placed(), !open.is_empty(), "{known:?}");
+            for found in [only4, only6, both, carried] {
+                let target = Target::read("https://example.org/", None).unwrap();
+                let found_ips: Vec<IpAddr> = found.iter().map(|text| ip(text)).collect();
+                let got = target.checked(&found_ips, &own, None);
+                let wanted = match open.contains(&found) {
+                    true => Ok(found.len()),
+                    false => Err(Refusal::Family),
+                };
+                assert_eq!(got.map(|at| at.len()), wanted, "{known:?} {found:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_configured_counts_only_if_it_leads_to_a_public_address() {
+        let (lookups, found) = (Arc::new(Semaphore::new(2)), Found::default());
+        let bare = Own::find(&[], &lookups, &found).await.unwrap();
+        for (name, v4, v6) in [
+            ("localhost", false, false),
+            ("192.168.1.2", false, false),
+            ("198.41.0.4", true, false),
+            ("[2a00:1450::7]", false, true),
+        ] {
+            let own = Own::find(&[name.into()], &lookups, &found).await.unwrap();
+            // Beside what this machine's interfaces have.
+            let wanted = (v4 || bare.v4, v6 || bare.v6);
+            assert_eq!((own.v4, own.v6), wanted, "{name}");
+        }
     }
 }

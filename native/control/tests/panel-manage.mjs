@@ -639,13 +639,16 @@ try {
   assert.deepEqual([cleared.settings.afkChannel, cleared.settings.afkMinutes], ["", 25]);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.isAfk));
 
-  // Pictures need the server's public address, unless an interface has one.
-  const needsAddress = !Object.values(networkInterfaces()).flat().some(({ address }) => isIP(address) === 6 ? /^[23]/.test(address)
-    : !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(address));
+  // Pictures need the server's public address of each family, unless an interface has one. A private one doesn't count.
+  const mine = Object.values(networkInterfaces()).flat().map(({ address }) => address);
+  const own4 = mine.some(a => isIP(a) === 4 && !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(a));
+  const own6 = mine.some(a => isIP(a) === 6 && /^[23]/.test(a));
   const { publicIp } = (await good("GET", "/settings")).settings;
-  await good("PUT", "/settings", { publicIp: "198.41.0.4" });
-  assert.equal((await good("GET", "/webhooks")).needsAddress, false);
-  await good("PUT", "/settings", { publicIp: "" });
+  const needsAddress = own4 ? "" : own6 ? "IPv4" : "any";
+  for (const [set, wanted] of [["198.41.0.4", ""], ["[2a00:1450::7]", own4 ? "" : "IPv4"], ["192.168.1.2", needsAddress], ["", needsAddress]]) {
+    await good("PUT", "/settings", { publicIp: set });
+    assert.equal((await good("GET", "/webhooks")).needsAddress, wanted, set);
+  }
   // Webhooks are made in the app; the panel lists and deletes them, and turns the port they are posted to on and off.
   assert.deepEqual(await good("GET", "/webhooks"), { status: 200, webhooks: [], port: 0, problem: "", needsAddress });
   await good("POST", "/members/1/admin", { admin: true });
@@ -666,7 +669,7 @@ try {
   const plain = await good("PUT", "/settings", { webhookPictures: false });
   assert.deepEqual([plain.settings.webhookPictures, plain.restartNeeded], [false, false]);
   refused(await api("PUT", "/settings", { webhookPictures: "maybe" }), 400, "invalid", "webhookPictures is on or off.");
-  assert.equal((await good("GET", "/webhooks")).needsAddress, false);
+  assert.equal((await good("GET", "/webhooks")).needsAddress, "");
   await good("PUT", "/settings", { webhookPictures: true, publicIp });
   // A port something else has is a problem the panel shows.
   const holder = createServer().listen(0, "0.0.0.0");

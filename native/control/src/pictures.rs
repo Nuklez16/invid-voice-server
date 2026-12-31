@@ -8,7 +8,7 @@
 //! or was refused, is too large or no picture at all, is left out. The post
 //! goes out without it.
 use crate::{
-    address_guard::{Found, Own, Target},
+    address_guard::{Found, Own, Refusal, Target},
     admin::failed,
     device::Refused,
     history::{random, seal},
@@ -101,6 +101,8 @@ struct Picture {
 enum Why {
     /// The guard refused its address, or its name has none.
     Address,
+    /// The server doesn't know its own public address of the same family.
+    Family,
     /// The server could not tell which addresses are its own.
     Own,
     /// Nothing says what the server's public address is.
@@ -122,9 +124,12 @@ impl Why {
             Self::Address => {
                 "its address is not one on the public internet, uses a port other than 80 and 443, or could not be looked up"
             }
+            Self::Family => {
+                "its host has an IPv4 or IPv6 address, and the server knows no public address of its own of that kind"
+            }
             Self::Own => "the server could not look up its own domain or public address",
             Self::Unplaced => {
-                "set this server's public address (publicIp) or domain, so that it knows which address is its own"
+                "no public address of this server is known. Set its public address (publicIp), or a domain that leads to one"
             }
             Self::Connection => "its host could not be reached, or broke off",
             Self::Status => "its host answered with a redirect or an error",
@@ -423,14 +428,18 @@ impl Gallery {
         self.memory().sweep(Instant::now());
     }
 
-    /// Whether no pictures are fetched because nothing says what the server's
-    /// public address is, for the panel.
-    pub async fn is_unplaced(&self) -> bool {
+    /// Which public address of the server's own has to be set for pictures to
+    /// be fetched, for the panel (`Own::lacks`).
+    pub async fn lacks(&self) -> &'static str {
         let (on, names) = {
             let memory = self.memory();
             (memory.on, memory.names.clone())
         };
-        on && !Own::placed(&names).await
+        if !on {
+            return "";
+        }
+        let own = Own::find(&names, &self.own, &self.found).await;
+        own.map_or("any", |own| own.lacks())
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
@@ -594,7 +603,10 @@ impl Gallery {
             return Err(Why::Spent);
         }
         let at = target.resolve(own, places).await;
-        let at = at.ok_or(Why::Address)?;
+        let at = at.map_err(|why| match why {
+            Refusal::Address => Why::Address,
+            Refusal::Family => Why::Family,
+        })?;
         let tls = self.tls.get_or_init(|| {
             let made = crate::fetch::web_tls(None);
             made.ok().map(Arc::new)

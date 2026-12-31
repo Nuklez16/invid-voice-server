@@ -345,23 +345,37 @@ try {
   console.log("Storage limits and the setting hold");
 
   // A server that can't tell which address is its own fetches nothing, and says why once.
-  const blind = async why => {
+  const blind = async (why, since = 0) => {
     for (const n of [1, 2]) {
       const before = reached;
       const { opened } = await post({ avatar_url: from(`/png?blind${n}`) });
       assert.deepEqual([opened.pictures, reached], [[], before]);
     }
-    assert.equal(log.filter(line => line.includes("Pictures in webhook messages are left out") && line.includes(why)).length, 1);
+    assert.equal(log.slice(since).filter(line => line.includes("Pictures in webhook messages are left out") && line.includes(why)).length, 1);
   };
   await change("domain", "voice.invalid");
   await blind("could not look up its own domain");
   await change("domain", "");
   assert.equal((await post({ avatar_url: from("/png?known") })).opened.pictures.length, 1);
-  await change("publicIp", "");
-  const outside = Object.values(networkInterfaces()).flat().some(({ address }) => isIP(address) === 6 ? /^[23]/.test(address)
-    : !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(address));
-  if (outside) console.log("(This machine has a public address of its own: a server without one is not checked)");
-  else await blind("set this server's public address");
+  const own = Object.values(networkInterfaces()).flat().map(({ address }) => address);
+  const own4 = own.some(a => isIP(a) === 4 && !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(a));
+  if (own4) console.log("(This machine has a public IPv4 address: a server that doesn't know its own is not checked)");
+  else {
+    // Knowing its IPv6 address says nothing of the IPv4 one a router may have for it. Were this asked for, it would take the 5 seconds.
+    await change("publicIp", "[2a00:1450::7]");
+    hook = await made("Family");
+    const family = await post(images("http://198.41.0.4/", from("/png?family")));
+    assert.deepEqual(family.opened.embeds.map(e => Boolean(e.image.picture)), [false, true]);
+    assert(log.some(line => line.includes(`webhook ${hook.split("/")[3]} was left out`) && line.includes("no public address of its own of that kind")), log.slice(-3).join("\n"));
+    if (!own.some(a => isIP(a) === 6 && /^[23]/.test(a))) {
+      await change("publicIp", "");
+      await blind("no public address of this server is known");
+      // A private address is no public one, and is said once more, the settings being others.
+      const since = log.length;
+      await change("publicIp", "192.168.1.2");
+      await blind("no public address of this server is known", since);
+    }
+  }
   console.log("Without its own address nothing is fetched");
 
   // Every file is some message's.
@@ -372,7 +386,7 @@ try {
   // No address is in the log, but that a webhook's pictures are missing is, once each.
   assert(!log.some(line => line.includes(at)), log.join("\n"));
   const said = log.filter(line => line.includes("was left out"));
-  assert(said.length >= 3 && said.length <= 4, said.join("\n"));
+  assert(said.length >= 3 && said.length <= 5, said.join("\n"));
   // Nor is anything fetched while the operator has stopped the server, which disconnects everyone.
   await panel("POST", "/setup", { code, password: "correct horse battery" });
   const before = reached;

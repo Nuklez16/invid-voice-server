@@ -1543,11 +1543,12 @@ function SettingsTab({ onSignedOut }: TabProps) {
 
 /** Every webhook, made in the app; here they can only be deleted. */
 function WebhookList({ channels, onSignedOut }: TabProps & { channels: Channel[] }) {
-  const [data, loadError, refresh] = usePolled(() => api<{ webhooks: Webhook[]; port: number; problem: string; needsAddress: boolean }>("/webhooks"), onSignedOut);
+  const [data, loadError, refresh] = usePolled(() => api<{ webhooks: Webhook[]; port: number; problem: string; needsAddress: "" | "IPv4" | "any" }>("/webhooks"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
   return (
     <>
-      {data?.needsAddress && data.port > 0 && <Notice tone="warn">Set this server's public address to let webhooks show pictures. Without it the server can't tell which address is its own, so it fetches none.</Notice>}
+      {data?.needsAddress === "any" && data.port > 0 && <Notice tone="warn">Set this server's public address to let webhooks show pictures. It knows no public address of its own, from its network, its domain or Public address, so it fetches none.</Notice>}
+      {data?.needsAddress === "IPv4" && data.port > 0 && <Notice tone="warn">Set this server's public IPv4 address to let webhooks show more pictures. It knows only its IPv6 one, so it fetches none from sites that have an IPv4 address.</Notice>}
       <Notice>{loadError || error || data?.problem}</Notice>
       {data && data.webhooks.length > 0 && data.port === 0 && <Notice tone="warn">The webhook port is off, so nothing can be posted to these webhooks.</Notice>}
       {!data ? null : !data.webhooks.length ? <p class="muted">No webhooks.</p> : (
