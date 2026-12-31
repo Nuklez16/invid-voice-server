@@ -58,6 +58,8 @@ pub(super) struct Applied {
     pub needs: Vec<crate::keys::Need>,
     /// Channels owed a new text epoch: all with text keys, or those named.
     pub rekey: Option<Option<Vec<String>>>,
+    /// A webhook changed, which someone signing in meanwhile may not know.
+    pub webhooks: bool,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.
@@ -583,6 +585,18 @@ pub(super) fn apply(
         crate::webhook_device::keep(tx, request, &mut out)?;
         return Ok(out);
     }
+    if op == "webhook.owed" {
+        crate::webhook_device::owed(tx, &mut out)?;
+        return Ok(out);
+    }
+    // For whoever was signing in while a webhook changed.
+    if op == "webhook.tell" {
+        for user in (record["users"].as_array().into_iter().flatten()).filter_map(Value::as_u64) {
+            let id = i64::try_from(user).map_err(failed)?;
+            out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+        }
+        return Ok(out);
+    }
     let id = i64::try_from(request.actor).map_err(failed)?;
     let actor = if request.panel {
         Actor {
@@ -767,6 +781,7 @@ pub(super) fn apply(
         crate::webhook::apply(tx, &actor, request, &mut out)?;
         // Who can see a channel is told that a webhook posts there, or no longer.
         if crate::webhook::changes(op) {
+            out.webhooks = true;
             for &user in &request.online {
                 let id = i64::try_from(user).map_err(failed)?;
                 out.states.insert(user, snapshot(tx, id).map_err(failed)?);

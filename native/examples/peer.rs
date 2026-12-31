@@ -81,13 +81,15 @@ async fn main() -> Result<()> {
     let (mut text, mut b) = conn.open_bi().await?;
     text.write_all(b"T").await?;
     assert_eq!(b.read_u8().await?, 2);
-    // {"device": {bundle, x25519, mlkem, ed25519}, "webhooks": true?}: it keeps
-    // that device's text keys. Without `webhooks` it is an app from before them.
+    // {"device": {bundle, x25519, mlkem, ed25519}, "webhooks": true?, "silent":
+    // true?}: it keeps that device's text keys. Without `webhooks` it is an app
+    // from before them; a silent one shares no key it is asked for.
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let keys: Keys = match &init["device"] {
         Value::Null => None,
         device => {
-            let keeper = Keeper::new(device, init["webhooks"] == true).ok_or("invalid device")?;
+            let (webhooks, silent) = (init["webhooks"] == true, init["silent"] == true);
+            let keeper = Keeper::new(device, webhooks, silent).ok_or("invalid device")?;
             Some((Mutex::new(keeper), answer.clone()))
         }
     };

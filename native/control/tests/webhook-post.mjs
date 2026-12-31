@@ -41,15 +41,16 @@ try {
   writeFileSync(join(dir, "tls/cert"), pair.cert);
   writeFileSync(join(dir, "tls/key"), pair.key, { mode: 0o600 });
   // A debug build takes posts on standard input, and says on standard output what became of each.
-  child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
+  const serve = () => spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
     { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, INVID_STAGED_POSTS: "1" } });
-  const output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  child = serve();
+  let output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const line = async () => {
     const result = await Promise.race([output.next(), sleep(10000, null, { ref: false })]);
     assert(result && !result.done, "the server said nothing");
     return result.value;
   };
-  const port = Number((await line()).split(":")[1]);
+  let port = Number((await line()).split(":")[1]);
   /** Each webhook's token, as the reply that made it told it. */
   const tokens = new Map();
   const post = async record => {
@@ -75,7 +76,7 @@ try {
   });
 
   /** Signs in and registers a device whose text keys the peer keeps; `webhooks` is whether its app knows of them. */
-  async function connect(id, name, webhooks, device = makeDevice(id)) {
+  async function connect(id, name, webhooks, { device = makeDevice(id), silent = false, before = () => {} } = {}) {
     const grant = await login({ pass: issuer.pass(server, { id, name }), protocol: 2, deviceId: device.deviceId });
     assert.equal(grant.status, 200, JSON.stringify(grant));
     const process = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
@@ -108,9 +109,10 @@ try {
       },
     };
     clients.push(client);
-    client.send({ cert: pair.cert, port: grant.port, ticket: grant.ticket, device: device.keys, webhooks });
+    client.send({ cert: pair.cert, port: grant.port, ticket: grant.ticket, device: device.keys, webhooks, silent });
     client.hello = await client.next(r => r.event === "hello");
     const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, client.hello.challenge])), device.privateKey).toString("base64url");
+    await before();
     client.send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     client.registered = await client.next(r => r.re === 1 || r.event === "closing", 5000).catch(() => null);
     if (client.registered?.ok) client.webhooks = await client.next(r => r.event === "webhooks");
@@ -148,18 +150,28 @@ try {
 
   // Cy's app is from before webhooks: it neither answers for the device nor wraps for it.
   const cy = await connect(3, "cy", false);
+  // Dee's knows of webhooks but answers nothing. She has been here longer than ben.
+  const dee = await connect(4, "dee", true, { silent: true });
   const ben = await connect(2, "ben", true);
+  for (const client of [dee, ben]) await caps(client, "webhook");
   assert.deepEqual([cy.webhooks.device, cy.webhooks.channels], [null, []]);
-  await start(cy, news, 1, [ben]);
+  await start(cy, news, 1, [ben, dee]);
   const { webhook } = await good(cy, { op: "webhook.create", name: "GitHub", channelId: news });
   assert.equal(webhook.ready, false);
   const told = await ben.next(r => r.event === "webhooks");
   const hook = told.device;
   assert.deepEqual([told.verified, told.channels, hook.userId], [true, [news], 2 ** 53 - 1]);
-  // Both hold the key and are asked for it at once; ben's app gives it.
-  const need = await cy.next(r => r.event === "e2ee.need");
+  // All three hold the key. Those whose apps can give it are asked, one at a time.
+  const needs = r => r.event === "e2ee.need";
+  const need = await dee.next(needs);
   assert.deepEqual([need.channelId, need.device, need.epochs], [news, hook.deviceId, [1]]);
+  assert(await ben.quiet(needs, 2500), "two apps were asked at once");
   await until("ready", () => ready(cy, webhook.id));
+  assert(ben.seen.some(needs) || await ben.next(needs));
+  assert(await cy.quiet(needs) && await dee.quiet(needs));
+  const given = read("SELECT actor,detail FROM audit_log WHERE action='webhook.key'");
+  assert.deepEqual(given, [{ actor: "ben", detail: `News: the server got key 1 from device ${ben.device.deviceId}` }]);
+  dee.process.stdin.end();
   assert.deepEqual(wraps(), [{ channel: news, epoch: 1 }]);
   console.log("The first webhook in a channel gets the server its key");
 
@@ -167,7 +179,7 @@ try {
   const later = (await good(cy, { op: "webhook.create", name: "Later", channelId: plain })).webhook;
   assert.deepEqual(await post({ webhookId: later.id, body: "too soon" }), { refused: "NoKey" });
   await start(cy, plain, 1, []);
-  assert.equal((await cy.next(r => r.event === "e2ee.need" && r.channelId === plain)).device, hook.deviceId);
+  assert(await cy.quiet(needs), "an app that knows nothing of webhooks was asked");
   assert.deepEqual(await post({ webhookId: later.id, body: "too soon" }), { refused: "NoKey" });
   assert.equal(await ready(cy, later.id), false);
   // An app that can connects, gets the key itself, says what it is, and is asked.
@@ -211,12 +223,14 @@ try {
   assert(await ben.quiet(r => r.event === "message" || JSON.stringify(r).includes(secret)), "ben heard of a channel he can't see");
   console.log("Posts reach those who can view the channel, and open");
 
-  // A new key made without the device: asked for at once, and posts go on under the last one.
-  cy.seen.splice(0);
+  // A new key made without the device: one app is asked for it, and posts go on under the last one.
+  for (const client of [ana, ben]) client.seen.splice(0);
   await start(cy, news, 2, [ben, ana]);
-  const again = await cy.next(r => r.event === "e2ee.need", 2000);
-  assert.deepEqual([again.channelId, again.device, again.epochs], [news, hook.deviceId, [2]]);
   await until("given the new key", () => wraps().some(w => w.channel === news && w.epoch === 2));
+  for (const client of [ana, ben]) await client.quiet(() => false);
+  assert.deepEqual([ana, ben].flatMap(c => c.seen.filter(needs)).map(r => [r.channelId, r.device, r.epochs]), [[news, hook.deviceId, [2]]]);
+  // It keeps only the newest.
+  assert.deepEqual(wraps().filter(w => w.channel === news), [{ channel: news, epoch: 2 }]);
   cy.send({ start: { id: "alone", channelId: news, epoch: 3, to: [] } });
   assert.equal((await cy.next(r => r.re === "alone")).created, true);
   const older = (await post({ webhookId: webhook.id, body: "meanwhile" })).message;
@@ -233,15 +247,38 @@ try {
   await refused(ana, { op: "e2ee.commit", commit: hooked(thread.id, 1) }, "invalid");
   await refused(ana, { op: "e2ee.commit", commit: makeCommit({ ...ana.device, deviceId: hook.deviceId }, "text", news, 4, [ana.device.deviceId]) }, "invalid");
   await refused(ana, { op: "device.remove", deviceId: hook.deviceId }, "not_found");
-  const posing = await connect(2, "ben", true, makeDevice(2, { deviceId: hook.deviceId }));
-  assert(!posing.registered?.ok, "someone registered the server's device");
+  // The refusal is the last thing said before the connection closes, and now and then is lost with it.
+  const unregistered = async device => {
+    for (let n = 0; n < 5; n++) {
+      const { registered } = await connect(2, "ben", true, { device });
+      assert.notEqual(registered?.ok, true, "that device was registered");
+      if (registered?.error) return registered.error;
+    }
+  };
+  assert.equal(await unregistered(makeDevice(2, { deviceId: hook.deviceId })), "forbidden");
+  assert.equal(await unregistered({ ...makeDevice(2), privateKey: makeDevice(2).privateKey }), "invalid");
   assert.deepEqual(read("SELECT count(*) AS n FROM devices WHERE device_id=?", hook.deviceId), [{ n: 0 }]);
-  for (const device of [ana.device.deviceId, hook.deviceId]) {
-    await refused(ana, { op: "text.send", channelId: news, sealed: { ...makeSealed(ana.device, 3), device, v: 3 } }, "invalid");
-    await refused(ana, { op: "text.send", channelId: news, sealed: { ...message.sealed, device } }, "invalid");
-  }
-  await refused(ana, { op: "webhook.post", webhookId: webhook.id, body: "mine" }, "unknown_op");
-  await refused(ana, { op: "webhook.keys" }, "unknown_op");
+  // Everything about what ana sends is as it should be, but for the version.
+  const prepared = await good(ana, { op: "text.prepare", channelId: news });
+  const { generation, roster } = await ana.next(r => r.event === "text.roster" && r.generation === prepared.generation);
+  const [leader, ...rest] = roster.map(r => [ana, ben, cy].find(c => c.device.deviceId === r.device));
+  assert.equal(rest.length, 2);
+  const step = { channelId: news, generation };
+  await good(leader, { op: "text.package", ...step, package: null });
+  for (const client of rest) await good(client, { op: "text.package", ...step, package: "cGFja2FnZQ" });
+  await leader.next(r => r.event === "text.packages" && r.generation === generation);
+  await good(leader, { op: "text.welcome", ...step, welcome: "d2VsY29tZQ" });
+  for (const client of rest) await client.next(r => r.event === "text.welcome" && r.generation === generation);
+  for (const client of [leader, ...rest]) await good(client, { op: "text.confirm", ...step, confirmation: Buffer.alloc(32, 1).toString("base64url") });
+  await ana.next(r => r.event === "text.ready" && r.generation === generation);
+  const sealed = { ...makeSealed(ana.device, 3), v: 2, generation, mls: Buffer.alloc(64, 7).toString("base64url") };
+  const own = (await good(ana, { op: "text.send", channelId: news, sealed })).message;
+  await refused(ana, { op: "text.send", channelId: news, sealed: { ...sealed, v: 3 } }, "invalid");
+  await refused(ana, { op: "text.edit", messageId: own.id, sealed: { ...sealed, v: 3 } }, "invalid");
+  await refused(ana, { op: "text.send", channelId: news, sealed: { ...sealed, device: hook.deviceId } }, "invalid");
+  await refused(ana, { op: "text.send", channelId: news, sealed: message.sealed }, "invalid");
+  await good(ana, { op: "text.send", channelId: news, sealed });
+  for (const op of ["webhook.post", "webhook.keys", "webhook.owed", "webhook.tell"]) await refused(ana, { op, webhookId: webhook.id, body: "mine", users: [1] }, "unknown_op");
   await refused(ana, { op: "text.edit", messageId: message.id, sealed: message.sealed }, "forbidden");
   await refused(ben, { op: "text.delete", messageId: message.id }, "forbidden");
   assert.equal((await good(ben, { op: "reaction.add", messageId: message.id, emoji: "\u{1f44d}" })) && (await ana.next(r => r.event === "message.updated" && r.message.reactions.length)).message.opened.body, "Deployed \u{1f680}");
@@ -254,7 +291,7 @@ try {
   await good(ana, { op: "member.roles", userId: 2, roleIds: [away.id] });
   const rekey = await ana.next(r => r.event === "e2ee.rekey");
   assert.deepEqual([rekey.channelId, rekey.epoch], [news, 4]);
-  assert.deepEqual([...rekey.devices].sort(), [ana, cy].map(c => c.device.deviceId).concat(hook.deviceId).sort());
+  assert.deepEqual([...rekey.devices].sort(), [ana, cy, dee].map(c => c.device.deviceId).concat(hook.deviceId).sort());
   assert(!cy.seen.some(r => r.event === "e2ee.rekey"));
   assert(!(await ben.next(r => r.event === "webhooks")).channels.includes(news));
   assert((await start(ana, news, 4, [cy])).includes(hook.deviceId));
@@ -273,6 +310,43 @@ try {
   assert(!(await start(cy, news, 5, [ana])).includes(hook.deviceId));
   assert.deepEqual(await post({ webhookId: webhook.id, body: "gone" }), { refused: "Gone" });
   await refused(ana, { op: "e2ee.commit", commit: hooked(news, 6) }, "invalid");
+
+  // Someone making key after key without the device has one app asked now and then, not every app each time.
+  await start(ana, plain, 2, [ben, cy]);
+  await sleep(5500);
+  for (const client of [ana, ben]) { await client.quiet(() => false); client.seen.splice(0); }
+  for (let epoch = 3; epoch < 23; epoch++) await start(cy, plain, epoch, [ana, ben]);
+  for (const client of [ana, ben]) await client.quiet(() => false);
+  const flood = [ana, ben].flatMap(c => c.seen.filter(needs)).length;
+  assert(flood >= 1 && flood <= 2, `${flood} requests for 20 keys`);
+  await until("given the last of them", () => wraps().some(w => w.channel === plain && w.epoch === 22));
+
+  // A webhook made while someone's sign-in is being saved is still told to them.
+  const lock = new DatabaseSync(db);
+  const eve = await connect(5, "eve", true, { before: async () => {
+    lock.exec("BEGIN IMMEDIATE");
+    setTimeout(() => ana.send({ id: "meanwhile", op: "webhook.create", name: "Meanwhile", channelId: news }), 100);
+    setTimeout(() => lock.exec("ROLLBACK"), 300);
+  } });
+  lock.close();
+  assert.equal((await ana.next(r => r.re === "meanwhile")).ok, true);
+  assert.deepEqual(eve.webhooks.channels, [plain]);
+  assert.deepEqual((await eve.next(r => r.event === "webhooks", 5000)).channels, [news, plain].sort());
+  console.log("Nobody who signs in meanwhile misses a webhook");
+
+  // A key owed because the last webhook left is asked for again after a restart.
+  await good(ana, { op: "webhook.delete", webhookId: later.id });
+  for (const client of [ana, ben, cy, eve]) client.process.kill();
+  child.kill();
+  await once(child, "exit");
+  child = serve();
+  output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  port = Number((await line()).split(":")[1]);
+  const back = await connect(1, "ana", true);
+  const still = await back.next(r => r.event === "e2ee.rekey");
+  assert.deepEqual([still.channelId, still.epoch, still.devices.includes(hook.deviceId)], [plain, 23, false]);
+  await start(back, plain, 23, []);
+  assert.deepEqual(read("SELECT owed FROM text_rekeys WHERE channel_id=?", plain), [{ owed: 0 }]);
   console.log("Webhook posting checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

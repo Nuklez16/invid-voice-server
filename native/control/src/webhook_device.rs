@@ -9,14 +9,18 @@
 use crate::{
     admin::{Applied, Request, failed, now},
     device::Refused,
-    history::{Keys, random},
-    keys::{Commit, Need, Viewers, WEBHOOK, ask, latest, own, own_keys},
+    history::{Keys, open, random},
+    keys::{Commit, Need, Viewers, WEBHOOK, latest, own, own_keys},
     permissions::{Access, Permission},
-    webhook_seal::{Content, Place, Unsealed, message},
+    webhook_seal::{Content, Place, Unsealed, message, text_key},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 
 /// The `userId` in its bundle: the last number every application holds
@@ -59,6 +63,55 @@ pub(super) fn event(
     Ok(json!({"event":"webhooks","device":device,"channels":seen,"integrationsPort":port}))
 }
 
+/// How long an app has to answer before another is asked for the same key,
+/// and the least time between two requests for one channel.
+pub(super) const ASK: Duration = Duration::from_secs(5);
+/// How long until apps that did not answer are asked again.
+pub(super) const AGAIN: Duration = Duration::from_secs(30);
+/// The most channels looked at in one go.
+const CHANNELS: i64 = 20;
+
+/// Who was asked for a channel's key, so that apps are asked one at a time.
+/// Each answer is a signed commit for the database worker to check, and
+/// anyone who can see the channel may make epochs that need one.
+#[derive(Default)]
+pub(super) struct Asking {
+    epoch: u64,
+    tried: HashSet<String>,
+    at: Option<Instant>,
+}
+
+impl Asking {
+    /// Which of the devices able to answer to ask now, if any, and whether to
+    /// look again soon. `able` are the holders' devices, first choice first.
+    pub fn next(&mut self, epoch: u64, able: &[&str], now: Instant) -> (Option<String>, bool) {
+        if able.is_empty() {
+            return (None, false);
+        }
+        let within = |time| (self.at).is_some_and(|at| now.saturating_duration_since(at) < time);
+        if within(ASK) {
+            return (None, true);
+        }
+        let mut next = able.iter().find(|device| !self.tried.contains(**device));
+        if next.is_none() && (self.epoch != epoch || !within(AGAIN)) {
+            self.tried.clear();
+            next = able.first();
+        }
+        let Some(next) = next else {
+            return (None, false);
+        };
+        self.epoch = epoch;
+        self.at = Some(now);
+        self.tried.insert((*next).to_owned());
+        (Some((*next).to_owned()), true)
+    }
+
+    /// Whether it was used lately enough to keep.
+    pub fn recent(&self, now: Instant) -> bool {
+        (self.at).is_some_and(|at| now.saturating_duration_since(at) < AGAIN * 10)
+    }
+}
+
 /// Holders of the newest text key of `channel` to ask for it, when a webhook
 /// posts there and the device lacks it. Older keys are never asked for.
 pub(super) fn need(
@@ -66,7 +119,6 @@ pub(super) fn need(
     viewers: &mut Viewers,
     request: &Request,
     channel: &str,
-    fresh: bool,
 ) -> Result<Option<Need>, Refused> {
     if !posts_in(tx, channel)? {
         return Ok(None);
@@ -75,34 +127,63 @@ pub(super) fn need(
         return Ok(None);
     };
     let newest = latest(tx, channel)?;
-    let held = tx
-        .prepare_cached(
-            "SELECT 1 FROM epoch_wraps WHERE channel_id=?1 AND epoch=?2 AND device_id=?3",
-        )
-        .and_then(|mut s| s.exists(params![channel, newest as i64, device]))
+    let holders: HashSet<String> = tx
+        .prepare_cached("SELECT device_id FROM epoch_wraps WHERE channel_id=?1 AND epoch=?2")
+        .and_then(|mut s| {
+            s.query_map(params![channel, newest as i64], |r| r.get(0))?
+                .collect()
+        })
         .map_err(failed)?;
-    if newest == 0 || held {
+    if holders.contains(&device) {
         return Ok(None);
     }
-    let found = ask(tx, viewers, request, channel, &device, &[newest], "")?;
-    // With nobody to ask, whoever comes next is asked at once.
-    Ok((found.filter(|need| !need.tells.is_empty())).map(|need| Need { fresh, ..need }))
+    let mut tells = Vec::new();
+    for (holder, user) in &request.devices {
+        if holders.contains(holder) && viewers.can(*user as i64, channel)? {
+            tells.push((holder.clone(), vec![newest]));
+        }
+    }
+    Ok((!tells.is_empty()).then(|| Need {
+        channel: channel.to_owned(),
+        device,
+        tells,
+        webhook: true,
+    }))
 }
 
-/// Asks for whatever the device lacks, in every channel with a webhook.
+/// Looks through the channels with a webhook, a few at a time from the one
+/// named in `after`: a key that what people wrote shows to be wrong is
+/// dropped, and one that is lacking is asked for. Answers `next` when there
+/// are more to look at.
 pub(super) fn keep(
     tx: &Transaction<'_>,
     request: &Request,
     out: &mut Applied,
 ) -> Result<(), Refused> {
-    let channels = channels(tx).map_err(failed)?;
-    if channels.is_empty() || request.devices.is_empty() {
+    let after = request.record["after"].as_str().unwrap_or("");
+    let channels: Vec<String> = tx
+        .prepare_cached(
+            "SELECT DISTINCT channel_id FROM webhooks WHERE deleted_at IS NULL AND channel_id>?1
+            ORDER BY channel_id LIMIT ?2",
+        )
+        .and_then(|mut s| {
+            s.query_map(params![after, CHANNELS], |r| r.get(0))?
+                .collect()
+        })
+        .map_err(failed)?;
+    if channels.is_empty() {
         return Ok(());
     }
     let mut viewers = Viewers::load(tx)?;
-    for channel in channels {
-        let need = need(tx, &mut viewers, request, &channel, true)?;
-        out.needs.extend(need);
+    let ours = keys(tx)?;
+    for channel in &channels {
+        if let Some(ours) = &ours {
+            recheck(tx, ours, channel)?;
+        }
+        out.needs.extend(need(tx, &mut viewers, request, channel)?);
+    }
+    if channels.len() as i64 == CHANNELS {
+        out.reply.insert("next".into(), json!(channels.last()));
     }
     Ok(())
 }
@@ -127,7 +208,7 @@ pub(super) fn arrived(
         );
     }
     let mut viewers = Viewers::load(tx)?;
-    let need = need(tx, &mut viewers, request, channel, true)?;
+    let need = need(tx, &mut viewers, request, channel)?;
     out.needs.extend(need);
     Ok(())
 }
@@ -149,38 +230,315 @@ pub(super) fn departed(
         )
         .map_err(failed)?;
     }
+    // Kept until that key is made, also through a restart: until then people
+    // go on writing under one the server had.
+    tx.execute(
+        "INSERT INTO text_rekeys (channel_id,owed,asked_at) SELECT ?1,1,0
+        WHERE EXISTS (SELECT 1 FROM text_epochs WHERE channel_id=?1)
+        ON CONFLICT(channel_id) DO UPDATE SET owed=1",
+        [channel],
+    )
+    .map_err(failed)?;
+    remake(channel, out);
+    Ok(())
+}
+
+/// Asks for a new text epoch in `channel`.
+fn remake(channel: &str, out: &mut Applied) {
     match &mut out.rekey {
         None => out.rekey = Some(Some(vec![channel.to_owned()])),
         Some(Some(channels)) => channels.push(channel.to_owned()),
         // Every channel is getting one.
         Some(None) => {}
     }
+}
+
+/// A new text epoch was made in `channel`, so none is owed any more.
+pub(super) fn remade(tx: &Transaction<'_>, channel: &str) -> Result<(), Refused> {
+    tx.execute(
+        "UPDATE text_rekeys SET owed=0 WHERE channel_id=?1",
+        [channel],
+    )
+    .map_err(failed)?;
     Ok(())
 }
 
-/// Whether a commit's wrap for this device is kept: only of the newest epoch,
-/// so that the server reads nothing from before a webhook came, and only if it
-/// opens, or it would keep out a good one.
-pub(super) fn takes(tx: &Transaction<'_>, commit: &Commit, wrap: &Value) -> Result<bool, Refused> {
-    if commit.epoch != latest(tx, &commit.channel)? {
+/// Asks again for the epochs still owed when the server last stopped.
+pub(super) fn owed(tx: &Transaction<'_>, out: &mut Applied) -> Result<(), Refused> {
+    let channels: Vec<String> = tx
+        .prepare_cached("SELECT channel_id FROM text_rekeys WHERE owed=1 ORDER BY channel_id")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(failed)?;
+    for channel in channels {
+        remake(&channel, out);
+    }
+    Ok(())
+}
+
+/// Asks for a new epoch where the newest is over a day old, at most once an
+/// hour. People's apps do this when they write, but in a channel that only
+/// webhooks post in nobody does.
+fn rotate(tx: &Transaction<'_>, channel: &str, at: i64, out: &mut Applied) -> Result<(), Refused> {
+    const DAY: i64 = 24 * 3_600_000;
+    const HOUR: i64 = 3_600_000;
+    let asked = tx
+        .execute(
+            "INSERT INTO text_rekeys (channel_id,owed,asked_at) SELECT ?1,1,?2
+            WHERE (SELECT created_at FROM text_epochs WHERE channel_id=?1 ORDER BY epoch DESC LIMIT 1)<?3
+            ON CONFLICT(channel_id) DO UPDATE SET owed=1,asked_at=excluded.asked_at
+            WHERE asked_at<=?4 OR asked_at>?2",
+            params![channel, at, at - DAY, at - HOUR],
+        )
+        .map_err(failed)?;
+    if asked > 0 {
+        remake(channel, out);
+    }
+    Ok(())
+}
+
+/// What messages people wrote under an epoch say of a secret given for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    /// It opens something written by someone other than whoever gave it.
+    Right,
+    /// It opens nothing that others wrote.
+    Wrong,
+    /// Nobody else wrote anything.
+    Unknown,
+}
+
+/// The newest messages of the people who wrote under an epoch, two of each.
+fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, Value)>, Refused> {
+    let found: Vec<(i64, String)> = tx
+        .prepare_cached(
+            "SELECT author_id,sealed FROM (
+                SELECT m.author_id,m.sealed,m.id,row_number() OVER (PARTITION BY m.author_id ORDER BY m.id DESC) AS n
+                FROM (SELECT id FROM messages WHERE channel_id=?1 ORDER BY id DESC LIMIT 500) newest
+                JOIN messages m ON m.id=newest.id JOIN members a ON a.id=m.author_id
+                WHERE a.kind='user' AND m.sealed IS NOT NULL AND json_extract(m.sealed,'$.epoch')=?2)
+            WHERE n<=2 ORDER BY id DESC LIMIT 32",
+        )
+        .and_then(|mut s| {
+            s.query_map(params![channel, epoch as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect()
+        })
+        .map_err(failed)?;
+    (found.into_iter())
+        .map(|(author, sealed)| Ok((author, serde_json::from_str(&sealed).map_err(failed)?)))
+        .collect()
+}
+
+/// Tries a secret from `giver` on what others wrote. Their own messages prove
+/// nothing: they could be sealed with the same made-up secret.
+fn judge(
+    written: &[(i64, Value)],
+    channel: &str,
+    epoch: u64,
+    secret: &[u8; 32],
+    giver: Option<i64>,
+) -> Verdict {
+    let mut verdict = Verdict::Unknown;
+    for (author, sealed) in written {
+        if Some(*author) == giver {
+            continue;
+        }
+        let place = Place {
+            channel,
+            epoch,
+            author: *author,
+        };
+        let bytes = |field: &str| B64.decode(sealed[field].as_str()?).ok();
+        let opens = || {
+            let device = sealed["device"].as_str()?;
+            let aad = format!("invid-e2ee-msg-v1\0{channel}\0{epoch}\0{author}\0{device}");
+            let iv = bytes("iv")?.try_into().ok()?;
+            open(&text_key(&place, secret), iv, aad.as_bytes(), &bytes("ct")?).ok()
+        };
+        if opens().is_some() {
+            return Verdict::Right;
+        }
+        verdict = Verdict::Wrong;
+    }
+    verdict
+}
+
+/// A key the device holds, and who gave it.
+struct Held {
+    sender: String,
+    giver: Option<i64>,
+    name: Option<String>,
+    wrap: String,
+}
+
+fn held(
+    tx: &Transaction<'_>,
+    device: &str,
+    channel: &str,
+    epoch: u64,
+) -> Result<Option<Held>, Refused> {
+    tx.prepare_cached(
+        "SELECT w.sender,d.user_id,m.username,w.wrap FROM epoch_wraps w
+        LEFT JOIN devices d ON d.device_id=w.sender LEFT JOIN members m ON m.id=d.user_id
+        WHERE w.channel_id=?1 AND w.epoch=?2 AND w.device_id=?3",
+    )
+    .and_then(|mut s| {
+        s.query_row(params![channel, epoch as i64, device], |r| {
+            Ok(Held {
+                sender: r.get(0)?,
+                giver: r.get(1)?,
+                name: r.get(2)?,
+                wrap: r.get(3)?,
+            })
+        })
+        .optional()
+    })
+    .map_err(failed)
+}
+
+impl Held {
+    fn secret(&self, keys: &Keys, channel: &str, epoch: u64) -> Option<Zeroizing<[u8; 32]>> {
+        let wrap = serde_json::from_str(&self.wrap).ok()?;
+        keys.unwrap(&wrap, channel, epoch, &self.sender).ok()
+    }
+}
+
+/// What became of a key someone gave, for the audit log. Said once, however
+/// often they send it.
+fn note(tx: &Transaction<'_>, who: &str, channel: &str, what: &str) -> Result<(), Refused> {
+    let place: Option<String> = tx
+        .query_row("SELECT name FROM channels WHERE id=?1", [channel], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(failed)?;
+    let detail = format!("{}: {what}", place.unwrap_or_default());
+    tx.execute(
+        "INSERT INTO audit_log (at,actor,action,detail) SELECT ?1,?2,'webhook.key',?3
+        WHERE NOT EXISTS (SELECT 1 FROM (SELECT actor,action,detail FROM audit_log ORDER BY id DESC LIMIT 200)
+            WHERE actor=?2 AND action='webhook.key' AND detail=?3)",
+        params![now(), who, detail],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+/// Drops the key held for the newest epoch if what others wrote since shows
+/// that it is wrong, so that it is asked for again.
+fn recheck(tx: &Transaction<'_>, keys: &Keys, channel: &str) -> Result<(), Refused> {
+    let epoch = latest(tx, channel)?;
+    let Some(held) = held(tx, &keys.device, channel, epoch)? else {
+        return Ok(());
+    };
+    let written = written(tx, channel, epoch)?;
+    if written.is_empty() {
+        return Ok(());
+    }
+    let secret = held.secret(keys, channel, epoch);
+    let verdict = secret.map_or(Verdict::Wrong, |secret| {
+        judge(&written, channel, epoch, &secret, held.giver)
+    });
+    if verdict == Verdict::Wrong {
+        drop_held(tx, keys, channel, epoch)?;
+        note(
+            tx,
+            held.name.as_deref().unwrap_or("someone who left"),
+            channel,
+            &format!(
+                "key {epoch} from device {} opens nothing others wrote, dropped",
+                held.sender
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Forgets the device's keys of a channel, up to an epoch.
+fn drop_held(tx: &Transaction<'_>, keys: &Keys, channel: &str, epoch: u64) -> Result<(), Refused> {
+    tx.execute(
+        "DELETE FROM epoch_wraps WHERE channel_id=?1 AND device_id=?2 AND epoch<=?3",
+        params![channel, keys.device, epoch as i64],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+/// Whether a commit's wrap for this device is to be stored: only of the
+/// newest epoch, so that the server reads nothing from before a webhook came,
+/// and only if it opens and is not shown to be wrong, or it would keep out a
+/// good one. What it takes the place of, older keys included, is deleted.
+pub(super) fn takes(
+    tx: &Transaction<'_>,
+    request: &Request,
+    commit: &Commit,
+    wrap: &Value,
+) -> Result<bool, Refused> {
+    let (channel, epoch) = (commit.channel.as_str(), commit.epoch);
+    if epoch != latest(tx, channel)? {
+        return Ok(false);
+    }
+    let Some((device, _)) = own(tx, WEBHOOK).map_err(failed)? else {
+        return Ok(false);
+    };
+    let giver = i64::try_from(request.actor).map_err(failed)?;
+    let held = held(tx, &device, channel, epoch)?;
+    // Whoever gave the key that is held has nothing to add to it.
+    if held.as_ref().is_some_and(|held| held.giver == Some(giver)) {
         return Ok(false);
     }
     let Some(keys) = keys(tx)? else {
         return Ok(false);
     };
-    let opens = keys
-        .unwrap(wrap, &commit.channel, commit.epoch, &commit.sender)
-        .is_ok();
-    if !opens {
-        crate::log::warn(
-            "e2ee",
-            format!(
-                "Device {} gave the webhook device a key for {} that does not open",
-                commit.sender, commit.channel
-            ),
-        );
+    let (who, from) = (request.actor_name.as_str(), commit.sender.as_str());
+    let Ok(secret) = keys.unwrap(wrap, channel, epoch, from) else {
+        note(
+            tx,
+            who,
+            channel,
+            &format!("key {epoch} from device {from} does not open, refused"),
+        )?;
+        return Ok(false);
+    };
+    let before = (held.as_ref()).and_then(|held| held.secret(&keys, channel, epoch));
+    if before.as_ref().is_some_and(|before| **before == *secret) {
+        return Ok(false);
     }
-    Ok(opens)
+    let written = written(tx, channel, epoch)?;
+    let verdict = judge(&written, channel, epoch, &secret, Some(giver));
+    if verdict == Verdict::Wrong {
+        note(
+            tx,
+            who,
+            channel,
+            &format!("key {epoch} from device {from} opens nothing others wrote, refused"),
+        )?;
+        return Ok(false);
+    }
+    if let (Some(held), Some(before)) = (&held, &before) {
+        let first = judge(&written, channel, epoch, before, held.giver);
+        if first == Verdict::Right || (first == Verdict::Unknown && verdict == Verdict::Unknown) {
+            note(
+                tx,
+                who,
+                channel,
+                &format!(
+                    "key {epoch} from device {from} is not the one {} gave from device {}, which stays",
+                    held.name.as_deref().unwrap_or("someone who left"),
+                    held.sender
+                ),
+            )?;
+            return Ok(false);
+        }
+    }
+    drop_held(tx, &keys, channel, epoch)?;
+    note(
+        tx,
+        who,
+        channel,
+        &format!("the server got key {epoch} from device {from}"),
+    )?;
+    Ok(true)
 }
 
 /// An epoch and its secret.
@@ -337,6 +695,7 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
     let sent = crate::messages::message(tx, tx.last_insert_rowid())?;
     tx.execute("UPDATE webhooks SET last_used=?1 WHERE id=?2", [at, id])
         .map_err(failed)?;
+    rotate(tx, &channel, at, out)?;
     out.viewers
         .push((channel, json!({"event":"message","message":sent})));
     out.reply.insert("message".into(), sent);
@@ -346,12 +705,18 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{admin::tests::server, messages::State, webhook_seal::tests::opened};
+    use crate::{
+        admin::tests::{audited, server},
+        history::seal,
+        messages::State,
+        webhook_seal::tests::opened,
+    };
     use rusqlite::Connection;
-    use std::collections::HashMap;
 
     const HOOK: u64 = 1 << 52;
     const SECRET: [u8; 32] = [7; 32];
+    const WRONG: [u8; 32] = [8; 32];
+    const GENERATION: &str = "generation";
 
     /// One request with everyone in `devices` connected, kept unless refused.
     fn act(
@@ -379,7 +744,12 @@ mod tests {
                 .collect(),
             kicked: Vec::new(),
             storage: false,
-            generations: HashMap::new(),
+            // Every channel's text group is ready.
+            generations: (db.prepare("SELECT id FROM channels").unwrap())
+                .query_map([], |r| Ok((r.get(0)?, GENERATION.to_owned())))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap(),
         };
         let tx = db.transaction().unwrap();
         let mut done = crate::admin::apply(&tx, &mut State::default(), &request)?;
@@ -402,10 +772,61 @@ mod tests {
 
     /// `from` gives `to` the key of an epoch: a new one, or a share.
     fn gives(from: &Keys, to: &Value, channel: &str, epoch: u64, share: bool) -> Value {
-        let (mut commit, wrap) = from.share(channel, epoch, &SECRET, to, 5).unwrap();
+        says_key(from, to, channel, epoch, &SECRET, share)
+    }
+
+    fn says_key(
+        from: &Keys,
+        to: &Value,
+        channel: &str,
+        epoch: u64,
+        secret: &[u8; 32],
+        share: bool,
+    ) -> Value {
+        let (mut commit, wrap) = from.share(channel, epoch, secret, to, 5).unwrap();
         commit["wraps"] = json!([wrap]);
         commit["share"] = share.into();
         json!({"op":"e2ee.commit","commit":commit})
+    }
+
+    /// What someone writes, sealed for the archive with a secret; not sent,
+    /// but as it would be stored.
+    fn writes(db: &Connection, author: &Keys, channel: &str, epoch: u64, secret: &[u8; 32]) {
+        let user = author.bundle["userId"].as_i64().unwrap();
+        let sealed = by_person(author, channel, epoch, secret);
+        db.execute(
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,?2,'',?3,1)",
+            params![channel, user, sealed.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn by_person(author: &Keys, channel: &str, epoch: u64, secret: &[u8; 32]) -> Value {
+        let user = author.bundle["userId"].as_i64().unwrap();
+        let place = Place {
+            channel,
+            epoch,
+            author: user,
+        };
+        let aad = format!(
+            "invid-e2ee-msg-v1\0{channel}\0{epoch}\0{user}\0{}",
+            author.device
+        );
+        let ct = seal(&text_key(&place, secret), [3; 12], aad.as_bytes(), b"hello").unwrap();
+        json!({"v":2,"epoch":epoch,"device":author.device,"iv":B64.encode([3; 12]),
+            "ct":B64.encode(ct),"generation":GENERATION,"mls":B64.encode([1; 32])})
+    }
+
+    fn holds(db: &mut Connection, channel: &str) -> Option<(u64, [u8; 32])> {
+        let tx = db.transaction().unwrap();
+        let keys = keys(&tx).unwrap().unwrap();
+        (newest(&tx, &keys, channel).unwrap()).map(|(epoch, secret)| (epoch, *secret))
+    }
+
+    fn keys_noted(db: &Connection) -> Vec<String> {
+        (audited(db).into_iter())
+            .filter(|line| line.contains("|webhook.key|"))
+            .collect()
     }
 
     fn named(db: &Connection, name: &str) -> String {
@@ -434,7 +855,7 @@ mod tests {
     fn asked(done: &Applied) -> Vec<(String, String, Vec<u64>)> {
         (done.needs.iter())
             .flat_map(|need| {
-                assert!(need.fresh);
+                assert!(need.webhook);
                 (need.tells.iter())
                     .map(|(holder, epochs)| (need.channel.clone(), holder.clone(), epochs.clone()))
             })
@@ -498,7 +919,7 @@ mod tests {
         let kept = act(&mut db, 0, &on, json!({"op":"webhook.keys"})).unwrap();
         assert!(kept.needs.is_empty());
 
-        // A newer epoch without it: asked for at once, and posts go on.
+        // A newer epoch without it: asked for, and posts go on.
         let next = act(&mut db, 1, &on, gives(&ana, &ana.bundle, &lobby, 3, false)).unwrap();
         assert_eq!(asked(&next), [(lobby.clone(), ana.device.clone(), vec![3])]);
         let done = act(&mut db, 0, &on, says("it's @everyone")).unwrap();
@@ -645,12 +1066,29 @@ mod tests {
         let made = act(&mut db, 1, &on, gives(&ana, &ana.bundle, thread, 1, false)).unwrap();
         assert!(made.needs.is_empty());
 
-        // Only the server seals like this: not a person, in anyone's name.
-        for device in [&ana.device, &hook.device] {
-            let mut sealed = sent["sealed"].clone();
-            sealed["device"] = device.clone().into();
-            let record = json!({"op":"text.send","channelId":lobby,"sealed":sealed});
-            assert_eq!(act(&mut db, 1, &on, record).err().unwrap().0, "invalid");
+        // Only the server seals like this. What a person may send, with nothing
+        // changed but the version, is refused; so is the server's own.
+        let mut sealed = by_person(&ana, &lobby, 1, &SECRET);
+        let send = |db: &mut Connection, op: &str, id: &Value, sealed: &Value| {
+            let record = json!({"op":op,"channelId":lobby,"messageId":id,"sealed":sealed});
+            act(db, 1, &on, record)
+        };
+        let own = send(&mut db, "text.send", &Value::Null, &sealed).unwrap();
+        let own = own.reply["message"]["id"].clone();
+        send(&mut db, "text.edit", &own, &sealed).unwrap();
+        sealed["v"] = 3.into();
+        for op in ["text.send", "text.edit"] {
+            let refused = send(&mut db, op, &own, &sealed).err().unwrap();
+            assert_eq!(refused.0, "invalid", "{op}");
+        }
+        sealed["v"] = 2.into();
+        send(&mut db, "text.send", &Value::Null, &sealed).unwrap();
+        sealed["device"] = hook.device.clone().into();
+        for sealed in [&sealed, &sent["sealed"]] {
+            let refused = send(&mut db, "text.send", &Value::Null, sealed)
+                .err()
+                .unwrap();
+            assert_eq!(refused.0, "invalid");
         }
         act(&mut db, 1, &on, json!({"op":"text.delete","messageId":id})).unwrap();
         let sealed: Option<String> = db
@@ -661,6 +1099,226 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sealed, None);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn apps_are_asked_one_at_a_time() {
+        let mut asking = Asking::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let some = |device: &str| (Some(device.to_owned()), true);
+        assert_eq!(asking.next(1, &[], at(0)), (None, false));
+        assert_eq!(asking.next(1, &["a", "b"], at(0)), some("a"));
+        // However often it is wanted, and whatever epochs are made meanwhile.
+        for epoch in 1..50 {
+            assert_eq!(asking.next(epoch, &["a", "b"], at(4)), (None, true));
+        }
+        assert_eq!(asking.next(50, &["a", "b"], at(5)), some("b"));
+        // Both asked: they are left alone for a while, unless the key is new.
+        assert_eq!(asking.next(50, &["a", "b"], at(10)), (None, false));
+        assert_eq!(asking.next(50, &["a", "b", "c"], at(11)), some("c"));
+        assert_eq!(asking.next(51, &["a", "b"], at(16)), some("a"));
+        assert_eq!(asking.next(51, &["a"], at(40)), (None, false));
+        assert_eq!(asking.next(51, &["a"], at(46)), some("a"));
+    }
+
+    #[test]
+    fn a_bad_key_for_it_spoils_nothing_for_people_in_the_same_commit() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let (ana, ben) = (device(&db, 1), device(&db, 2));
+        let on = [(&ana, 1), (&ben, 2)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        // Sealed for ben's keys under the hook's name: it can't be opened.
+        let mut elsewhere = ben.bundle.clone();
+        elsewhere["deviceId"] = hook.device.clone().into();
+        let all: Vec<(Value, Value)> = [&ana.bundle, &ben.bundle, &elsewhere]
+            .map(|to| ana.share(&lobby, 1, &SECRET, to, 5).unwrap())
+            .into();
+        let mut pairs: Vec<Value> = all
+            .iter()
+            .map(|(head, _)| head["pairs"][0].clone())
+            .collect();
+        pairs.sort_by_key(|pair| pair[0].as_str().unwrap().to_owned());
+        let mut commit = all[0].0.clone();
+        let signed = json!(["text", lobby, 1, ana.device, 5, pairs]);
+        let signed = format!("invid-e2ee-commit-v1\n{signed}");
+        commit["sig"] = ana.sign(signed.as_bytes()).unwrap().into();
+        commit["pairs"] = pairs.into();
+        commit["wraps"] = all.into_iter().map(|(_, wrap)| wrap).collect();
+        let done = act(&mut db, 1, &on, json!({"op":"e2ee.commit","commit":commit})).unwrap();
+        let mut people = vec![ana.device.clone(), ben.device.clone()];
+        people.sort();
+        let mut stored: Vec<String> = serde_json::from_value(done.reply["stored"].clone()).unwrap();
+        stored.sort();
+        assert_eq!(
+            (stored, &done.reply["created"]),
+            (people.clone(), &json!(true))
+        );
+        let mut told: Vec<String> = done.deliveries.iter().map(|(to, _)| to.clone()).collect();
+        told.sort();
+        assert_eq!(told, people);
+        assert_eq!(wraps(&db, &ben.device), [(lobby.clone(), 1)]);
+        assert_eq!(wraps(&db, &hook.device), []);
+        assert_eq!(asked(&done).len(), 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_made_up_key_is_found_out_by_what_people_wrote() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let (ana, ben, cy) = (device(&db, 1), device(&db, 2), device(&db, 3));
+        let on = [(&ana, 1), (&ben, 2), (&cy, 3)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        let first = says_key(&ana, &ana.bundle, &lobby, 1, &SECRET, false);
+        act(&mut db, 1, &on, first).unwrap();
+        let give = |db: &mut Connection, from: &Keys, secret: &[u8; 32], epoch: u64| {
+            let user = from.bundle["userId"].as_u64().unwrap();
+            let record = says_key(from, &hook.bundle, &lobby, epoch, secret, true);
+            let done = act(db, user, &on, record).unwrap();
+            done.reply["stored"] == json!([hook.device])
+        };
+        // Nobody wrote yet, so nothing tells ben's made-up key from a good one.
+        // It stays when cy gives another, and the log says that they differ.
+        assert!(give(&mut db, &ben, &WRONG, 1));
+        assert!(!give(&mut db, &ben, &SECRET, 1));
+        for _ in 0..3 {
+            assert!(!give(&mut db, &cy, &SECRET, 1));
+        }
+        assert_eq!(holds(&mut db, &lobby), Some((1, WRONG)));
+        let noted = keys_noted(&db);
+        assert_eq!(noted.len(), 2, "{noted:?}");
+        let got = format!(
+            "|webhook.key|Lobby: the server got key 1 from device {}",
+            ben.device
+        );
+        assert!(noted[0].ends_with(&got), "{noted:?}");
+        assert!(
+            noted[1].contains(&cy.device)
+                && noted[1].contains(&format!("the one ben gave from device {}", ben.device)),
+            "{noted:?}"
+        );
+        // His own messages under it prove nothing, and once ana wrote, the key
+        // is dropped at the next look and someone is asked again.
+        writes(&db, &ben, &lobby, 1, &WRONG);
+        let look = || json!({"op":"webhook.keys"});
+        assert!(act(&mut db, 0, &on, look()).unwrap().needs.is_empty());
+        writes(&db, &ana, &lobby, 1, &SECRET);
+        let looked = act(&mut db, 0, &on, look()).unwrap();
+        assert_eq!(
+            asked(&looked),
+            [(lobby.clone(), ana.device.clone(), vec![1])]
+        );
+        assert_eq!(ready(&mut db), false);
+        // Now it is refused outright, and a good one is taken and stays.
+        assert!(!give(&mut db, &ben, &WRONG, 1));
+        assert!(give(&mut db, &cy, &SECRET, 1));
+        assert!(!give(&mut db, &ben, &WRONG, 1));
+        assert!(act(&mut db, 0, &on, look()).unwrap().needs.is_empty());
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+
+        // One still held when the good key comes makes way for it at once.
+        let second = says_key(&ana, &ana.bundle, &lobby, 2, &SECRET, false);
+        act(&mut db, 1, &on, second).unwrap();
+        assert!(give(&mut db, &ben, &WRONG, 2));
+        writes(&db, &ana, &lobby, 2, &SECRET);
+        assert!(give(&mut db, &cy, &SECRET, 2));
+        // With a newer key held, the older ones are gone.
+        assert_eq!(wraps(&db, &hook.device), [(lobby.clone(), 2)]);
+        assert_eq!(holds(&mut db, &lobby), Some((2, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_channel_only_webhooks_write_in_gets_new_keys_too() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let ana = device(&db, 1);
+        let on = [(&ana, 1)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        act(&mut db, 1, &on, gives(&ana, &hook.bundle, &lobby, 1, false)).unwrap();
+        let post = |db: &mut Connection| act(db, 0, &on, says("hi")).unwrap().rekey;
+        assert_eq!(post(&mut db), None);
+        let day = now() - 24 * 3_600_000;
+        db.execute("UPDATE text_epochs SET created_at=?1", [day])
+            .unwrap();
+        assert_eq!(post(&mut db), Some(Some(vec![lobby.clone()])));
+        // Once an hour, however much is posted and whatever was made since.
+        assert_eq!(post(&mut db), None);
+        act(&mut db, 1, &on, gives(&ana, &hook.bundle, &lobby, 2, false)).unwrap();
+        db.execute("UPDATE text_epochs SET created_at=?1", [day])
+            .unwrap();
+        assert_eq!(post(&mut db), None);
+        db.execute("UPDATE text_rekeys SET asked_at=asked_at-3600000", [])
+            .unwrap();
+        assert_eq!(post(&mut db), Some(Some(vec![lobby])));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_epoch_owed_for_a_webhook_that_left_outlives_a_restart() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let ana = device(&db, 1);
+        let on = [(&ana, 1)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        act(&mut db, 1, &on, gives(&ana, &hook.bundle, &lobby, 1, false)).unwrap();
+        let owed =
+            |db: &mut Connection| act(db, 0, &[], json!({"op":"webhook.owed"})).unwrap().rekey;
+        let delete = |id: u64| json!({"op":"webhook.delete","webhookId":id});
+        act(&mut db, 1, &on, delete(HOOK)).unwrap();
+        assert_eq!(owed(&mut db), None);
+        act(&mut db, 1, &on, delete(HOOK + 1)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(owed(&mut db), Some(Some(vec![lobby.clone()])));
+        }
+        act(&mut db, 1, &on, gives(&ana, &ana.bundle, &lobby, 2, false)).unwrap();
+        assert_eq!(owed(&mut db), None);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_look_at_its_keys_takes_a_few_channels_at_a_time() {
+        let (dir, mut db) = server();
+        let ana = device(&db, 1);
+        let on = [(&ana, 1)];
+        let lobby = named(&db, "Lobby");
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        for n in 0..25 {
+            db.execute_batch(&format!(
+                "INSERT INTO channels (id,name,position,created_at) VALUES ('ch{n:02}','c{n}',{n},0);
+                INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES ({0},'w',0,0,'webhook');
+                INSERT INTO webhooks (id,channel_id,name,token_hash,creator,created_at) VALUES ({0},'ch{n:02}','w','',1,0);",
+                HOOK + 1 + n
+            ))
+            .unwrap();
+            act(
+                &mut db,
+                1,
+                &on,
+                gives(&ana, &ana.bundle, &format!("ch{n:02}"), 1, false),
+            )
+            .unwrap();
+        }
+        let look = json!({"op":"webhook.keys","after":null});
+        let some = act(&mut db, 0, &on, look).unwrap();
+        assert!(some.needs.len() >= 19 && some.needs.len() <= 20);
+        let look = json!({"op":"webhook.keys","after":some.reply["next"]});
+        let rest = act(&mut db, 0, &on, look).unwrap();
+        assert_eq!(some.needs.len() + rest.needs.len(), 25);
+        assert!(!rest.reply.contains_key("next"));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
