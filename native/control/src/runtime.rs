@@ -235,7 +235,10 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         banned: std::sync::RwLock::new(Arc::new(banned)),
         files: Some(files),
     };
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let ended = runtime.block_on(async move {
         let certificate = certificate::load(&data, &tls).await.map_err(|e| e.to_string())?;
         let [acceptor, outside] = acceptors(&certificate)?.map(|made| Arc::new(std::sync::RwLock::new(made)));
         let shown = Arc::new(std::sync::RwLock::new(certificate.clone()));
@@ -394,5 +397,11 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             _ = pump => Err(io::Error::other("session owner stopped")),
         };
         result.map_err(Failure::from)
-    })
+    });
+    // Files being written or deleted end well within this. A name server that
+    // doesn't answer can hold a lookup for half a minute, which would be
+    // waited for if the runtime were only dropped. The database is on a
+    // thread of its own.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    ended
 }
