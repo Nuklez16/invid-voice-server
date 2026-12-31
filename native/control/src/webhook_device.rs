@@ -446,10 +446,16 @@ fn held(
     )
     .and_then(|mut s| {
         s.query_row(params![channel, epoch as i64, device], |r| {
+            let giver: Option<i64> = r.get(1)?;
+            let name: Option<String> = r.get(2)?;
             Ok(Held {
                 sender: r.get(0)?,
-                giver: r.get(1)?,
-                name: r.get(2)?,
+                giver,
+                // As the audit log names them.
+                name: name.map(|name| match giver {
+                    Some(giver) => crate::bot::label(giver as u64, &name),
+                    None => name,
+                }),
                 wrap: r.get(3)?,
             })
         })
@@ -566,7 +572,9 @@ pub(super) fn takes(
         return Ok(false);
     };
     let before = (held.as_ref()).and_then(|held| held.secret(&keys, channel, epoch));
-    if before.as_ref().is_some_and(|before| **before == *secret) {
+    let same = before.as_ref().is_some_and(|before| **before == *secret);
+    // A person who gives what a bot gave stands for it from then on.
+    if same && !(held.as_ref()).is_some_and(|held| is_bot(held.giver)) {
         return Ok(false);
     }
     let written = written(tx, channel, epoch)?;
@@ -589,7 +597,7 @@ pub(super) fn takes(
         )?;
         return Ok(false);
     }
-    if let (Some(held), Some(before)) = (&held, &before) {
+    if let (false, Some(held), Some(before)) = (same, &held, &before) {
         let besides = [held.giver, Some(giver)];
         // While neither is shown to be right, a person's word goes before a bot's.
         let by_bot = is_bot(held.giver);
@@ -1739,6 +1747,51 @@ mod tests {
         assert!(give(&mut db, &bot, &lobby, &SECRET));
         assert!(!give(&mut db, &who[1], &lobby, &WRONG));
         assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_person_who_gives_a_bots_key_too_stands_for_it() {
+        let (dir, mut db, lobby, who, bot) = lobby_with_a_bot();
+        let hook = ours(&mut db).device;
+        let kept = |db: &Connection| -> String {
+            db.query_row(
+                "SELECT sender FROM epoch_wraps WHERE device_id=?1",
+                [&hook],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(give(&mut db, &bot, &lobby, &SECRET));
+        assert_eq!(kept(&db), bot.device);
+        assert!(give(&mut db, &who[1], &lobby, &SECRET));
+        assert_eq!(kept(&db), who[1].device);
+        assert!(!give(&mut db, &who[1], &lobby, &SECRET));
+        // So another person's word is no longer enough to replace it.
+        assert!(!give(&mut db, &who[2], &lobby, &WRONG));
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_log_says_that_a_key_was_a_bots() {
+        let (dir, mut db, lobby, who, bot) = lobby_with_a_bot();
+        assert!(give(&mut db, &bot, &lobby, &WRONG));
+        writes(&db, &who[0], &lobby, 1, &SECRET);
+        writes(&db, &who[1], &lobby, 1, &SECRET);
+        look(&mut db);
+        assert_eq!(holds(&mut db, &lobby), None);
+        let log = crate::admin::tests::audited(&db);
+        let log: Vec<_> = (log.iter())
+            .filter(|line| line.contains("webhook.key") && line.contains("Helper"))
+            .collect();
+        assert!(!log.is_empty(), "{log:?}");
+        assert!(
+            log.iter().all(|line| line.contains("Helper (bot)")),
+            "{log:?}"
+        );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

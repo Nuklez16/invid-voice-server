@@ -152,7 +152,7 @@ The `webhooks` event brings its bundle and the ids of the channels that have a w
 
 - A bot's messages don't count, but for those of a bot that made the epoch, and these can only show a secret to be wrong.
 - A secret that a bot gave is right only if it opens messages of two people.
-- A bot's secret never takes the place of one that is held. While neither is shown to be right, a person's takes the place of a bot's.
+- A bot's secret never takes the place of one that is held. While neither is shown to be right, a person's takes the place of a bot's. A person who gives the same secret counts as who gave it from then on.
 - Bots are asked for keys (`e2ee.rekey`, and `e2ee.need` for the webhook device) after everyone else who is connected.
 
 A wrong secret is refused, or dropped if it was held, and another app is asked. A held secret gives way to another only if it is wrong itself, or if the other is right and it isn't. So while nobody else has written, the first wrap stays, and when someone gives a different secret, the audit log records it. It records who gave each key that was stored, too.
