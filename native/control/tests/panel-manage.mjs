@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Store } from "../../../src/store.ts";
 import { CHANNEL_KEYS, SERVER_KEYS } from "../../../src/permissions.ts";
 import { CATEGORY_ICONS } from "../../../src/hub.ts";
-import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
+import { makeIssuer, makeDevice, makeCommit } from "../../../test/helpers.ts";
 
 const [, , program, peer] = process.argv;
 const dir = mkdtempSync(join(tmpdir(), "invid-manage-"));
@@ -124,6 +124,7 @@ try {
     client.limits = (await client.next(r => r.event === "limits")).limits;
     client.emojis = (await client.next(r => r.event === "emojis")).emojis;
     client.deviceId = device.deviceId;
+    client.device = device;
     client.hello = hello;
     client.token = grant.token;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
@@ -177,6 +178,14 @@ try {
   assert.deepEqual(set.overrides, [{ channelId: room.id, target: "everyone", allow: [], deny: ["voice.connect"] }]);
   assert.deepEqual((await good("GET", `/channels/${room.id}/overrides`)).overrides, set.overrides);
   assert.equal((await ana.ask({ op: "channel.join", channelId: room.id })).error, "forbidden");
+
+  // Whoever loses sight of a channel is left out of its next text key, for a change made here too.
+  const keyed = await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", notes.id, 1, [ana.deviceId, ben.deviceId]) });
+  assert.equal(keyed.created, true, JSON.stringify(keyed));
+  await good("PUT", `/channels/${notes.id}/overrides`, { target: mods.id, allow: [], deny: ["channel.view"] });
+  const rekey = await ana.next(r => r.event === "e2ee.rekey");
+  assert.deepEqual([rekey.channelId, rekey.epoch, rekey.devices], [notes.id, 2, [ana.deviceId]]);
+  await good("PUT", `/channels/${notes.id}/overrides`, { target: mods.id, allow: [], deny: [] });
 
   // People: muted, moved, timed out, kicked and banned from the panel, whatever their roles.
   await good("POST", "/members/2/mute", { muted: true });

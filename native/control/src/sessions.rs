@@ -1747,7 +1747,11 @@ impl Sessions {
             Ok(Ok(mut change)) => {
                 let reply = std::mem::take(&mut change.reply);
                 let refusal = change.refusal.take();
+                let rekey = change.rekey.take();
                 self.applied(change);
+                if rekey.is_some() {
+                    self.rekey(rekey).await;
+                }
                 match refusal {
                     Some(refusal) => Err(refusal),
                     None => Ok(reply),
