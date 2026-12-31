@@ -8,7 +8,7 @@
 //! or was refused, is too large or no picture at all, is left out. The post
 //! goes out without it.
 use crate::{
-    address_guard::{Own, Target},
+    address_guard::{Found, Own, Target},
     admin::failed,
     device::Refused,
     history::{random, seal},
@@ -26,7 +26,7 @@ use rustls::{ClientConfig, pki_types::ServerName};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
@@ -34,7 +34,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -63,6 +63,12 @@ const REMEMBERED: Duration = HOUR;
 const FAILED: Duration = Duration::from_secs(60);
 const SHELF: usize = 32 << 20;
 const ENTRIES: usize = 512;
+/// Lookups of one webhook's that have not ended. A name server that says
+/// nothing holds them for longer than the post they were for takes.
+const UNENDED: usize = 2;
+/// The least time for a fetch that says something of the host when it runs
+/// out. With less left, waiting for the server's own turns took the rest.
+const FAIR: Duration = Duration::from_secs(3);
 /// Webhooks whose hours are kept; a server has at most 500.
 const ACCOUNTS: usize = 1024;
 /// Says what asks, but not which program or version.
@@ -97,11 +103,15 @@ enum Why {
     Address,
     /// The server could not tell which addresses are its own.
     Own,
+    /// Nothing says what the server's public address is.
+    Unplaced,
     Connection,
     Status,
     Type,
     Size,
     Slow,
+    /// Its turn never came.
+    Busy,
     /// The webhook used up its hour.
     Spent,
 }
@@ -113,11 +123,15 @@ impl Why {
                 "its address is not one on the public internet, uses a port other than 80 and 443, or could not be looked up"
             }
             Self::Own => "the server could not look up its own domain or public address",
+            Self::Unplaced => {
+                "set this server's public address (publicIp) or domain, so that it knows which address is its own"
+            }
             Self::Connection => "its host could not be reached, or broke off",
             Self::Status => "its host answered with a redirect or an error",
             Self::Type => "it is not a PNG, JPEG, GIF or WebP picture",
             Self::Size => "it is larger than 2 MB",
             Self::Slow => "its host took too long",
+            Self::Busy => "too many others were being fetched",
             Self::Spent => "this webhook had too many pictures within an hour",
         }
     }
@@ -132,6 +146,7 @@ struct Account {
     /// Whether the log says already that it lacks pictures.
     told: bool,
     turns: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
 }
 
 /// A picture remembered, or that there was none.
@@ -162,6 +177,11 @@ impl Kept {
 /// so each message gets a copy, under a key of its own.
 #[derive(Default)]
 struct Memory {
+    /// Whether pictures are fetched, and what the server is reached at.
+    on: bool,
+    names: Vec<String>,
+    /// Why no webhook gets any pictures, once it is in the log.
+    said: Vec<Why>,
     accounts: HashMap<u64, Account>,
     shelf: HashMap<(u64, String), Kept>,
 }
@@ -179,6 +199,7 @@ impl Memory {
             stored: 0,
             told: false,
             turns: Arc::new(Semaphore::new(TURNS)),
+            lookups: Arc::new(Semaphore::new(UNENDED)),
         });
         if over(account) {
             *account = Account {
@@ -188,9 +209,26 @@ impl Memory {
                 stored: 0,
                 told: false,
                 turns: account.turns.clone(),
+                lookups: account.lookups.clone(),
             };
         }
         account
+    }
+
+    /// Takes the settings. Turned off, nothing fetched before is kept.
+    fn follow(&mut self, on: bool, names: Vec<String>) {
+        if (on, &names) != (self.on, &self.names) {
+            self.said.clear();
+        }
+        if !on {
+            self.shelf.clear();
+        }
+        (self.on, self.names) = (on, names);
+    }
+
+    /// Forgets the pictures whose time is over.
+    fn sweep(&mut self, now: Instant) {
+        self.shelf.retain(|_, kept| kept.fresh(now));
     }
 
     /// Counts one more request, if the hour has room for it.
@@ -227,7 +265,11 @@ impl Memory {
     }
 
     fn remember(&mut self, webhook: u64, url: &str, picture: Option<Picture>, now: Instant) {
-        self.shelf.retain(|_, kept| kept.fresh(now));
+        // Turned off while it was fetched.
+        if !self.on {
+            return;
+        }
+        self.sweep(now);
         let kept = Kept {
             at: now,
             used: now,
@@ -249,12 +291,13 @@ impl Memory {
 
 /// What fetches the pictures, for the server's whole life.
 pub(super) struct Gallery {
-    outbound: Mutex<(bool, Vec<String>)>,
     tls: OnceLock<Option<Arc<ClientConfig>>>,
     fetches: Semaphore,
     lookups: Arc<Semaphore>,
     /// Lookups of the server's own names, which nobody else's hold up.
     own: Arc<Semaphore>,
+    /// What those lookups found last.
+    found: Found,
     memory: Mutex<Memory>,
 }
 
@@ -262,11 +305,11 @@ impl Default for Gallery {
     /// Fetches nothing until `follow` has the settings.
     fn default() -> Self {
         Self {
-            outbound: Mutex::default(),
             tls: OnceLock::new(),
             fetches: Semaphore::new(FETCHES),
             lookups: Arc::new(Semaphore::new(LOOKUPS)),
             own: Arc::new(Semaphore::new(TURNS)),
+            found: Found::default(),
             memory: Mutex::default(),
         }
     }
@@ -367,7 +410,27 @@ impl Gallery {
     pub fn follow(&self, now: &Value) {
         let names = (now["names"].as_array().into_iter().flatten())
             .filter_map(|name| name.as_str().map(str::to_owned));
-        *self.outbound.lock().expect("pictures") = (now["on"] == true, names.collect());
+        self.memory().follow(now["on"] == true, names.collect());
+    }
+
+    /// Whether a post's pictures would be fetched.
+    pub fn is_on(&self) -> bool {
+        self.memory().on
+    }
+
+    /// Called once a second, so that nothing is held for longer than it is used.
+    pub fn sweep(&self) {
+        self.memory().sweep(Instant::now());
+    }
+
+    /// Whether no pictures are fetched because nothing says what the server's
+    /// public address is, for the panel.
+    pub async fn is_unplaced(&self) -> bool {
+        let (on, names) = {
+            let memory = self.memory();
+            (memory.on, memory.names.clone())
+        };
+        on && !Own::placed(&names).await
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
@@ -376,20 +439,21 @@ impl Gallery {
 
     /// Fetches and stores the pictures a payload names, and puts their ids in
     /// its embeds. Takes little longer than `DEADLINE`, whatever their hosts do.
+    /// `reached` are the addresses the post came to, which are the server's own.
     pub async fn hang(
         self: &Arc<Self>,
         sessions: &Arc<Sessions>,
         webhook: u64,
+        reached: &[IpAddr],
         payload: &mut Payload,
     ) -> Hung {
         let mut hung = Hung::default();
         let wanted = std::mem::take(&mut payload.pictures);
-        let (on, names) = self.outbound.lock().expect("pictures").clone();
-        let Some(dir) = sessions.storage().filter(|_| on && !wanted.is_empty()) else {
+        let Some(dir) = (sessions.storage()).filter(|_| self.is_on() && !wanted.is_empty()) else {
             return hung;
         };
         let urls = addresses(&wanted);
-        let mut found = self.fetch(webhook, &urls, &names).await;
+        let mut found = self.fetch(webhook, &urls, reached).await;
         for picture in &mut found {
             let size = picture.as_ref().map_or(0, |picture| picture.data.len());
             if size > 0 && !self.memory().stores(webhook, size, Instant::now()) {
@@ -434,7 +498,7 @@ impl Gallery {
         self: &Arc<Self>,
         webhook: u64,
         urls: &[String],
-        names: &[String],
+        reached: &[IpAddr],
     ) -> Vec<Option<Picture>> {
         let deadline = tokio::time::Instant::now() + DEADLINE;
         let known: Vec<Option<Option<Picture>>> = {
@@ -447,11 +511,20 @@ impl Gallery {
         if known.iter().all(Option::is_some) {
             return found;
         }
-        let own = timeout_at(deadline, Own::find(names, &self.own)).await;
-        let Ok(Some(own)) = own else {
+        let names = self.memory().names.clone();
+        let own = Own::find(&names, &self.own, &self.found);
+        let Ok(Some(mut own)) = timeout_at(deadline, own).await else {
             self.tell(webhook, Why::Own);
             return found;
         };
+        // Before `reached` is added: who posts must not be able to say it.
+        if !own.is_placed() {
+            self.tell(webhook, Why::Unplaced);
+            return found;
+        }
+        for ip in reached {
+            own.add(*ip);
+        }
         let (own, mut fetches) = (Arc::new(own), JoinSet::new());
         for (n, url) in urls.iter().enumerate().filter(|(n, _)| known[*n].is_none()) {
             let (gallery, own, url) = (self.clone(), own.clone(), url.clone());
@@ -474,30 +547,53 @@ impl Gallery {
         own: &Own,
         deadline: tokio::time::Instant,
     ) -> Option<Picture> {
-        let turns = self.memory().account(webhook, Instant::now()).turns.clone();
-        // Its own first, so that whoever waits for it holds nobody else up.
-        let turn = async { (turns.acquire().await, self.fetches.acquire().await) };
-        let Ok(_turn) = timeout_at(deadline, turn).await else {
-            self.tell(webhook, Why::Slow);
+        let Some(target) = Target::parse(url) else {
+            (self.memory()).remember(webhook, url, None, Instant::now());
+            self.tell(webhook, Why::Address);
             return None;
         };
-        let got = match Target::parse(url) {
-            None => Err(Why::Address),
-            Some(target) => (timeout_at(deadline, self.get(webhook, &target, own)).await)
-                .unwrap_or(Err(Why::Slow)),
+        let (turns, lookups) = {
+            let mut memory = self.memory();
+            let account = memory.account(webhook, Instant::now());
+            (account.turns.clone(), account.lookups.clone())
         };
-        if got != Err(Why::Spent) {
+        // Its own first, so that whoever waits for them holds nobody else up.
+        let turn = async {
+            let turn = turns.acquire().await;
+            let mut places = Vec::new();
+            if target.is_named() {
+                for lookups in [lookups, self.lookups.clone()] {
+                    places.extend(lookups.acquire_owned().await.ok());
+                }
+            }
+            ((turn, self.fetches.acquire().await), places)
+        };
+        // Its host has nothing to do with that, so it isn't remembered as failed.
+        let Ok((_turn, places)) = timeout_at(deadline, turn).await else {
+            self.tell(webhook, Why::Busy);
+            return None;
+        };
+        let fair = deadline.duration_since(tokio::time::Instant::now()) >= FAIR;
+        let got = self.get(webhook, &target, own, places);
+        let got = (timeout_at(deadline, got).await).unwrap_or(Err(Why::Slow));
+        if got != Err(Why::Spent) && (fair || got != Err(Why::Slow)) {
             (self.memory()).remember(webhook, url, got.clone().ok(), Instant::now());
         }
         got.map_err(|why| self.tell(webhook, why)).ok()
     }
 
-    async fn get(&self, webhook: u64, target: &Target, own: &Own) -> Result<Picture, Why> {
+    async fn get(
+        &self,
+        webhook: u64,
+        target: &Target,
+        own: &Own,
+        places: Vec<OwnedSemaphorePermit>,
+    ) -> Result<Picture, Why> {
         // Counted before its name is looked up, which is a request too.
         if !self.memory().asks(webhook, Instant::now()) {
             return Err(Why::Spent);
         }
-        let at = target.resolve(own, &self.lookups).await;
+        let at = target.resolve(own, places).await;
         let at = at.ok_or(Why::Address)?;
         let tls = self.tls.get_or_init(|| {
             let made = crate::fetch::web_tls(None);
@@ -512,7 +608,20 @@ impl Gallery {
 
     /// Notes in the log that a webhook's messages lack pictures, and why the
     /// first did, once an hour. The address is not said: it may hold secrets.
+    /// What keeps every webhook's away is said once, until the settings change.
     fn tell(&self, webhook: u64, why: Why) {
+        if matches!(why, Why::Own | Why::Unplaced) {
+            let mut memory = self.memory();
+            if !memory.said.contains(&why) {
+                memory.said.push(why);
+                let why = why.text();
+                log::warn(
+                    "server",
+                    format!("Pictures in webhook messages are left out: {why}"),
+                );
+            }
+            return;
+        }
         let told = {
             let mut memory = self.memory();
             std::mem::replace(&mut memory.account(webhook, Instant::now()).told, true)
@@ -599,7 +708,8 @@ async fn ask(
         }
         data.extend_from_slice(&part);
     }
-    Ok(data.into())
+    // Without the room it had to grow in: what is remembered is counted by length.
+    Ok(data.into_boxed_slice().into())
 }
 
 #[cfg(test)]
@@ -661,11 +771,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_picture_is_asked_for_at_the_checked_address_under_its_own_name() {
-        // No resolver knows this name: it is only told to the host.
-        let target = Target::parse("http://pictures.invalid/a%20b.png?x=1#y").unwrap();
+        // Never looked up here: it is only told to the host.
+        let target = Target::parse("http://pictures.example.org/a%20b.png?x=1#y").unwrap();
         let (at, asked) = host(answer("200 OK\r\nContent-Length: 12", PNG), None).await;
         let got = from(&[at], &target, trusting(None), |_| true).await;
-        assert_eq!(got.unwrap(), PNG);
+        let got = got.unwrap();
+        assert_eq!(got, PNG);
+        // It takes no more room than it is counted for.
+        assert_eq!(got.try_into_mut().unwrap().capacity(), PNG.len());
         let asked = asked.await.unwrap().to_ascii_lowercase();
         let mut lines: Vec<&str> = asked.trim_end().lines().collect();
         assert_eq!(lines.remove(0), "get /a%20b.png?x=1 http/1.1");
@@ -676,7 +789,7 @@ mod tests {
             [
                 "accept: image/webp, image/png, image/jpeg, image/gif",
                 "connection: close",
-                "host: pictures.invalid",
+                "host: pictures.example.org",
                 "user-agent: mozilla/5.0 (compatible; webhook picture fetcher)",
             ]
         );
@@ -693,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn over_https_the_certificate_must_be_the_names() {
-        let names = ["pictures.invalid".to_owned()];
+        let names = ["pictures.example.org".to_owned()];
         let (cert, key) = crate::certificate::make_self_signed(&names).unwrap();
         let acceptor = || {
             use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -704,9 +817,9 @@ mod tests {
             crate::discovery::ordinary_acceptor(certs, key).unwrap()
         };
         for (url, trusted, wanted) in [
-            ("https://pictures.invalid/", Some(cert.as_str()), true),
-            ("https://pictures.invalid/", None, false),
-            ("https://other.invalid/", Some(cert.as_str()), false),
+            ("https://pictures.example.org/", Some(cert.as_str()), true),
+            ("https://pictures.example.org/", None, false),
+            ("https://other.example.org/", Some(cert.as_str()), false),
         ] {
             let target = Target::parse(url).unwrap();
             let (at, asked) = host(answer("200 OK", PNG), Some(acceptor())).await;
@@ -740,13 +853,13 @@ mod tests {
             (answer("200 OK", &large[1..]), Ok(LARGEST)),
             (b"nonsense\r\n\r\n".to_vec(), Err(Why::Connection)),
         ] {
-            let target = Target::parse("http://pictures.invalid/").unwrap();
+            let target = Target::parse("http://pictures.example.org/").unwrap();
             let (at, _) = host(answer, None).await;
             let got = from(&[at], &target, trusting(None), |_| true).await;
             assert_eq!(got.map(|data| data.len()), wanted);
         }
         // Nor more than the webhook may have.
-        let target = Target::parse("http://pictures.invalid/").unwrap();
+        let target = Target::parse("http://pictures.example.org/").unwrap();
         let (at, _) = host(answer("200 OK", &large), None).await;
         let got = from(&[at], &target, trusting(None), |_| false).await;
         assert_eq!(got, Err(Why::Spent));
@@ -773,19 +886,36 @@ mod tests {
 
     #[test]
     fn what_is_remembered_is_a_webhooks_own_and_bounded() {
-        let (mut memory, start) = (Memory::default(), Instant::now());
+        let memory = || Memory {
+            on: true,
+            ..Memory::default()
+        };
+        let (mut kept, start) = (memory(), Instant::now());
         let at = |seconds: u64| start + Duration::from_secs(seconds);
-        memory.remember(7, "a", Some(picture(5)), start);
-        memory.remember(7, "b", None, start);
-        assert_eq!(memory.recall(7, "a", at(1)), Some(Some(picture(5))));
-        assert_eq!(memory.recall(7, "b", at(1)), Some(None));
-        assert_eq!(memory.recall(8, "a", at(1)), None);
+        kept.remember(7, "a", Some(picture(5)), start);
+        kept.remember(7, "b", None, start);
+        assert_eq!(kept.recall(7, "a", at(1)), Some(Some(picture(5))));
+        assert_eq!(kept.recall(7, "b", at(1)), Some(None));
+        assert_eq!(kept.recall(8, "a", at(1)), None);
         // What failed is tried again soon, what worked after an hour.
-        assert_eq!(memory.recall(7, "b", at(60)), None);
-        assert_eq!(memory.recall(7, "a", at(3599)), Some(Some(picture(5))));
-        assert_eq!(memory.recall(7, "a", at(3600)), None);
+        assert_eq!(kept.recall(7, "b", at(60)), None);
+        assert_eq!(kept.recall(7, "a", at(3599)), Some(Some(picture(5))));
+        assert_eq!(kept.recall(7, "a", at(3600)), None);
 
-        let mut memory = Memory::default();
+        // And by itself, without another picture coming.
+        kept.sweep(at(3599));
+        assert_eq!(kept.shelf.len(), 1);
+        kept.sweep(at(3600));
+        assert!(kept.shelf.is_empty());
+        // Turned off, all of it goes, and what was on its way isn't kept.
+        kept.remember(7, "a", Some(picture(5)), start);
+        kept.follow(true, vec!["a.example.org".into()]);
+        assert_eq!(kept.shelf.len(), 1);
+        kept.follow(false, Vec::new());
+        kept.remember(7, "b", Some(picture(5)), start);
+        assert!(kept.shelf.is_empty());
+
+        let mut memory = memory();
         for n in 0..16 {
             memory.remember(7, &n.to_string(), Some(picture(LARGEST)), at(n));
         }
@@ -798,6 +928,53 @@ mod tests {
             memory.remember(9, &format!("x{n}"), None, at(23));
         }
         assert!(memory.shelf.len() <= ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_the_servers_own_turns_is_not_taken_for_failed() {
+        let gallery = Gallery::default();
+        gallery.follow(&json!({"on":true,"names":[]}));
+        let one = async |webhook: u64, url: &str| {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+            (gallery.one(webhook, url, &Own::default(), deadline)).await
+        };
+        let known = |webhook, url: &str| gallery.memory().recall(webhook, url, Instant::now());
+        let (named, plain) = ("http://pictures.example.org/", "http://127.0.0.1/");
+        // Its lookups from before have not ended: no other webhook's wait for them.
+        let own = (gallery.memory().account(7, Instant::now()).lookups).clone();
+        let held = own.try_acquire_many_owned(UNENDED as u32).unwrap();
+        assert_eq!(one(7, named).await, None);
+        assert_eq!(known(7, named), None);
+        assert_eq!(gallery.lookups.available_permits(), LOOKUPS);
+        assert_eq!(gallery.fetches.available_permits(), FETCHES);
+        // An address needs no lookup, and this one is refused for good reason.
+        assert_eq!(one(7, plain).await, None);
+        assert_eq!(known(7, plain), Some(None));
+        drop(held);
+        // Everyone's lookups, then everyone's fetches.
+        let held = gallery.lookups.acquire_many(LOOKUPS as u32).await.unwrap();
+        assert_eq!(one(8, named).await, None);
+        drop(held);
+        let held = gallery.fetches.acquire_many(FETCHES as u32).await.unwrap();
+        assert_eq!(one(8, plain).await, None);
+        drop(held);
+        assert_eq!((known(8, named), known(8, plain)), (None, None));
+        assert_eq!(gallery.memory().accounts[&8].asked, 0);
+        assert_eq!(gallery.memory().accounts[&7].asked, 1);
+    }
+
+    #[tokio::test]
+    async fn without_knowing_its_own_address_the_server_asks_no_one() {
+        let gallery = Arc::new(Gallery::default());
+        gallery.follow(&json!({"on":true,"names":["voice.invalid"]}));
+        let urls = ["http://8.8.8.8/".to_owned()];
+        for webhook in [7, 8] {
+            let found = gallery.fetch(webhook, &urls, &[]);
+            assert_eq!(found.await, [None]);
+        }
+        let memory = gallery.memory();
+        assert!(memory.accounts.is_empty() && memory.shelf.is_empty());
+        assert_eq!(memory.said, [Why::Own]);
     }
 
     #[test]

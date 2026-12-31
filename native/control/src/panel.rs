@@ -1178,9 +1178,10 @@ impl Panel {
                     found.remove("integrationsPort").unwrap_or_default(),
                 );
                 let problem = self.sessions.integrations.problem();
+                let unplaced = self.sessions.pictures.is_unplaced().await;
                 Ok(send(
                     StatusCode::OK,
-                    &json!({"webhooks": webhooks, "port": port, "problem": problem}),
+                    &json!({"webhooks": webhooks, "port": port, "problem": problem, "needsAddress": unplaced}),
                 ))
             }
             (&Method::DELETE, ["webhooks", id]) if number(id).is_some() => {

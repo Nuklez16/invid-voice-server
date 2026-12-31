@@ -3673,6 +3673,7 @@ impl Sessions {
     /// negotiations on and release places nobody came back for.
     pub(super) fn expire(&self) {
         let now = Instant::now();
+        self.pictures.sweep();
         let mut entries = self.entries.lock().expect("sessions");
         entries.retain(|_, e| e.deadline.is_none_or(|d| d > now));
         let mut voice = self.voice.lock().expect("voice");

@@ -24,7 +24,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     io,
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -160,6 +160,7 @@ async fn serve(
         let came = Came {
             from: source(peer.ip()),
             to: port,
+            at: socket.local_addr().ok().map(|at| at.ip()),
         };
         let Some(place) = desk.place(came.from) else {
             continue;
@@ -189,11 +190,21 @@ async fn serve(
     }
 }
 
-/// The address a connection came from, as `source` has it, and the port.
+/// The address a connection came from, as `source` has it, and the port and
+/// address it came to.
 #[derive(Clone, Copy)]
 struct Came {
     from: IpAddr,
     to: u16,
+    at: Option<IpAddr>,
+}
+
+/// The address in a request's `Host`, when that isn't a name.
+fn named(headers: &HeaderMap) -> Option<IpAddr> {
+    let host = headers.get(header::HOST)?.to_str().ok()?.trim();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let at = host.parse::<SocketAddr>().map(|at| at.ip());
+    at.or_else(|_| bare.parse()).ok()
 }
 
 /// Whom failures and connections are counted for: an IPv4 address, or the network of an IPv6
@@ -626,7 +637,7 @@ impl Desk {
         }
         let pace = (self.buckets.lock().expect("buckets")).take(id, Instant::now());
         let mut reply = match pace.fits {
-            true => self.take((id, &hash), parts, sent, came.to).await,
+            true => self.take((id, &hash), parts, sent, came).await,
             false => limited(pace.seconds()),
         };
         if reply.status() == StatusCode::UNAUTHORIZED {
@@ -669,7 +680,13 @@ impl Desk {
     }
 
     /// Reads a post whose token was right, and makes it.
-    async fn take(&self, webhook: (u64, &str), parts: &Parts, sent: &mut Sent, port: u16) -> Reply {
+    async fn take(
+        &self,
+        webhook: (u64, &str),
+        parts: &Parts,
+        sent: &mut Sent,
+        came: Came,
+    ) -> Reply {
         if threaded(parts.uri.query()) {
             let message = "This server doesn't post in threads. Leave thread_id out of the address to post in the channel.";
             return refuse(StatusCode::BAD_REQUEST, 0, message);
@@ -697,7 +714,8 @@ impl Desk {
             Ok(payload) => payload,
             Err((code, message)) => return refuse(StatusCode::BAD_REQUEST, code, &message),
         };
-        match self.post(webhook, payload, port).await {
+        let reached = came.at.into_iter().chain(named(&parts.headers)).collect();
+        match self.post(webhook, payload, came.to, reached).await {
             Ok(message) if waits(parts.uri.query()) => send(StatusCode::OK, &posted(&message)),
             Ok(_) => {
                 let mut reply = Response::new(Full::default());
@@ -715,27 +733,29 @@ impl Desk {
         (webhook, hash): (u64, &str),
         mut payload: Payload,
         port: u16,
+        reached: Vec<IpAddr>,
     ) -> Result<Value, Reply> {
         let (sessions, working) = (self.sessions.clone(), self.working.clone());
         let hash = hash.to_owned();
         let work = async move {
-            let gallery = sessions.pictures.clone();
-            let hung = gallery.hang(&sessions, webhook, &mut payload).await;
-            let _turn = working.acquire_owned().await;
             // The body may have taken a while: the operator may have stopped
             // the server or closed this port since.
-            if let Some(refused) = closed(&sessions, port) {
-                return Err(refused);
-            }
-            let post = Post {
+            let open = || closed(&sessions, port).map_or(Ok(()), Err);
+            let mut post = Post {
                 webhook,
                 hash,
-                body: payload.body,
-                name: payload.name,
-                avatar: hung.avatar,
-                embeds: payload.embeds,
-                pictures: hung.pictures,
+                body: std::mem::take(&mut payload.body),
+                name: payload.name.take(),
+                embeds: payload.embeds.clone(),
+                ..Post::default()
             };
+            let gallery = sessions.pictures.clone();
+            let hung = (gallery.hang(&sessions, webhook, &reached, &mut payload)).await;
+            let _turn = working.acquire().await;
+            open()?;
+            post.avatar = hung.avatar;
+            post.embeds = payload.embeds;
+            post.pictures = hung.pictures;
             let message = sessions.webhook_post(post).await.map_err(unposted)?;
             if let Some(files) = hung.files {
                 files.taken();
@@ -749,6 +769,23 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_a_post_was_sent_to_is_read_from_its_host() {
+        for (host, wanted) in [
+            ("198.41.0.4", Some("198.41.0.4")),
+            ("198.41.0.4:9989", Some("198.41.0.4")),
+            ("[2a00::1]", Some("2a00::1")),
+            ("[2a00::1]:9989", Some("2a00::1")),
+            ("voice.example.org:9989", None),
+            ("", None),
+        ] {
+            let headers = HeaderMap::from_iter([(header::HOST, host.parse().unwrap())]);
+            let wanted = wanted.map(|ip| ip.parse::<IpAddr>().unwrap());
+            assert_eq!(named(&headers), wanted, "{host}");
+        }
+        assert_eq!(named(&HeaderMap::new()), None);
+    }
 
     #[test]
     fn five_posts_fit_in_two_seconds() {

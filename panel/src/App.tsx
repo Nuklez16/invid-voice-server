@@ -1543,10 +1543,11 @@ function SettingsTab({ onSignedOut }: TabProps) {
 
 /** Every webhook, made in the app; here they can only be deleted. */
 function WebhookList({ channels, onSignedOut }: TabProps & { channels: Channel[] }) {
-  const [data, loadError, refresh] = usePolled(() => api<{ webhooks: Webhook[]; port: number; problem: string }>("/webhooks"), onSignedOut);
+  const [data, loadError, refresh] = usePolled(() => api<{ webhooks: Webhook[]; port: number; problem: string; needsAddress: boolean }>("/webhooks"), onSignedOut);
   const [act, error, busy] = useAction(refresh);
   return (
     <>
+      {data?.needsAddress && data.port > 0 && <Notice tone="warn">Set this server's public address to let webhooks show pictures. Without it the server can't tell which address is its own, so it fetches none.</Notice>}
       <Notice>{loadError || error || data?.problem}</Notice>
       {data && data.webhooks.length > 0 && data.port === 0 && <Notice tone="warn">The webhook port is off, so nothing can be posted to these webhooks.</Notice>}
       {!data ? null : !data.webhooks.length ? <p class="muted">No webhooks.</p> : (
