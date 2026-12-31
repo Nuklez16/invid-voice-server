@@ -19,6 +19,7 @@ import {
   type ServiceInfo,
   type UpdateInfo,
   type Settings,
+  type Webhook,
 } from "./api";
 import { guessAddress, inviteLink, isLocal, linkAddress } from "./link";
 import logo from "./logo.svg";
@@ -1472,6 +1473,15 @@ function SettingsTab({ onSignedOut }: TabProps) {
         </Field>
       </Card>
 
+      <Card title="Webhooks">
+        <p class="muted">Webhooks let other programs post in a channel. People with Manage webhooks make them in the app. They post over HTTPS to this server's public address or domain, on a port of its own that takes nothing else. Open that port for TCP in your firewall.</p>
+        <Field label="Webhook port (TCP)" hint="0 is off. Takes effect when you save, without a restart. It can't be the app port or the panel port.">
+          <input class="input" type="number" min={0} max={65535} required {...text("integrationsPort")} />
+        </Field>
+        {form.tlsMode === "self-signed" && <p class="muted">This server's certificate is self-signed. Outside services that check certificates, such as GitHub, refuse it: for those, choose Let's Encrypt or your own certificate below.</p>}
+        <WebhookList channels={channels} onSignedOut={onSignedOut} />
+      </Card>
+
       <Card title="Invite links">
         <Field label="Website for short links" hint="It keeps the address and invite behind each link you get under People. Leave it empty to use direct links only.">
           <input class="input" placeholder="Direct links only" {...text("inviteSite")} />
@@ -1524,6 +1534,37 @@ function SettingsTab({ onSignedOut }: TabProps) {
         <button type="button" class="button" disabled={busy} onClick={() => void restart()}>Restart server</button>
       </div>
     </form>
+  );
+}
+
+/** Every webhook, made in the app; here they can only be deleted. */
+function WebhookList({ channels, onSignedOut }: TabProps & { channels: Channel[] }) {
+  const [data, loadError, refresh] = usePolled(() => api<{ webhooks: Webhook[]; port: number; problem: string }>("/webhooks"), onSignedOut);
+  const [act, error, busy] = useAction(refresh);
+  return (
+    <>
+      <Notice>{loadError || error || data?.problem}</Notice>
+      {data && data.webhooks.length > 0 && data.port === 0 && <Notice tone="warn">The webhook port is off, so nothing can be posted to these webhooks.</Notice>}
+      {!data ? null : !data.webhooks.length ? <p class="muted">No webhooks.</p> : (
+        <table class="table">
+          <thead><tr><th>Name</th><th>Channel</th><th>Made by</th><th>Last used</th><th>Ready</th><th /></tr></thead>
+          <tbody>
+            {data.webhooks.map((webhook) => (
+              <tr key={webhook.id}>
+                <td>{webhook.name}</td>
+                <td class="muted">{channels.find((channel) => channel.id === webhook.channelId)?.name ?? webhook.channelId}</td>
+                <td class="muted">{webhook.creator.username || webhook.creator.id}</td>
+                <td class="muted">{webhook.lastUsed === null ? "Never" : when(webhook.lastUsed)}</td>
+                <td class="muted">{webhook.ready ? "Yes" : "Waiting for the channel's key"}</td>
+                <td class="table__actions">
+                  <button type="button" class="button button--sm is-danger" disabled={busy} onClick={() => { if (confirm(`Delete the webhook ${webhook.name}? Programs that use it can't post any more. Its messages stay.`)) void act(() => api(`/webhooks/${webhook.id}`, { method: "DELETE" })); }}>Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
   );
 }
 

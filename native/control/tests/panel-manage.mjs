@@ -639,6 +639,38 @@ try {
   assert.deepEqual([cleared.settings.afkChannel, cleared.settings.afkMinutes], ["", 25]);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.isAfk));
 
+  // Webhooks are made in the app; the panel lists and deletes them, and turns the port they are posted to on and off.
+  assert.deepEqual(await good("GET", "/webhooks"), { status: 200, webhooks: [], port: 0, problem: "" });
+  await good("POST", "/members/1/admin", { admin: true });
+  const hook = await ana.ask({ op: "webhook.create", name: "GitHub", channelId: notes.id });
+  assert.equal(hook.ok, true, JSON.stringify(hook));
+  const told = await ana.next(r => r.event === "webhooks" && r.channels.includes(notes.id));
+  assert.equal(told.integrationsPort, 0);
+  assert.deepEqual((await good("GET", "/webhooks")).webhooks, [hook.webhook]);
+  const outside = await freePort();
+  refused(await api("PUT", "/settings", { integrationsPort: clientPort }), 400, "invalid", "The webhook port can't be the same as the app port.");
+  assert.equal((await good("PUT", "/settings", { integrationsPort: outside })).restartNeeded, false);
+  await ana.next(r => r.event === "webhooks" && r.integrationsPort === outside);
+  assert.equal((await good("GET", "/webhooks")).port, outside);
+  assert.equal((await good("PUT", "/settings", { integrationsPort: 0 })).settings.integrationsPort, 0);
+  await ana.next(r => r.event === "webhooks" && r.integrationsPort === 0);
+  // A port something else has is a problem the panel shows.
+  const holder = createServer().listen(0, "0.0.0.0");
+  await once(holder, "listening");
+  await good("PUT", "/settings", { integrationsPort: holder.address().port });
+  for (const end = Date.now() + 5000; !(await good("GET", "/webhooks")).problem; await sleep(50)) assert(Date.now() < end, "the panel never said the port is taken");
+  const { warnings } = await good("GET", "/overview");
+  assert(warnings.some(w => w.startsWith(`The webhook port ${holder.address().port} could not be opened: `)), warnings);
+  holder.close();
+  await good("PUT", "/settings", { integrationsPort: 0 });
+  await good("DELETE", `/webhooks/${hook.webhook.id}`);
+  await ana.next(r => r.event === "webhooks" && !r.channels.includes(notes.id));
+  refused(await api("DELETE", `/webhooks/${hook.webhook.id}`), 404, "not_found", "That webhook no longer exists.");
+  refused(await api("DELETE", "/webhooks/x"), 404, "not_found", "Not found.");
+  refused(await api("POST", "/webhooks", { name: "x", channelId: notes.id }), 404, "not_found", "Not found.");
+  assert.deepEqual((await good("GET", "/webhooks")).webhooks, []);
+  await good("POST", "/members/1/admin", { admin: false });
+
   // A channel deleted from the panel goes for everyone.
   await good("DELETE", `/channels/${notes.id}`);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
@@ -669,7 +701,7 @@ try {
   for (const client of many) client.process.kill();
   const entries = (await good("GET", "/audit")).entries;
   const audit = entries.map(e => `${e.actor}|${e.action}`);
-  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move"]) {
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move", "webhook.delete"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
   }
   // Names rather than numbers, and a channel password said to change but never shown.
