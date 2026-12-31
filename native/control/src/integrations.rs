@@ -3,7 +3,6 @@
 //! connect on, because it takes the ordinary TLS 1.3 those programs speak. It
 //! answers `POST /api/webhooks/{id}/{token}` and nothing else.
 use crate::{
-    admission::{Attempt, Error, Limits},
     log,
     sessions::Sessions,
     webhook_device::{Post, Unposted},
@@ -36,8 +35,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-/// Connections open at once; more are closed as they come.
+/// Connections open at once, and how many of them from one address; more are
+/// closed as they come.
 const CONNECTIONS: usize = 64;
+const EACH: usize = 8;
 /// How many of those the database works for at once. Its queue is short and
 /// everyone's, so what comes in here must not fill it.
 const WORKING: usize = 4;
@@ -50,8 +51,11 @@ const DRAIN: usize = 1 << 20;
 const STEP: Duration = Duration::from_secs(5);
 const READ: Duration = Duration::from_secs(10);
 const WHOLE: Duration = Duration::from_secs(30);
-/// Wrong ids and tokens from one address in ten minutes.
+/// Different wrong ids and tokens from one address in ten minutes, and how many
+/// addresses they are remembered for.
 const FAILURES: usize = 20;
+const REMEMBERED: Duration = Duration::from_secs(600);
+const SOURCES: usize = 4096;
 /// Posts to one webhook in each window.
 const BURST: u32 = 5;
 const WINDOW: Duration = Duration::from_secs(2);
@@ -87,6 +91,16 @@ impl Door {
         self.problem.lock().expect("integrations").clone()
     }
 
+    /// Follows the port as it changes.
+    pub fn subscribe(&self) -> watch::Receiver<u16> {
+        self.port.subscribe()
+    }
+
+    /// Whether posts are taken on `port` now.
+    fn is_at(&self, port: u16) -> bool {
+        *self.port.borrow() == port
+    }
+
     fn set_problem(&self, problem: String) {
         *self.problem.lock().expect("integrations") = problem;
     }
@@ -100,7 +114,7 @@ pub(super) async fn run(
 ) {
     let desk = Arc::new(Desk::new(sessions.clone()));
     let door = &sessions.integrations;
-    let mut wanted = door.port.subscribe();
+    let mut wanted = door.subscribe();
     loop {
         let port = *wanted.borrow_and_update();
         if port == 0 {
@@ -113,7 +127,7 @@ pub(super) async fn run(
                 door.set_problem(String::new());
                 log::info("server", format!("Webhooks are taken on port {port} (TLS)"));
                 tokio::select! {
-                    () = serve(&desk, &acceptor, &listener) => {}
+                    () = serve(&desk, &acceptor, &listener, port) => {}
                     _ = wanted.changed() => {}
                 }
                 log::info("server", format!("Port {port} is closed to webhooks"));
@@ -130,20 +144,30 @@ pub(super) async fn run(
     }
 }
 
-async fn serve(desk: &Arc<Desk>, acceptor: &RwLock<TlsAcceptor>, listener: &TcpListener) {
+async fn serve(
+    desk: &Arc<Desk>,
+    acceptor: &RwLock<TlsAcceptor>,
+    listener: &TcpListener,
+    port: u16,
+) {
     loop {
         // A connection that fails before it is accepted is the peer's problem.
         let Ok((socket, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let Ok(permit) = desk.connections.clone().try_acquire_owned() else {
+        // Refused before the handshake, which costs more than all the rest.
+        let came = Came {
+            from: source(peer.ip()),
+            to: port,
+        };
+        let Some(place) = desk.place(came.from) else {
             continue;
         };
         let tls = acceptor.read().expect("tls").clone();
-        let (desk, peer) = (desk.clone(), source(peer.ip()));
+        let desk = desk.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let _place = place;
             let Ok(Ok(stream)) = timeout(STEP, tls.accept(socket)).await else {
                 return;
             };
@@ -157,7 +181,7 @@ async fn serve(desk: &Arc<Desk>, acceptor: &RwLock<TlsAcceptor>, listener: &TcpL
                     TokioIo::new(stream),
                     service_fn(move |request| {
                         let desk = desk.clone();
-                        async move { Ok::<_, Infallible>(desk.answer(request, peer).await) }
+                        async move { Ok::<_, Infallible>(desk.answer(request, came).await) }
                     }),
                 );
             let _ = timeout(WHOLE, conn).await;
@@ -165,12 +189,83 @@ async fn serve(desk: &Arc<Desk>, acceptor: &RwLock<TlsAcceptor>, listener: &TcpL
     }
 }
 
-/// Whom failures are counted for: an IPv4 address, or the network of an IPv6
+/// The address a connection came from, as `source` has it, and the port.
+#[derive(Clone, Copy)]
+struct Came {
+    from: IpAddr,
+    to: u16,
+}
+
+/// Whom failures and connections are counted for: an IPv4 address, or the network of an IPv6
 /// one (/64), whose every address its owner has.
 fn source(peer: IpAddr) -> IpAddr {
     match peer.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
         ip => ip,
+    }
+}
+
+/// An id and token that were wrong.
+struct Wrong {
+    at: Instant,
+    webhook: u64,
+    hash: String,
+}
+
+impl Wrong {
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < REMEMBERED
+    }
+}
+
+/// What was wrong lately, by the address it came from, the oldest first. Apart
+/// from sign-in's count, so that a program with an old address can't lock out
+/// people signing in from the same network.
+#[derive(Default)]
+struct Wrongs(HashMap<IpAddr, Vec<Wrong>>);
+
+impl Wrongs {
+    /// How long an address that is shut out has to wait.
+    fn wait(&self, from: IpAddr, now: Instant) -> Option<Duration> {
+        let mut fresh = (self.0.get(&from)?.iter()).filter(|wrong| wrong.fresh(now));
+        let oldest = fresh.next()?;
+        (fresh.count() + 1 >= FAILURES)
+            .then(|| (oldest.at + REMEMBERED).saturating_duration_since(now))
+    }
+
+    /// Whether this address was told already that these are wrong. They stay
+    /// wrong: ids are never used again, and tokens are random.
+    fn has(&self, from: IpAddr, webhook: u64, hash: &str, now: Instant) -> bool {
+        (self.0.get(&from).into_iter().flatten())
+            .any(|wrong| wrong.fresh(now) && wrong.webhook == webhook && wrong.hash == hash)
+    }
+
+    /// Counts these once, however often they come: a program left with an old
+    /// address must not shut out the others on its network.
+    fn note(&mut self, from: IpAddr, webhook: u64, hash: &str, now: Instant) {
+        if self.0.len() >= SOURCES && !self.0.contains_key(&from) {
+            self.0
+                .retain(|_, wrongs| wrongs.iter().any(|wrong| wrong.fresh(now)));
+            // Someone with many addresses filled it: whoever did least is forgotten.
+            if self.0.len() >= SOURCES {
+                let least = (self.0.iter())
+                    .min_by_key(|(_, wrongs)| (wrongs.len(), wrongs.last().map(|wrong| wrong.at)))
+                    .map(|(from, _)| *from);
+                least.map(|from| self.0.remove(&from));
+            }
+        }
+        if self.has(from, webhook, hash, now) {
+            return;
+        }
+        let wrongs = self.0.entry(from).or_default();
+        wrongs.retain(|wrong| wrong.fresh(now));
+        if wrongs.len() < FAILURES {
+            wrongs.push(Wrong {
+                at: now,
+                webhook,
+                hash: hash.to_owned(),
+            });
+        }
     }
 }
 
@@ -276,6 +371,24 @@ fn wrong_token() -> Reply {
     refuse(StatusCode::UNAUTHORIZED, 50027, "Invalid Webhook Token")
 }
 
+/// Why no post that came to `port` is taken now, if none is.
+fn closed(sessions: &Sessions, port: u16) -> Option<Reply> {
+    let message = if !sessions.enabled() {
+        "This server is stopped."
+    } else if !sessions.integrations.is_at(port) {
+        "This server no longer takes webhooks on this port."
+    } else {
+        return None;
+    };
+    let reply = refuse(StatusCode::SERVICE_UNAVAILABLE, 0, message);
+    Some(later(reply, 30))
+}
+
+/// What a step that broke off is answered with.
+fn broken() -> Unposted {
+    Unposted::Unavailable("The server ran into a problem.".into())
+}
+
 fn unposted(why: Unposted) -> Reply {
     use StatusCode as Is;
     match why {
@@ -341,7 +454,14 @@ fn too_large() -> Reply {
     )
 }
 
-async fn read(body: &mut Incoming) -> Result<Vec<u8>, Reply> {
+/// A request's body. Who waits to be told to go on (`Expect`) has sent nothing
+/// to read.
+struct Sent {
+    body: Incoming,
+    coming: bool,
+}
+
+async fn read(Sent { body, .. }: &mut Sent) -> Result<Vec<u8>, Reply> {
     let all = async {
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -388,36 +508,74 @@ async fn pictures(_payload: &mut Payload) -> (Option<String>, Vec<Value>) {
 /// What answers on the integrations port, and what it remembers of who asked.
 struct Desk {
     sessions: Arc<Sessions>,
-    connections: Arc<Semaphore>,
+    /// How many connections are open from each address.
+    connections: Mutex<HashMap<IpAddr, usize>>,
     working: Arc<Semaphore>,
-    /// Wrong ids and tokens. Apart from sign-in's, so that a program with an
-    /// old address can't lock out people signing in from the same network.
-    failures: Mutex<Limits>,
+    wrongs: Mutex<Wrongs>,
     buckets: Mutex<Buckets>,
+}
+
+/// One of the connections that may be open, for as long as it is held.
+struct Place {
+    desk: Arc<Desk>,
+    from: IpAddr,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.desk.connections.lock().expect("connections");
+        if let Some(count) = open.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.from);
+            }
+        }
+    }
 }
 
 impl Desk {
     fn new(sessions: Arc<Sessions>) -> Self {
         Self {
             sessions,
-            connections: Arc::new(Semaphore::new(CONNECTIONS)),
+            connections: Mutex::default(),
             working: Arc::new(Semaphore::new(WORKING)),
-            failures: Mutex::new(Limits::new(FAILURES, FAILURES + CONNECTIONS)),
+            wrongs: Mutex::default(),
             buckets: Mutex::default(),
         }
     }
 
-    async fn answer(&self, request: Request<Incoming>, peer: IpAddr) -> Reply {
-        let (parts, mut body) = request.into_parts();
-        let reply = self.route(&parts, &mut body, peer).await;
-        // Who waits to be told to go on (`Expect`) has sent nothing to read.
-        if !body.is_end_stream() && !parts.headers.contains_key(header::EXPECT) {
-            drain(&mut body).await;
+    /// Room for a connection from `from`, unless it is shut out or there is none.
+    fn place(self: &Arc<Self>, from: IpAddr) -> Option<Place> {
+        if (self.wrongs.lock().expect("wrongs"))
+            .wait(from, Instant::now())
+            .is_some()
+        {
+            return None;
+        }
+        let mut open = self.connections.lock().expect("connections");
+        let mine = open.get(&from).copied().unwrap_or(0);
+        if mine >= EACH || open.values().sum::<usize>() >= CONNECTIONS {
+            return None;
+        }
+        open.insert(from, mine + 1);
+        Some(Place {
+            desk: self.clone(),
+            from,
+        })
+    }
+
+    async fn answer(self: &Arc<Self>, request: Request<Incoming>, came: Came) -> Reply {
+        let (parts, body) = request.into_parts();
+        let coming = !parts.headers.contains_key(header::EXPECT);
+        let mut sent = Sent { body, coming };
+        let reply = self.route(&parts, &mut sent, came).await;
+        if sent.coming && !sent.body.is_end_stream() {
+            drain(&mut sent.body).await;
         }
         reply
     }
 
-    async fn route(&self, parts: &Parts, body: &mut Incoming, peer: IpAddr) -> Reply {
+    async fn route(self: &Arc<Self>, parts: &Parts, sent: &mut Sent, came: Came) -> Reply {
         let Some((id, token)) = address(parts.uri.path()) else {
             return refuse(StatusCode::NOT_FOUND, 0, "404: Not Found");
         };
@@ -428,59 +586,59 @@ impl Desk {
             reply.headers_mut().insert(header::ALLOW, allowed);
             return reply;
         }
-        if !self.sessions.enabled() {
-            let message = "This server is stopped.";
-            return later(refuse(StatusCode::SERVICE_UNAVAILABLE, 0, message), 30);
+        if let Some(refused) = closed(&self.sessions, came.to) {
+            return refused;
         }
-        let hash = match self.admit(id, token, peer).await {
-            Ok(hash) => hash,
-            Err(refused) => return refused,
-        };
+        let hash = crate::webhook::hashed(token);
+        if let Err(refused) = self.admit(id, &hash, came.from).await {
+            return refused;
+        }
         let pace = (self.buckets.lock().expect("buckets")).take(id, Instant::now());
         let mut reply = match pace.fits {
-            true => self.take((id, hash), parts, body).await,
+            true => self.take((id, &hash), parts, sent, came.to).await,
             false => limited(pace.seconds()),
         };
         if reply.status() == StatusCode::UNAUTHORIZED {
             // Replaced after it was checked: as if it had been wrong at once.
-            if let Ok(mut attempt) = Attempt::begin(&self.failures, peer) {
-                attempt.failed = true;
-            }
+            (self.wrongs.lock().expect("wrongs")).note(came.from, id, &hash, Instant::now());
             return reply;
         }
         pace.note(&mut reply);
         reply
     }
 
-    /// Checks the token, and answers its hash for the post to come with. Wrong
-    /// ones count against the address they come from.
-    async fn admit(&self, id: u64, token: &str, peer: IpAddr) -> Result<String, Reply> {
-        let mut attempt = Attempt::begin(&self.failures, peer).map_err(|why| match why {
-            Error::SlowDown => {
-                let wait = (self.failures.lock().expect("limits")).wait(peer, Instant::now());
-                limited(wait.as_secs_f64().ceil().max(1.0))
+    /// Checks the token. Wrong ones count against the address they come from.
+    async fn admit(self: &Arc<Self>, id: u64, hash: &str, from: IpAddr) -> Result<(), Reply> {
+        {
+            let (wrongs, now) = (self.wrongs.lock().expect("wrongs"), Instant::now());
+            if let Some(wait) = wrongs.wait(from, now) {
+                return Err(limited(wait.as_secs_f64().ceil().max(1.0)));
             }
-            _ => unposted(Unposted::Unavailable(
-                "The server is busy. Try again.".into(),
-            )),
-        })?;
-        // Whoever hangs up before the answer doesn't get it for free.
-        attempt.failed = true;
-        let hash = crate::webhook::hashed(token);
-        let known = {
-            let _turn = self.working.acquire().await;
-            self.sessions.webhook_known(id, &hash).await
+            if wrongs.has(from, id, hash, now) {
+                return Err(wrong_token());
+            }
+        }
+        let turn = self.working.clone().acquire_owned().await;
+        // Once begun it is counted, even if whoever asked hangs up.
+        let (desk, hash) = (self.clone(), hash.to_owned());
+        let check = async move {
+            let _turn = turn;
+            let known = desk.sessions.webhook_known(id, &hash).await;
+            if known == Ok(false) {
+                (desk.wrongs.lock().expect("wrongs")).note(from, id, &hash, Instant::now());
+            }
+            known
         };
-        attempt.failed = known == Ok(false);
-        match known {
-            Ok(true) => Ok(hash),
-            Ok(false) => Err(wrong_token()),
-            Err(why) => Err(unposted(why)),
+        match tokio::spawn(check).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(wrong_token()),
+            Ok(Err(why)) => Err(unposted(why)),
+            Err(_) => Err(unposted(broken())),
         }
     }
 
     /// Reads a post whose token was right, and makes it.
-    async fn take(&self, webhook: (u64, String), parts: &Parts, body: &mut Incoming) -> Reply {
+    async fn take(&self, webhook: (u64, &str), parts: &Parts, sent: &mut Sent, port: u16) -> Reply {
         match kind(&parts.headers).as_str() {
             "application/json" => {}
             "multipart/form-data" => {
@@ -493,10 +651,10 @@ impl Desk {
                 return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, 0, message);
             }
         }
-        if body.size_hint().lower() > BODY as u64 {
+        if sent.body.size_hint().lower() > BODY as u64 {
             return too_large();
         }
-        let bytes = match read(body).await {
+        let bytes = match read(sent).await {
             Ok(bytes) => bytes,
             Err(refused) => return refused,
         };
@@ -504,14 +662,14 @@ impl Desk {
             Ok(payload) => payload,
             Err((code, message)) => return refuse(StatusCode::BAD_REQUEST, code, &message),
         };
-        match self.post(webhook, payload).await {
+        match self.post(webhook, payload, port).await {
             Ok(message) if waits(parts.uri.query()) => send(StatusCode::OK, &posted(&message)),
             Ok(_) => {
                 let mut reply = Response::new(Full::default());
                 *reply.status_mut() = StatusCode::NO_CONTENT;
                 reply
             }
-            Err(why) => unposted(why),
+            Err(refused) => refused,
         }
     }
 
@@ -519,13 +677,20 @@ impl Desk {
     /// up, or a message already stored would never be sent to anyone.
     async fn post(
         &self,
-        (webhook, hash): (u64, String),
+        (webhook, hash): (u64, &str),
         mut payload: Payload,
-    ) -> Result<Value, Unposted> {
+        port: u16,
+    ) -> Result<Value, Reply> {
         let (sessions, working) = (self.sessions.clone(), self.working.clone());
+        let hash = hash.to_owned();
         let work = async move {
             let (avatar, pictures) = pictures(&mut payload).await;
             let _turn = working.acquire_owned().await;
+            // The body may have taken a while: the operator may have stopped
+            // the server or closed this port since.
+            if let Some(refused) = closed(&sessions, port) {
+                return Err(refused);
+            }
             let post = Post {
                 webhook,
                 hash,
@@ -535,12 +700,9 @@ impl Desk {
                 embeds: payload.embeds,
                 pictures,
             };
-            sessions.webhook_post(post).await
+            sessions.webhook_post(post).await.map_err(unposted)
         };
-        (tokio::spawn(work).await).unwrap_or_else(|_| {
-            let message = "The server ran into a problem.";
-            Err(Unposted::Unavailable(message.into()))
-        })
+        (tokio::spawn(work).await).unwrap_or_else(|_| Err(unposted(broken())))
     }
 }
 
@@ -612,9 +774,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_address_counts_once_however_often_it_comes() {
+        let (mut wrongs, start) = (Wrongs::default(), Instant::now());
+        let from = "192.0.2.1".parse().unwrap();
+        for n in 0..100 {
+            wrongs.note(from, 7, "stale", start + Duration::from_secs(n));
+        }
+        assert!(wrongs.has(from, 7, "stale", start));
+        assert!(!wrongs.has(from, 8, "stale", start) && !wrongs.has(from, 7, "good", start));
+        for n in 1..FAILURES {
+            assert_eq!(wrongs.wait(from, start), None);
+            wrongs.note(from, 7, &n.to_string(), start + Duration::from_secs(60));
+        }
+        let now = start + Duration::from_secs(100);
+        assert_eq!(wrongs.wait(from, now), Some(Duration::from_secs(500)));
+        assert_eq!(wrongs.wait("192.0.2.2".parse().unwrap(), now), None);
+        // Over once the oldest is ten minutes old.
+        assert_eq!(wrongs.wait(from, start + REMEMBERED), None);
+        assert!(!wrongs.has(from, 7, "stale", start + REMEMBERED));
+    }
+
+    #[test]
+    fn a_full_table_shuts_out_nobody_else() {
+        let (mut wrongs, now) = (Wrongs::default(), Instant::now());
+        let shut = "192.0.2.1".parse().unwrap();
+        for n in 0..FAILURES {
+            wrongs.note(shut, 7, &n.to_string(), now);
+        }
+        let network = |n: usize| IpAddr::from(Ipv6Addr::from_bits((n as u128) << 64));
+        for n in 0..SOURCES * 2 {
+            wrongs.note(network(n), 7, "x", now + Duration::from_millis(n as u64));
+        }
+        assert_eq!(wrongs.0.len(), SOURCES);
+        let now = now + Duration::from_secs(60);
+        // Someone new is let in and still counted, and who is shut out stays so.
+        let new = "192.0.2.2".parse().unwrap();
+        assert_eq!(wrongs.wait(new, now), None);
+        wrongs.note(new, 7, "x", now);
+        assert!(wrongs.has(new, 7, "x", now) && wrongs.wait(shut, now).is_some());
+        // The oldest of those who did least went first.
+        assert!(!wrongs.0.contains_key(&network(0)));
+        assert!(wrongs.0.contains_key(&network(SOURCES * 2 - 1)));
+    }
+
+    #[test]
     fn a_door_that_stays_where_it_is_tells_nobody() {
         let door = Door::default();
-        let mut wanted = door.port.subscribe();
+        let mut wanted = door.subscribe();
         door.move_to(0);
         assert!(!wanted.has_changed().unwrap());
         door.move_to(9443);
