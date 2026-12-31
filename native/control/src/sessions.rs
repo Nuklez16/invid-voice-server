@@ -1917,10 +1917,11 @@ impl Sessions {
         }
     }
 
-    /// Every connected device and its owner, longest connected first.
+    /// Every connected device and its owner, longest connected first. Bots come
+    /// last, so that people's apps are asked for keys before them.
     fn devices(entries: &HashMap<String, Entry>) -> Vec<(String, u64)> {
         let mut list: Vec<&Entry> = entries.values().filter(|e| e.member.is_some()).collect();
-        list.sort_by_key(|e| e.opened);
+        list.sort_by_key(|e| (e.bot(), e.opened));
         (list.into_iter().map(|e| (e.device.clone(), e.user))).collect()
     }
 
@@ -1999,7 +2000,11 @@ impl Sessions {
                 .collect();
             if found.webhook {
                 // An older app leaves out a device it doesn't know.
-                candidates.sort_by_key(|device| !knowing.contains(*device));
+                // Bots stay last.
+                let bot = |device: &str| {
+                    (online.iter()).any(|(id, user)| id == device && crate::bot::is(*user))
+                };
+                candidates.sort_by_key(|device| (bot(device), !knowing.contains(*device)));
             }
             let fresh = candidates.iter().find(|id| !pending.tried.contains(**id));
             let chosen = match (fresh, candidates.first()) {

@@ -148,11 +148,18 @@ The `webhooks` event brings its bundle and the ids of the channels that have a w
 - One that opens none of them is **wrong** if they include one by the person who made the epoch, or are by two people or more. The maker of an epoch made its key, and could spoil it for everyone in other ways.
 - Anything else shows nothing: nobody else wrote, or only one person who didn't make the epoch. A message in a version the server doesn't know, or a damaged one, never counts.
 
+**Bots** aren't more people: whoever made one can have it write. Where a bot has a part in it:
+
+- A bot's messages don't count, but for those of a bot that made the epoch, and these can only show a secret to be wrong.
+- A secret that a bot gave is right only if it opens messages of two people.
+- A bot's secret never takes the place of one that is held. While neither is shown to be right, a person's takes the place of a bot's.
+- Bots are asked for keys (`e2ee.rekey`, and `e2ee.need` for the webhook device) after everyone else who is connected.
+
 A wrong secret is refused, or dropped if it was held, and another app is asked. A held secret gives way to another only if it is wrong itself, or if the other is right and it isn't. So while nobody else has written, the first wrap stays, and when someone gives a different secret, the audit log records it. It records who gave each key that was stored, too.
 
 What this leaves:
 
-- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. The server only asks for another key once it dropped the one it held.
+- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. One that a bot gave also makes way for a person's. The server only asks for another key once it dropped the one it held.
 - The maker of an epoch alone, or two accounts together, can have a good key dropped or refused by writing what it doesn't open, as long as nobody has written what it does open. Two accounts together can also put one of their own in its place.
 - Someone who is the only one to have written in the channel can give any key.
 
