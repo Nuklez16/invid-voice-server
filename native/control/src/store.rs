@@ -89,7 +89,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 18;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -747,7 +747,13 @@ mod tests {
         let db = open(&path).unwrap();
         assert_eq!(
             everyone(&db),
-            ["channel.view", "text.send", "poll.create", "watch.start"]
+            [
+                "channel.view",
+                "text.send",
+                "poll.create",
+                "watch.start",
+                "command.use"
+            ]
         );
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -757,7 +763,13 @@ mod tests {
         let again = open(&path).unwrap();
         assert_eq!(
             everyone(&again),
-            ["channel.view", "text.send", "poll.create", "watch.start"]
+            [
+                "channel.view",
+                "text.send",
+                "poll.create",
+                "watch.start",
+                "command.use"
+            ]
         );
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();
@@ -797,20 +809,30 @@ mod tests {
         let db = open(&path).unwrap();
         assert_eq!(
             everyone(&db),
-            ["channel.view", "voice.connect", "watch.start"]
+            [
+                "channel.view",
+                "voice.connect",
+                "watch.start",
+                "command.use"
+            ]
         );
         drop(db);
         let again = open(&path).unwrap();
         assert_eq!(
             everyone(&again),
-            ["channel.view", "voice.connect", "watch.start"]
+            [
+                "channel.view",
+                "voice.connect",
+                "watch.start",
+                "command.use"
+            ]
         );
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn nicknames_invites_and_webhooks_come_to_an_older_server_without_touching_its_roles() {
+    fn nicknames_invites_webhooks_and_bots_come_to_an_older_server_without_touching_its_roles() {
         let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("voice.db");
@@ -833,8 +855,12 @@ mod tests {
         let before = roles(&old);
         drop(old);
         let mut db = open(&path).unwrap();
-        // Nobody is given the new permissions.
-        assert_eq!(roles(&db), before);
+        // Nobody is given the new permissions, but for everyone's commands.
+        let after: Vec<String> = (roles(&db).iter())
+            .map(|role| role.replace(",\"command.use\"", ""))
+            .collect();
+        assert_eq!(after, before);
+        assert!(roles(&db)[1].contains("command.use"));
         assert!(before.iter().all(|role| {
             [
                 "nickname.",
@@ -847,7 +873,7 @@ mod tests {
             .iter()
             .all(|key| !role.contains(key))
         }));
-        for table in ["nicknames", "invites", "invite_uses", "webhooks"] {
+        for table in ["nicknames", "invites", "invite_uses", "webhooks", "bots"] {
             let rows: i64 = db
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();

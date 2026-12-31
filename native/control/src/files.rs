@@ -631,7 +631,7 @@ pub(super) fn apply(
                 );
                 tx.execute(
                     "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,'file.delete',?3)",
-                    params![now(), request.actor_name, detail],
+                    params![now(), request.label(), detail],
                 )
                 .map_err(failed)?;
             }

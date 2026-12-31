@@ -23,6 +23,11 @@ export async function api<T>(path: string, options: { method?: string; body?: ob
   }
   const data = await response.json().catch(() => undefined);
   if (!response.ok) throw new ApiError(response.status, data?.message || `The server returned an error (${response.status}).`);
+  // A change that would let whoever has a bot's token do more than they may ends that token.
+  const bots = data?.botsNeedToken as { name: string }[] | undefined;
+  if (bots?.length) {
+    alert(`${bots.map((bot) => bot.name).join(", ")}: the token no longer works, because whoever has it may do less here than the bot. Someone who may do at least as much makes a new one in the app, under the server's bots.`);
+  }
   return data as T;
 }
 
@@ -36,6 +41,8 @@ export interface Presence {
   admin: boolean;
   /** What they are called on this server; left out when it is their account name. */
   nickname?: string;
+  /** Only there for a bot. */
+  kind?: "bot";
 }
 
 export interface Overview {
@@ -127,6 +134,8 @@ export interface Member {
   timeoutUntil: number | null;
   /** What they are called on this server; left out when it is their account name. */
   nickname?: string;
+  /** Only there for a bot. */
+  kind?: "bot";
 }
 
 /** An invite link's token and what it allows. `link.ts` builds the link. */
@@ -158,6 +167,19 @@ export interface Webhook {
   lastUsed: number | null;
   /** Whether the server holds the channel's text key, without which it can't pass a post on. */
   ready: boolean;
+}
+
+/** A program that takes part as a member. Its token is never shown here. */
+export interface Bot {
+  id: number;
+  name: string;
+  creator: { id: number; username: string };
+  createdAt: number;
+  /** Who was told the token, and may have kept it. */
+  tokenBy: { id: number; username: string };
+  /** Its token stopped working, and it needs a new one from the app. */
+  needsToken: boolean;
+  devices: { id: string; createdAt: number; lastSeen: number; connected: boolean }[];
 }
 
 export interface Ban {

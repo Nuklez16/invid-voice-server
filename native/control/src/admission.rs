@@ -82,6 +82,54 @@ impl Drop for Attempt<'_> {
     }
 }
 
+/// Bad bot tokens by address. A token is too long to guess, so this only
+/// spares the database: a program that keeps coming back with one old token
+/// counts once, and the bots beside it with good ones come in, however many.
+#[derive(Default)]
+struct BadTokens(HashMap<IpAddr, Vec<(String, Instant)>>);
+
+impl BadTokens {
+    /// Whether a token's hash is one that was found bad already. Refused for
+    /// anyone at an address that had too many different ones.
+    fn known(&mut self, peer: IpAddr, hash: &str, now: Instant) -> Result<bool, Error> {
+        let Some(bad) = self.0.get_mut(&peer) else {
+            return Ok(false);
+        };
+        bad.retain(|(_, at)| now.duration_since(*at) < WINDOW);
+        if bad.iter().any(|(old, _)| old == hash) {
+            return Ok(true);
+        }
+        match bad.len() >= LIMIT {
+            true => Err(Error::SlowDown),
+            false => Ok(false),
+        }
+    }
+
+    fn note(&mut self, peer: IpAddr, hash: String, now: Instant) {
+        if self.0.len() >= MAX_PEERS && !self.0.contains_key(&peer) {
+            self.0.retain(|_, bad| {
+                bad.retain(|(_, at)| now.duration_since(*at) < WINDOW);
+                !bad.is_empty()
+            });
+            if self.0.len() >= MAX_PEERS {
+                return;
+            }
+        }
+        let bad = self.0.entry(peer).or_default();
+        if bad.len() < LIMIT && bad.iter().all(|(old, _)| *old != hash) {
+            bad.push((hash, now));
+        }
+    }
+}
+
+/// Whether something could be a bot's token at all.
+fn is_token(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
@@ -93,6 +141,8 @@ pub enum Error {
     PasswordRequired,
     WrongPassword,
     InviteInvalid,
+    /// No bot has the token.
+    WrongBot,
     SlowDown,
     Busy,
 }
@@ -102,9 +152,11 @@ pub enum Error {
 struct Request {
     protocol: u32,
     device_id: String,
-    pass: String,
+    pass: Option<String>,
     password: Option<String>,
     invite: Option<String>,
+    /// A bot's token, which stands in for the pass and the password.
+    bot: Option<String>,
 }
 
 pub struct Checked {
@@ -112,10 +164,18 @@ pub struct Checked {
     pub(crate) device: [u8; 16],
     /// The live invite they came with, whose use is still to be counted.
     pub(crate) invite: Option<String>,
+    /// The hash of the token a bot came with, to be looked at once more.
+    pub(crate) bot: Option<String>,
 }
 
 /// Asks whether an account may come in with an invite's token.
 pub type Invites<'a> = dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
+
+/// Asks which bot has the token with a hash.
+pub type Bots<'a> = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Error>> + Send + 'a>>
     + Send
     + Sync
     + 'a;
@@ -129,11 +189,15 @@ pub struct Policy<'a> {
     pub relay_available: bool,
     /// How invites are looked up; none refuses every invite.
     pub invites: Option<&'a Invites<'a>>,
+    /// How bots are looked up; none refuses every bot.
+    pub bots: Option<&'a Bots<'a>>,
 }
 
 pub struct Admission {
     passes: Mutex<Passes>,
     limits: Mutex<Limits>,
+    /// Bots' own, so one with an old token shuts out nobody at its address.
+    bots: Mutex<BadTokens>,
 }
 
 impl Admission {
@@ -141,6 +205,7 @@ impl Admission {
         Self {
             passes: Mutex::new(passes),
             limits: Mutex::default(),
+            bots: Mutex::default(),
         }
     }
 
@@ -154,21 +219,33 @@ impl Admission {
         body: &[u8],
     ) -> Result<Checked, Error> {
         let peer = peer.to_canonical();
-        self.limits
-            .lock()
-            .map_err(|_| Error::Busy)?
-            .reserve(peer, Instant::now())?;
-        let mut attempt = Attempt {
-            limits: &self.limits,
-            peer,
-            failed: false,
+        let req = (body.len() <= 65536)
+            .then(|| serde_json::from_slice::<Request>(body).ok())
+            .flatten();
+        // A bot's sign-ins are counted on their own.
+        let mut attempt = match &req {
+            Some(req) if req.bot.is_some() => None,
+            _ => {
+                self.limits
+                    .lock()
+                    .map_err(|_| Error::Busy)?
+                    .reserve(peer, Instant::now())?;
+                Some(Attempt {
+                    limits: &self.limits,
+                    peer,
+                    failed: false,
+                })
+            }
         };
-        if body.len() > 65536 {
+        let req = req.ok_or(Error::Invalid)?;
+        let password = req.password.map(Zeroizing::new);
+        let pass = req.pass.map(Zeroizing::new);
+        let bot = req.bot.map(Zeroizing::new);
+        // Who comes is one or the other, and a bot needs nothing else.
+        let alone = pass.is_none() && password.is_none() && req.invite.is_none();
+        if (bot.is_some() && !alone) || (bot.is_none() && pass.is_none()) {
             return Err(Error::Invalid);
         }
-        let req: Request = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
-        let password = req.password.map(Zeroizing::new);
-        let pass = Zeroizing::new(req.pass);
         if req.protocol != 2 {
             return Err(Error::Protocol);
         }
@@ -183,6 +260,13 @@ impl Admission {
         if !policy.relay_available {
             return Err(Error::Unavailable);
         }
+        if let Some(token) = bot {
+            return self.check_bot(peer, &token, device, policy.bots).await;
+        }
+        // Only a bot comes without either.
+        let (Some(pass), Some(attempt)) = (pass, &mut attempt) else {
+            return Err(Error::Invalid);
+        };
         let identity = self
             .passes
             .lock()
@@ -225,6 +309,37 @@ impl Admission {
             identity,
             device,
             invite: req.invite,
+            bot: None,
+        })
+    }
+
+    async fn check_bot(
+        &self,
+        peer: IpAddr,
+        token: &str,
+        device: [u8; 16],
+        bots: Option<&Bots<'_>>,
+    ) -> Result<Checked, Error> {
+        // Whoever has one address of an IPv6 network has them all.
+        let peer = crate::integrations::source(peer);
+        let hash = crate::webhook::hashed(token);
+        let bad = || self.bots.lock().map_err(|_| Error::Busy);
+        if bad()?.known(peer, &hash, Instant::now())? {
+            return Err(Error::WrongBot);
+        }
+        let found = match bots {
+            Some(bots) if is_token(token) => bots(hash.clone()).await?,
+            _ => None,
+        };
+        let Some(identity) = found else {
+            bad()?.note(peer, hash, Instant::now());
+            return Err(Error::WrongBot);
+        };
+        Ok(Checked {
+            identity,
+            device,
+            invite: None,
+            bot: Some(hash),
         })
     }
 }
@@ -258,5 +373,69 @@ mod tests {
             Err(Error::SlowDown)
         );
         limits.reserve(peer, now + WINDOW * 2).unwrap();
+    }
+
+    #[test]
+    fn a_bad_token_counts_once_and_good_ones_never() {
+        let mut bad = BadTokens::default();
+        let (peer, other) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let now = Instant::now();
+        for _ in 0..LIMIT * 3 {
+            bad.note(peer, "old".into(), now);
+        }
+        assert_eq!(bad.known(peer, "old", now), Ok(true));
+        assert_eq!(bad.known(peer, "new", now), Ok(false));
+        for n in 1..LIMIT {
+            bad.note(peer, n.to_string(), now);
+        }
+        assert_eq!(bad.known(peer, "new", now), Err(Error::SlowDown));
+        assert_eq!(bad.known(peer, "old", now), Ok(true));
+        assert_eq!(bad.known(other, "new", now), Ok(false));
+        assert_eq!(bad.known(peer, "new", now + WINDOW), Ok(false));
+        for (text, good) in [
+            ("A".repeat(43), true),
+            ("A".repeat(42), false),
+            ("=".repeat(43), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(is_token(&text), good);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_is_looked_up_only_if_it_could_be_one() {
+        let admission = Admission::new(Passes::new("srv".to_owned(), 32));
+        let asked = Mutex::new(0);
+        let bots = |hash: String| -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Error>> + Send>> {
+            *asked.lock().unwrap() += 1;
+            let good = hash == crate::webhook::hashed(&"g".repeat(43));
+            Box::pin(async move {
+                Ok(good.then(|| Identity {
+                    id: 1 << 52,
+                    username: "Helper".into(),
+                    avatar: None,
+                }))
+            })
+        };
+        let check = async |peer: &str, token: &str| {
+            let peer = peer.parse().unwrap();
+            (admission.check_bot(peer, token, [0; 16], Some(&bots)).await)
+                .map(|found| found.identity.id)
+        };
+        // Two addresses of one network.
+        let (one, two) = ("2001:db8::1", "2001:db8::2");
+        let good = "g".repeat(43);
+        for _ in 0..3 {
+            assert_eq!(check(one, &"x".repeat(43)).await, Err(Error::WrongBot));
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        for n in 1..LIMIT {
+            assert_eq!(check(one, &"x".repeat(n)).await, Err(Error::WrongBot));
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        assert_eq!(check(two, &good).await, Err(Error::SlowDown));
+        for _ in 0..LIMIT * 2 {
+            assert_eq!(check("2001:db8:0:1::1", &good).await, Ok(1 << 52));
+        }
     }
 }

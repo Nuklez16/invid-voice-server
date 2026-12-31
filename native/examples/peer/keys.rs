@@ -1,6 +1,6 @@
 //! Text keys as an application handles them (docs/e2ee.md), for tests: it
 //! makes and shares epochs, the webhook device included where a webhook
-//! posts, and opens and checks webhook messages. Written from the document
+//! posts, writes messages, and opens and checks them. Written from the document
 //! and apart from the server's own code, so that each checks the other.
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -83,6 +83,32 @@ fn canonical(value: &Value) -> String {
         }
         plain => plain.to_string(),
     }
+}
+
+/// What a member's message is bound to, `sealed` being all but its ciphertext.
+fn written(channel: &str, author: u64, sealed: &Value) -> Vec<u8> {
+    let part = |name: &str| sealed[name].clone();
+    json!([
+        "invid-archive-v2",
+        channel,
+        part("epoch"),
+        author,
+        part("device"),
+        part("generation"),
+        part("mls")
+    ])
+    .to_string()
+    .into_bytes()
+}
+
+/// What the device that wrote a member's message signs.
+fn signed(channel: &str, epoch: u64, author: u64, plain: &Value) -> Option<Vec<u8>> {
+    let uid = plain["uid"].as_str()?;
+    let fields = json!([plain["body"], plain["attachments"], plain["sentAt"]]).to_string();
+    let mut out =
+        format!("invid-e2ee-msg-sig-v1\0{channel}\0{epoch}\0{author}\0{uid}\0").into_bytes();
+    out.extend(digest(&SHA256, fields.as_bytes()).as_ref());
+    Some(out)
 }
 
 pub struct Keeper {
@@ -212,8 +238,47 @@ impl Keeper {
         Some(json!({"id":order["id"],"op":"e2ee.commit","commit":commit}))
     }
 
-    /// Takes in what the server sent, adding `opened` to each webhook message
-    /// in it, and gives the requests an application would answer it with.
+    /// `{ "id", "channelId", "epoch", "generation", "body" }`: a message whose
+    /// archive is sealed as an app seals it. This has no text group to seal
+    /// the live copy with, so random bytes stand in for that.
+    pub fn seal(&self, order: &Value) -> Option<Value> {
+        let (channel, epoch) = (order["channelId"].as_str()?, order["epoch"].as_u64()?);
+        let author = self.bundle["userId"].as_u64()?;
+        let mut plain = json!({"v":1,"uid":B64.encode(random::<16>()),"body":order["body"],
+            "sentAt":1_765_500_000_000_u64,"attachments":[]});
+        let signed = signed(channel, epoch, author, &plain)?;
+        plain["sig"] = B64.encode(self.ed25519.sign(&signed)).into();
+        let iv = random::<12>();
+        let mut sealed = json!({"v":2,"epoch":epoch,"device":self.device,"iv":B64.encode(iv),
+            "generation":order["generation"],"mls":B64.encode(random::<64>())});
+        let mut ct = plain.to_string().into_bytes();
+        cipher(&self.key(channel, epoch)?)
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(written(channel, author, &sealed)),
+                &mut ct,
+            )
+            .ok()?;
+        sealed["ct"] = B64.encode(ct).into();
+        let mut send =
+            json!({"id":order["id"],"op":"text.send","channelId":channel,"sealed":sealed});
+        for field in ["op", "messageId", "command"] {
+            if !order[field].is_null() {
+                send[field] = order[field].clone();
+            }
+        }
+        Some(send)
+    }
+
+    /// The key of a channel's messages.
+    fn key(&self, channel: &str, epoch: u64) -> Option<[u8; 32]> {
+        let secret = self.secrets.get(&(channel.to_owned(), epoch))?;
+        let info = format!("invid-e2ee-v1 text\0{channel}\0{epoch}");
+        Some(hkdf(secret, info.as_bytes()))
+    }
+
+    /// Takes in what the server sent, adding `opened` to each message in it
+    /// that a webhook posted or that it can open, and gives the requests an application would answer it with.
     pub fn receive(&mut self, record: &mut Value) -> Vec<Value> {
         let mut answers = Vec::new();
         match record["event"].as_str() {
@@ -295,7 +360,32 @@ impl Keeper {
         if message["sealed"]["v"] == 3 {
             let opened = self.opened(message).unwrap_or(Value::Null);
             message["opened"] = opened;
+        } else if let Some(opened) = self.member(message) {
+            message["opened"] = opened;
         }
+    }
+
+    /// What a member's message says, if it was sealed as `seal` does.
+    fn member(&self, message: &Value) -> Option<Value> {
+        let sealed = &message["sealed"];
+        let (channel, epoch) = (message["channelId"].as_str()?, sealed["epoch"].as_u64()?);
+        let (author, device) = (
+            message["author"]["id"].as_u64()?,
+            sealed["device"].as_str()?,
+        );
+        let ct = B64.decode(sealed["ct"].as_str()?).ok()?;
+        let aad = written(channel, author, sealed);
+        let key = self.key(channel, epoch)?;
+        let plain = open(&key, bytes(&sealed["iv"])?, &aad, &ct)?;
+        let plain: Value = serde_json::from_slice(&plain).ok()?;
+        let bundle = self.devices.get(device)?;
+        let good = bundle["userId"] == author
+            && verified(
+                bundle,
+                &signed(channel, epoch, author, &plain)?,
+                &plain["sig"],
+            );
+        good.then_some(plain)
     }
 
     /// What a webhook message says, if every check of the document holds.
@@ -309,11 +399,7 @@ impl Keeper {
         }
         let channel = message["channelId"].as_str()?;
         let (epoch, author) = (sealed["epoch"].as_u64()?, message["author"]["id"].as_u64()?);
-        let secret = self.secrets.get(&(channel.to_owned(), epoch))?;
-        let key = hkdf(
-            secret,
-            format!("invid-e2ee-v1 text\0{channel}\0{epoch}").as_bytes(),
-        );
+        let key = self.key(channel, epoch)?;
         let aad = json!(["invid-webhook-v1", channel, epoch, author, sealed["device"]]);
         let ct = B64.decode(sealed["ct"].as_str()?).ok()?;
         let plain = open(&key, bytes(&sealed["iv"])?, aad.to_string().as_bytes(), &ct)?;

@@ -63,10 +63,16 @@ db.exec('BEGIN');
 for (const table of ['channels', 'members', 'roles', 'member_roles', 'channel_overrides', 'messages', 'attachments', 'files']) {
   let rows = db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all();
   if (!rows.length) throw Error('Empty fixture table ' + table);
-  // Schema steps 12 (1.3.0) and 13 (1.4.0) give every role's holders the new
-  // Create polls and Watch together permissions by adding them to the everyone
-  // role; nothing else may change.
-  if (table === 'roles') rows = rows.map(row => ({ ...row, permissions: JSON.stringify(JSON.parse(row.permissions).filter(key => key !== 'poll.create' && key !== 'watch.start')) }));
+  // Schema steps 12 (1.3.0), 13 (1.4.0) and 19 give every role's holders the
+  // new Create polls, Watch together and Use commands permissions by adding
+  // them to the everyone role; nothing else may change.
+  if (table === 'roles') rows = rows.map(row => ({ ...row, permissions: JSON.stringify(JSON.parse(row.permissions).filter(key => !['poll.create', 'watch.start', 'command.use'].includes(key))) }));
+  // Schema step 19 adds `command`, the bot's command a message asks for. No
+  // message stored before it has one; nothing else may change.
+  if (table === 'messages') rows = rows.map(({ command, ...row }) => {
+    if (command !== undefined && command !== null) throw Error('A stored message became a command');
+    return row;
+  });
   // From 1.7.0 the server records a leave at startup for whoever was still
   // connected when it stopped. Member 92 may gain that time and nothing else;
   // member 91, who left before, has to stay exactly as stored.

@@ -80,6 +80,7 @@ async fn admission_preserves_ordering_and_limits() {
         password_record: Some(&f.password),
         relay_available: true,
         invites: None,
+        bots: None,
     };
     let body = |index: usize, password: &str| {
         serde_json::to_vec(&json!({
@@ -222,6 +223,7 @@ async fn a_live_invite_stands_in_for_the_password_only() {
         password_record: Some(&f.password),
         relay_available: true,
         invites: Some(&invites),
+        bots: None,
     };
     let body = |index: usize, change: serde_json::Value| {
         let mut body =

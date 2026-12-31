@@ -37,6 +37,8 @@ pub enum Permission {
     Priority,
     #[serde(rename = "voice.whisper")]
     Whisper,
+    #[serde(rename = "command.use")]
+    UseCommands,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -81,6 +83,45 @@ const CHANNEL_MASK: u32 = (1 << Permission::ManageChannels as u32) - 1;
 /// the channel keys come first, up to `channel.manage`.
 pub const PERMISSIONS: usize = Permission::ManageServer as usize + 1;
 pub const CHANNEL_PERMISSIONS: usize = Permission::ManageChannels as usize;
+
+/// What no bot can use, so that having it makes one no stronger.
+const NOT_FOR_BOTS: &[Permission] = &[
+    Permission::Connect,
+    Permission::Speak,
+    Permission::Share,
+    Permission::StartWatch,
+    Permission::Record,
+    Permission::Priority,
+    Permission::Whisper,
+    Permission::UseCommands,
+    Permission::ManageWebhooks,
+];
+/// Stand for the Admin role, and for a place in the order of roles, in `Beyond`.
+const ADMIN: u32 = 1 << 31;
+const RANK: u32 = 1 << 30;
+
+/// What a bot may do that someone else may not.
+#[derive(Default)]
+pub(crate) struct Beyond {
+    /// Whatever the channel.
+    rule: u32,
+    /// In a channel without permissions of its own, as each is when it's made.
+    plain: u32,
+    channels: HashMap<String, u32>,
+}
+
+impl Beyond {
+    pub fn nothing(&self) -> bool {
+        self.rule == 0 && self.channels.values().all(|more| *more == 0)
+    }
+
+    /// Whether it is anything that it was not `before`.
+    pub fn grew(&self, before: &Self) -> bool {
+        self.rule & !before.rule != 0
+            || (self.channels.iter())
+                .any(|(id, more)| more & !before.channels.get(id).unwrap_or(&before.plain) != 0)
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Changes {
@@ -243,6 +284,7 @@ impl Access {
             Record,
             Priority,
             Whisper,
+            UseCommands,
             ManageChannels,
             Poke,
             Kick,
@@ -269,6 +311,44 @@ impl Access {
     }
     pub fn server(&self) -> Grants {
         self.server
+    }
+    /// What a bot with this access may do that `other` may not, if anything.
+    /// Someone who manages channels can let themselves do anything in them, so
+    /// they count as holding all of that already.
+    pub(crate) fn beyond(&mut self, other: &mut Self) -> Beyond {
+        if other.admin {
+            return Beyond::default();
+        }
+        let used = ((1 << PERMISSIONS) - 1) & !Grants::from_keys(NOT_FOR_BOTS).0;
+        let manages = other.server.contains(Permission::ManageChannels);
+        // Someone who can't see a channel can do nothing in it.
+        let seen = |grants: Grants| match grants.contains(Permission::View) {
+            true => grants.0 & CHANNEL_MASK,
+            false => 0,
+        };
+        let theirs = |grants: Grants| if manages { CHANNEL_MASK } else { seen(grants) };
+        let held = other.server.0 | if manages { CHANNEL_MASK } else { 0 };
+        let mut rule = self.server.0 & !held & used;
+        if self.admin {
+            rule |= ADMIN;
+        }
+        // The same as decides who may change whom: see `bot::below`.
+        if self.highest > 0 && self.highest >= other.highest {
+            rule |= RANK;
+        }
+        let plain = seen(self.server) & !theirs(other.server) & used;
+        let ids: Vec<String> = self.channels.iter().cloned().collect();
+        let mut channels = HashMap::new();
+        for id in ids {
+            let mine = seen(self.channel(&id).unwrap_or_default());
+            let more = mine & !theirs(other.channel(&id).unwrap_or_default()) & used;
+            channels.insert(id, more);
+        }
+        Beyond {
+            rule,
+            plain,
+            channels,
+        }
     }
     pub fn channel(&mut self, id: &str) -> Option<Grants> {
         let base = self.parents.get(id).map_or(id, String::as_str);
@@ -332,6 +412,21 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read(tx, "SELECT id, kind, parent_id FROM channels")
+    }
+
+    /// Without the threads, which follow their channels.
+    pub fn of_channels(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read(
+            tx,
+            "SELECT id, kind, parent_id FROM channels WHERE kind!='thread'",
+        )
+    }
+
+    fn read(
+        tx: &rusqlite::Transaction<'_>,
+        places: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut roles = Vec::new();
         let mut stmt = tx.prepare("SELECT id, position, permissions FROM roles")?;
         let mut rows = stmt.query([])?;
@@ -344,7 +439,7 @@ impl Policy {
         }
         let mut channels = HashSet::new();
         let mut parents = HashMap::new();
-        let mut stmt = tx.prepare("SELECT id, kind, parent_id FROM channels")?;
+        let mut stmt = tx.prepare(places)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
@@ -498,6 +593,7 @@ pub(crate) fn sidebar(
             Record,
             Priority,
             Whisper,
+            UseCommands,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))
