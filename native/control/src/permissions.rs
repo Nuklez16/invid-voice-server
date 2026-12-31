@@ -37,6 +37,8 @@ pub enum Permission {
     Priority,
     #[serde(rename = "voice.whisper")]
     Whisper,
+    #[serde(rename = "command.use")]
+    UseCommands,
     #[serde(rename = "channel.manage")]
     ManageChannels,
     #[serde(rename = "member.poke")]
@@ -91,6 +93,7 @@ const NOT_FOR_BOTS: &[Permission] = &[
     Permission::Record,
     Permission::Priority,
     Permission::Whisper,
+    Permission::UseCommands,
     Permission::ManageWebhooks,
 ];
 /// Stands for the Admin role in `Access::beyond`.
@@ -257,6 +260,7 @@ impl Access {
             Record,
             Priority,
             Whisper,
+            UseCommands,
             ManageChannels,
             Poke,
             Kick,
@@ -541,6 +545,7 @@ pub(crate) fn sidebar(
             Record,
             Priority,
             Whisper,
+            UseCommands,
         ]
         .into_iter()
         .filter(|p| grants.contains(*p))

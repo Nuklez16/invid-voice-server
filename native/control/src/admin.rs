@@ -72,6 +72,8 @@ pub(super) struct Applied {
     pub webhooks: bool,
     /// Bots that were changed, and their sessions with them.
     pub bots: Vec<crate::bot::Change>,
+    /// Every bot's commands, when they or a bot's name changed.
+    pub commands: Option<Vec<Value>>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.
@@ -108,6 +110,7 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::invite::handles(op)
         || crate::webhook::handles(op)
         || crate::bot::handles(op)
+        || op == "command.set"
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -589,6 +592,7 @@ pub(super) fn apply(
             "address".into(),
             address.map_or(Value::Null, |at| json!({"host": at.host, "port": at.port})),
         );
+        out.commands = Some(crate::command::all(tx)?);
         let emojis = emojis(tx).map_err(failed)?;
         out.reply.insert("emojis".into(), emojis.into());
         // The history device follows its setting; first, so the state each
@@ -641,6 +645,7 @@ pub(super) fn apply(
     }
     if op == "webhook.owed" {
         crate::webhook_device::owed(tx, &mut out)?;
+        out.commands = Some(crate::command::all(tx)?);
         return Ok(out);
     }
     // For whoever was signing in while a webhook changed.
@@ -854,6 +859,14 @@ pub(super) fn apply(
     }
     if crate::bot::handles(op) {
         crate::bot::apply(tx, &actor, request, &mut out)?;
+        // A bot's name stands beside its commands.
+        if crate::bot::changes(op) {
+            out.commands = Some(crate::command::all(tx)?);
+        }
+        return Ok(out);
+    }
+    if op == "command.set" {
+        crate::command::set(tx, &actor, request, &mut out)?;
         return Ok(out);
     }
     if crate::messages::handles(op) {
@@ -1208,7 +1221,7 @@ pub(crate) mod tests {
         };
         let every = crate::structure::tests::every_permission();
         let channel = &every[..crate::permissions::CHANNEL_PERMISSIONS];
-        assert_eq!(channel.last().unwrap(), "voice.whisper");
+        assert_eq!(channel.last().unwrap(), "command.use");
         let set = |allow: &[String], deny: &[String]| {
             let record = json!({"channelId":lobby,"target":"everyone","allow":allow,"deny":deny});
             overrides(&tx, &actor, &record, &mut Applied::default())

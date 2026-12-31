@@ -392,6 +392,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result.map(|()| false),
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),
+            _ = sessions.follow_commands() => Err(io::Error::other("commands stopped")),
             _ = sessions.monitor() => Err(io::Error::other("policy monitor stopped")),
             _ = sessions.pulse() => Err(io::Error::other("feedback stopped")),
             _ = pump => Err(io::Error::other("session owner stopped")),

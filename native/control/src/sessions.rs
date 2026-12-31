@@ -473,6 +473,10 @@ pub(super) struct Sessions {
     port: u16,
     max_users: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
+    /// Every bot's commands, as last read, and that they or who of the bots is
+    /// connected changed.
+    commands: std::sync::RwLock<Vec<Value>>,
+    commanded: tokio::sync::Notify,
     invalid: AtomicBool,
     /// Off while the operator has stopped voice from the panel.
     enabled: AtomicBool,
@@ -588,6 +592,8 @@ impl Sessions {
             feedback: Mutex::default(),
             whisper: now_ms().into(),
             changed: Default::default(),
+            commands: Default::default(),
+            commanded: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             integrations: Default::default(),
@@ -1515,6 +1521,7 @@ impl Sessions {
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
+                self.bot_moved(entry.user);
                 let others: Vec<String> = (entries.iter())
                     .filter(|(_, e)| e.member.is_some())
                     .map(|(id, _)| id.clone())
@@ -1587,13 +1594,17 @@ impl Sessions {
             recent.push(now);
         }
         // One that is a bot itself is told it may not at all.
-        if record["op"].as_str().is_some_and(crate::bot::changes) && !entry.bot() {
+        let bots = match record["op"].as_str() {
+            Some("command.set") => entry.bot(),
+            op => op.is_some_and(crate::bot::changes) && !entry.bot(),
+        };
+        if bots {
             let now = Instant::now();
             let mut voice = self.voice.lock().expect("voice");
             let recent = voice.bots.entry(entry.user).or_default();
             if let Some(wait) = too_soon(recent, BOT_BURST, BOT_WINDOW, now) {
                 return Some(
-                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing bots too quickly.","retryAfter":wait}),
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing bots or commands too quickly.","retryAfter":wait}),
                 );
             }
             recent.push(now);
@@ -2196,6 +2207,13 @@ impl Sessions {
             let mut next = (**bans).clone();
             next.remove(&user);
             *bans = Arc::new(next);
+        }
+        if let Some(commands) = change.commands {
+            let mut held = self.commands.write().expect("commands");
+            if *held != commands {
+                *held = commands;
+                self.commanded.notify_one();
+            }
         }
         for renamed in &change.bots {
             let crate::bot::Change::Renamed(user, name) = renamed else {
@@ -3514,6 +3532,50 @@ impl Sessions {
         }
     }
 
+    /// Every bot's commands and whether it is connected, for the applications.
+    fn command_list(&self, entries: &HashMap<String, Entry>) -> Value {
+        let mut bots = self.commands.read().expect("commands").clone();
+        for bot in &mut bots {
+            let here = |e: &Entry| e.member.is_some() && bot["id"] == e.user;
+            bot["connected"] = entries.values().any(here).into();
+        }
+        json!({"event":"commands","bots":bots})
+    }
+
+    /// Tells everyone the bots' commands after a change. One that comes and
+    /// goes is told of once a second at most.
+    pub(super) async fn follow_commands(&self) {
+        loop {
+            self.commanded.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let entries = self.entries.lock().expect("sessions");
+                let record = self.command_list(&entries);
+                let sessions: Vec<String> = (entries.iter())
+                    .filter(|(_, e)| e.member.is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if !sessions.is_empty() {
+                    let _ = self.relay.apply(Command::Deliver {
+                        session: None,
+                        sessions,
+                        record,
+                        text: false,
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Has everyone told if `user` is a bot with commands.
+    fn bot_moved(&self, user: u64) {
+        let commands = self.commands.read().expect("commands");
+        if commands.iter().any(|bot| bot["id"] == user) {
+            self.commanded.notify_one();
+        }
+    }
+
     /// How many people are connected. Bots don't count.
     pub(super) fn online(&self) -> usize {
         self.entries
@@ -3880,6 +3942,7 @@ impl Sessions {
                 // Everyone's device keys arrive before the reply, so a client
                 // can check a roster as soon as it may join a channel.
                 events.push(json!({"event":"devices","devices":devices}));
+                events.push(self.command_list(&entries));
                 true
             }
             && entry.deadline.is_some_and(|end| end > Instant::now())
@@ -3967,6 +4030,7 @@ impl Sessions {
             registered.saving = false;
             registered.deadline = None;
             registered.challenge.clear();
+            self.bot_moved(registered.user);
             let quality = Self::quality(&entries);
             self.tell(id, quality);
             // One more reader for the text groups of the channels it can see.

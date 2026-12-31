@@ -62,6 +62,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "voice.device",
     "webhook",
     "bot",
+    "command",
 ];
 
 #[derive(Serialize, Clone)]
@@ -443,6 +444,7 @@ pub fn run_with_keys(
                 result=serve(acceptor,listener,info,Some(sessions.clone()),stop)=>result,
                 _=relay.run()=>Err(io::Error::other("relay stopped")),
                 _=sessions.presence()=>Err(io::Error::other("presence stopped")),
+                _=sessions.follow_commands()=>Err(io::Error::other("commands stopped")),
                 _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),
                 _=sessions.pulse()=>Err(io::Error::other("feedback stopped")),
                 _=staged_posts(sessions.clone())=>Err(io::Error::other("test posts stopped")),

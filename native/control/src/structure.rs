@@ -1145,6 +1145,7 @@ pub(crate) mod tests {
             "voice.record",
             "voice.priority",
             "voice.whisper",
+            "command.use",
             "channel.manage",
             "member.poke",
             "member.kick",

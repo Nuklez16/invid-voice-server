@@ -260,7 +260,14 @@ impl Keeper {
             )
             .ok()?;
         sealed["ct"] = B64.encode(ct).into();
-        Some(json!({"id":order["id"],"op":"text.send","channelId":channel,"sealed":sealed}))
+        let mut send =
+            json!({"id":order["id"],"op":"text.send","channelId":channel,"sealed":sealed});
+        for field in ["op", "messageId", "command"] {
+            if !order[field].is_null() {
+                send[field] = order[field].clone();
+            }
+        }
+        Some(send)
     }
 
     /// The key of a channel's messages.

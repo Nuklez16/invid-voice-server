@@ -234,11 +234,12 @@ struct Row {
     mentions: Option<String>,
     pinned_at: Option<i64>,
     pinned_by: Option<i64>,
+    command: Option<String>,
 }
 
 const SELECT: &str =
     "SELECT g.id,g.channel_id,g.author_id,m.username,m.avatar,g.body,g.sealed,g.created_at,
-    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind
+    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind,g.command
     FROM messages g JOIN members m ON m.id=g.author_id";
 
 fn rows(
@@ -265,6 +266,7 @@ fn rows(
                     pinned_at: r.get(12)?,
                     pinned_by: r.get(13)?,
                     kind: r.get(14)?,
+                    command: r.get(15)?,
                 })
             })?
             .collect()
@@ -452,6 +454,10 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
             "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary});
         if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
             fields.insert("poll".into(), poll);
+        }
+        // Only a message that asks a bot for something says so.
+        if let (Some(command), Some(fields)) = (&message.command, json.as_object_mut()) {
+            fields.insert("command".into(), stored(Some(command))?);
         }
         // A webhook has no link previews, and people no fetched pictures.
         let beside = if message.kind == "webhook" {
@@ -1110,6 +1116,20 @@ impl Work<'_, '_> {
                 Some(_) => {}
             }
         }
+        let command = match &record["command"] {
+            Value::Null => None,
+            _ if crate::bot::is(self.request.actor) => {
+                return stop("forbidden", "A bot can't use commands.");
+            }
+            wanted => {
+                self.me.require(
+                    &channel.id,
+                    Permission::UseCommands,
+                    format!("You can't use commands in {name}."),
+                )?;
+                Some(crate::command::asked(tx, wanted, &channel.id)?.to_string())
+            }
+        };
         let sealed = self.sealed(&channel.id)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&channel.id, mentions.as_ref())?;
@@ -1143,8 +1163,8 @@ impl Work<'_, '_> {
             .as_ref()
             .map(|mentions| mentions.json().to_string());
         tx.execute(
-            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at,reply_to,mentions) VALUES (?1,?2,'',?3,?4,?5,?6)",
-            params![channel.id, self.me.id, sealed.to_string(), at, reply, stored],
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at,reply_to,mentions,command) VALUES (?1,?2,'',?3,?4,?5,?6,?7)",
+            params![channel.id, self.me.id, sealed.to_string(), at, reply, stored, command],
         )
         .map_err(failed)?;
         let id = tx.last_insert_rowid();
@@ -1195,6 +1215,9 @@ impl Work<'_, '_> {
             return stop("not_found", "That message no longer exists.");
         };
         self.may_post(&channel)?;
+        if !record["command"].is_null() {
+            return stop("invalid", "An edit can't use a command. Send it again.");
+        }
         // An edit can only take the link preview away, with `previewIds: []`.
         let drop_preview = match &record["previewIds"] {
             Value::Null => false,
@@ -1271,7 +1294,7 @@ impl Work<'_, '_> {
             tx.execute(sql, [current.id]).map_err(failed)?;
         }
         tx.execute(
-            "UPDATE messages SET body='', sealed=NULL, mentions=NULL, pinned_at=NULL, pinned_by=NULL, deleted_at=?1 WHERE id=?2 AND deleted_at IS NULL",
+            "UPDATE messages SET body='', sealed=NULL, mentions=NULL, command=NULL, pinned_at=NULL, pinned_by=NULL, deleted_at=?1 WHERE id=?2 AND deleted_at IS NULL",
             params![at, current.id],
         )
         .map_err(failed)?;

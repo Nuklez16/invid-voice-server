@@ -631,9 +631,13 @@ export const SCHEMA = [
      token_hash TEXT NOT NULL,
      creator INTEGER NOT NULL,
      token_by INTEGER NOT NULL,
+     commands TEXT NOT NULL DEFAULT '[]',
      created_at INTEGER NOT NULL,
      deleted_at INTEGER
-   ) STRICT;`,
+   ) STRICT;
+   ALTER TABLE messages ADD COLUMN command TEXT;
+   UPDATE roles SET permissions = json_insert(permissions, '$[#]', 'command.use')
+   WHERE id = '${EVERYONE_ROLE}' AND NOT EXISTS (SELECT 1 FROM json_each(roles.permissions) WHERE value = 'command.use');`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

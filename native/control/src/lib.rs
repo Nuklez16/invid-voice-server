@@ -45,6 +45,7 @@ pub mod admission;
 mod afk;
 mod bot;
 pub mod certificate;
+mod command;
 mod device;
 pub mod discovery;
 mod feedback;
