@@ -43,6 +43,7 @@ mod address_guard;
 mod admin;
 pub mod admission;
 mod afk;
+mod bot;
 pub mod certificate;
 mod device;
 pub mod discovery;

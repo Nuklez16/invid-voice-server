@@ -63,6 +63,7 @@ async fn authenticated_ticket_is_single_use_and_lease_revokes() {
             password_record: None,
             relay_available: true,
             invites: None,
+            bots: None,
         };
         let checked = admission
             .check(addr.ip(), 1_000_000, policy(), &authenticate(&f["valid"]))

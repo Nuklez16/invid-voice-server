@@ -36,7 +36,7 @@ try {
   // What the 1.0.0 bridge leaves is schema 11: without the steps after it.
   {
     const db = new DatabaseSync(path);
-    db.exec(`DROP TABLE text_rekeys; DROP TABLE webhooks; ALTER TABLE members DROP COLUMN kind; DROP TABLE poll_votes; DROP TABLE poll_answers; DROP TABLE polls;
+    db.exec(`DROP TABLE bots; DROP TABLE text_rekeys; DROP TABLE webhooks; ALTER TABLE members DROP COLUMN kind; DROP TABLE poll_votes; DROP TABLE poll_answers; DROP TABLE polls;
       DROP TABLE nicknames; DROP TABLE invite_links; DROP TABLE invite_uses; DROP TABLE invites;
       UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT IN ('poll.create', 'watch.start')) WHERE id = 'everyone';
       PRAGMA user_version = 11; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;`);

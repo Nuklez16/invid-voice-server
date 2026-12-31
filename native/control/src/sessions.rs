@@ -177,6 +177,10 @@ impl Gone {
 }
 
 impl Entry {
+    fn bot(&self) -> bool {
+        crate::bot::is(self.user)
+    }
+
     /// What it may do in the voice channel it is in.
     fn rights(&self) -> Option<&crate::device::Voice> {
         self.voice.get(self.channel.as_ref()?)
@@ -259,6 +263,9 @@ const INVITE_WINDOW: Duration = Duration::from_secs(60);
 /// down in the audit log, and a deleted webhook's author is kept for good.
 const WEBHOOK_BURST: usize = 20;
 const WEBHOOK_WINDOW: Duration = Duration::from_secs(60);
+/// The same for bots, for the same reasons.
+const BOT_BURST: usize = 20;
+const BOT_WINDOW: Duration = Duration::from_secs(60);
 /// Invites one person may open in a window, refused ones included.
 const OPEN_BURST: usize = 10;
 const OPEN_WINDOW: Duration = Duration::from_secs(60);
@@ -397,6 +404,8 @@ struct Voice {
     invites: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change a webhook.
     webhooks: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change a bot.
+    bots: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change the server's icon.
     icons: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change the server's name or name colour.
@@ -1575,6 +1584,18 @@ impl Sessions {
             }
             recent.push(now);
         }
+        // One that is a bot itself is told it may not at all.
+        if record["op"].as_str().is_some_and(crate::bot::changes) && !entry.bot() {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.bots.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, BOT_BURST, BOT_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing bots too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
+        }
         if record["op"] == "invite.open" {
             let now = Instant::now();
             let mut voice = self.voice.lock().expect("voice");
@@ -2169,6 +2190,11 @@ impl Sessions {
             next.remove(&user);
             *bans = Arc::new(next);
         }
+        if let Some(crate::bot::Change::Renamed(user, name)) = &change.bot {
+            for entry in entries.values_mut().filter(|e| e.user == *user) {
+                entry.name = name.clone();
+            }
+        }
         let mut out = Vec::new();
         let mut asks = Vec::new();
         let mut left = Vec::new();
@@ -2345,8 +2371,28 @@ impl Sessions {
                 });
             }
         }
+        if let Some(crate::bot::Change::Ended(user, end)) = change.bot {
+            self.end_bot(&mut entries, user, end);
+        }
         self.changed.notify_one();
         self.refresh(&mut entries);
+    }
+
+    /// Ends every session of a bot that was deleted or got a new token, one
+    /// that is still signing in included, and tells it why.
+    fn end_bot(&self, entries: &mut HashMap<String, Entry>, user: u64, end: crate::bot::End) {
+        let (kind, reason, gone) = match end {
+            crate::bot::End::Deleted => ("bot_deleted", "This bot was deleted.", Gone::Left),
+            crate::bot::End::Token => ("bot_token", "This bot has a new token.", Gone::Closed),
+        };
+        let ids: Vec<String> = (entries.iter())
+            .filter(|(_, e)| e.user == user)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.tell(&id, json!({"event":"closing","reason":reason,"kind":kind}));
+            self.drop_entry(entries, &id, false, gone.clone());
+        }
     }
 
     /// A moderator's request. Returns a refusal to send now; otherwise the
@@ -2705,6 +2751,9 @@ impl Sessions {
             |code: &str, message: &str| json!({"re":re,"ok":false,"error":code,"message":message});
         let now = Instant::now();
         let entry = entries.get(id).expect("current session");
+        if entry.bot() {
+            return Ok(refuse("forbidden", "A bot can't join voice."));
+        }
         let Some((channel, rights)) = record["channelId"]
             .as_str()
             .and_then(|channel| entry.voice.get_key_value(channel))
@@ -3412,6 +3461,9 @@ impl Sessions {
                         if let Some(nickname) = nickname {
                             member["nickname"] = nickname.into();
                         }
+                        if e.bot() {
+                            member["kind"] = "bot".into();
+                        }
                         if let Some(status) = status {
                             member["status"] = status;
                         }
@@ -3437,12 +3489,13 @@ impl Sessions {
         }
     }
 
+    /// How many people are connected. Bots don't count.
     pub(super) fn online(&self) -> usize {
         self.entries
             .lock()
             .expect("sessions")
             .values()
-            .filter(|e| e.joined && e.deadline.is_none())
+            .filter(|e| e.joined && e.deadline.is_none() && !e.bot())
             .map(|e| e.user)
             .collect::<HashSet<_>>()
             .len()
@@ -3489,6 +3542,11 @@ impl Sessions {
                     json!({"ok":false,"error":"invite_invalid","message":crate::invite::INVALID});
                 (Code::FORBIDDEN, Bytes::from(body.to_string()))
             }
+            Err(Error::WrongBot) => {
+                let body =
+                    json!({"ok":false,"error":"bad_token","message":"That bot token isn't valid."});
+                (Code::UNAUTHORIZED, Bytes::from(body.to_string()))
+            }
             Err(Error::SlowDown) => failure(Code::TOO_MANY_REQUESTS, "slow_down"),
             Err(Error::Full) => failure(Code::SERVICE_UNAVAILABLE, "full"),
             Err(Error::Busy | Error::Unavailable | Error::Pass(Refusal::Busy)) => {
@@ -3514,6 +3572,16 @@ impl Sessions {
         }
     }
 
+    /// Asks the database which bot has the token with this hash.
+    async fn bot(&self, hash: String) -> Result<Option<crate::pass::Identity>, Error> {
+        let record = json!({"op":"bot.check","hash":hash});
+        match self.internal(None, record).await {
+            Ok(reply) => Ok(crate::bot::identity(&reply["bot"])),
+            Err(("busy", ..)) => Err(Error::Busy),
+            Err(_) => Err(Error::Unavailable),
+        }
+    }
+
     async fn create(&self, peer: IpAddr, body: &[u8]) -> Result<Bytes, Error> {
         if self.invalid.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
@@ -3532,7 +3600,8 @@ impl Sessions {
                 pass: std::borrow::Cow<'a, str>,
             }
             let peek = serde_json::from_slice::<Peek>(body).ok();
-            let known = |keys: &Keys| peek.as_ref().is_some_and(|peek| keys.knows(&peek.pass));
+            // Without a pass, as when a bot signs in, no newer key would help.
+            let known = |keys: &Keys| peek.as_ref().is_none_or(|peek| keys.knows(&peek.pass));
             keys = source.renew(&self.security.keys, known).await;
         }
         let invites = |token: String,
@@ -3548,6 +3617,9 @@ impl Sessions {
                 }
             })
         };
+        let bots = |hash: String| -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<crate::pass::Identity>, Error>> + Send + '_>,
+        > { Box::pin(self.bot(hash)) };
         let checked = self
             .admission
             .check(
@@ -3559,6 +3631,7 @@ impl Sessions {
                     password_record: password.as_ref().map(|s| s.as_str()),
                     relay_available: self.enabled.load(Ordering::Acquire),
                     invites: Some(&invites),
+                    bots: Some(&bots),
                 },
                 body,
             )
@@ -3578,7 +3651,7 @@ impl Sessions {
         let user = checked.identity().id;
         let name = checked.identity().username.clone();
         let avatar = checked.identity().avatar.clone();
-        let invite = checked.invite.clone();
+        let (invite, bot) = (checked.invite.clone(), checked.bot.clone());
         let (session, sender, port, ticket, token) = {
             let mut entries = self.entries.lock().map_err(|_| Error::Unavailable)?;
             if self.invalid.load(Ordering::Acquire) {
@@ -3592,9 +3665,12 @@ impl Sessions {
             if entries.len() >= 4096 || held >= 10 {
                 return Err(Error::Busy);
             }
+            // Bots take nobody's place, and need none.
             if held == 0
+                && bot.is_none()
                 && entries
                     .values()
+                    .filter(|e| !e.bot())
                     .map(|e| e.user)
                     .collect::<HashSet<_>>()
                     .len()
@@ -3664,6 +3740,15 @@ impl Sessions {
                     self.entries.lock().expect("sessions").remove(&session);
                     return Err(error);
                 }
+            }
+        }
+        // Looked at once more, now that there is a session to end: one with a
+        // token replaced or a bot deleted since the first look would live on.
+        if let Some(hash) = bot {
+            let still = self.bot(hash).await;
+            if !matches!(&still, Ok(Some(found)) if found.id == user) {
+                self.entries.lock().expect("sessions").remove(&session);
+                return Err(still.err().unwrap_or(Error::WrongBot));
             }
         }
         let payload = Zeroizing::new(
@@ -4205,10 +4290,13 @@ impl Sessions {
             Some("joined") if !entry.joined => {
                 // The 1.0 client enumerates these protocol 2 lists before proof.
                 // Only registration may populate them.
-                let hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
+                let mut hello = json!({"event":"hello","protocol":2,"challenge":entry.challenge,
                     "server":*self.server.read().expect("server"),"features":crate::discovery::FEATURES,
                     "channels":[],"members":[],"devices":[],
                     "me":{"id":entry.user,"username":entry.name,"avatar":entry.avatar}});
+                if entry.bot() {
+                    hello["me"]["kind"] = "bot".into();
+                }
                 if self
                     .relay
                     .apply(Command::Deliver {

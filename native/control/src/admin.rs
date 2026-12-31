@@ -60,6 +60,8 @@ pub(super) struct Applied {
     pub rekey: Option<Option<Vec<String>>>,
     /// A webhook changed, which someone signing in meanwhile may not know.
     pub webhooks: bool,
+    /// A bot was changed, and its sessions with it.
+    pub bot: Option<crate::bot::Change>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.
@@ -95,12 +97,15 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::nickname::handles(op)
         || crate::invite::handles(op)
         || crate::webhook::handles(op)
+        || crate::bot::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
 const UNKNOWN: &str = "That person has not connected to this server.";
-/// Roles, moderation, nicknames and pokes are for people.
+/// Moderation, nicknames and pokes are for people, and roles for bots too.
 pub(super) const WEBHOOK: &str = "That is a webhook, not a person.";
+pub(super) const BOT: &str =
+    "That is a bot, not a person. Whoever manages the server can delete it.";
 
 pub(super) fn failed<E>(_: E) -> Refused {
     ("unavailable", "The server could not save that.".to_owned())
@@ -167,27 +172,35 @@ impl Actor<'_> {
     }
 }
 
-pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+/// The person or bot a request names, whose roles can be changed, and never a
+/// webhook.
+fn holder(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+    let unknown = || ("not_found", UNKNOWN.to_owned());
     let id = id
         .as_u64()
         .and_then(|id| i64::try_from(id).ok())
-        .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    person(tx, id)
-}
-
-/// The person `id`, and never a webhook.
-pub(super) fn person(tx: &Transaction<'_>, id: i64) -> Result<(i64, String), Refused> {
-    let (name, webhook) = tx
+        .ok_or_else(unknown)?;
+    let (name, webhook, gone): (String, bool, bool) = tx
         .query_row(
-            "SELECT username,kind='webhook' FROM members WHERE id=?1",
+            "SELECT username,kind='webhook',kind='bot' AND left_server_at IS NOT NULL FROM members WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(failed)?
-        .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    match webhook {
-        true => Err(("invalid", WEBHOOK.into())),
+        .ok_or_else(unknown)?;
+    match (webhook, gone) {
+        (true, _) => Err(("invalid", WEBHOOK.into())),
+        (_, true) => Err(("not_found", "That bot no longer exists.".into())),
+        _ => Ok((id, name)),
+    }
+}
+
+/// The person a request names, and never a webhook or a bot.
+pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+    let (id, name) = holder(tx, id)?;
+    match crate::bot::is(id as u64) {
+        true => Err(("invalid", BOT.into())),
         false => Ok((id, name)),
     }
 }
@@ -279,7 +292,8 @@ fn check_poke(
 }
 
 /// One person as `member.list` gives them; none once banned or gone, and
-/// none for a webhook.
+/// none for a webhook. `kind` is there only for a bot, so people read as they
+/// always have.
 pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
     let row = tx
         .query_row(
@@ -300,6 +314,9 @@ pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refu
     let mut member = json!({"userId":id,"name":name,"roleIds":roles,"lastSeen":last_seen});
     if let Some(nickname) = crate::nickname::of(tx, id).map_err(failed)? {
         member["nickname"] = nickname.into();
+    }
+    if crate::bot::is(id as u64) {
+        member["kind"] = "bot".into();
     }
     Ok(Some(json!({"event":"member.known","member":member})))
 }
@@ -328,7 +345,7 @@ fn set_roles(
     out: &mut Applied,
 ) -> Result<(), Refused> {
     actor.require(Permission::ManageRoles)?;
-    let (id, name) = member(tx, target)?;
+    let (id, name) = holder(tx, target)?;
     let position = |role: &str| -> Result<Option<(String, u32)>, Refused> {
         tx.query_row("SELECT name,position FROM roles WHERE id=?1", [role], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -579,6 +596,11 @@ pub(super) fn apply(
         out.reply.insert("known".into(), known.into());
         return Ok(out);
     }
+    if op == "bot.check" {
+        out.reply
+            .insert("bot".into(), crate::bot::check(tx, record)?);
+        return Ok(out);
+    }
     if op == "webhook.post" {
         crate::webhook_device::post(tx, record, &mut out)?;
         return Ok(out);
@@ -598,6 +620,9 @@ pub(super) fn apply(
             out.states.insert(user, snapshot(tx, id).map_err(failed)?);
         }
         return Ok(out);
+    }
+    if !request.panel && crate::bot::is(request.actor) && crate::bot::barred(op) {
+        return Err(("forbidden", "A bot can't do that.".into()));
     }
     let id = i64::try_from(request.actor).map_err(failed)?;
     let actor = if request.panel {
@@ -628,7 +653,7 @@ pub(super) fn apply(
                 let before = now() - days * 24 * 3_600_000;
                 let idle = tx
                     .prepare(
-                        "SELECT id FROM members WHERE left_server_at IS NULL AND kind!='webhook' AND COALESCE(left_at,last_seen)<?1
+                        "SELECT id FROM members WHERE left_server_at IS NULL AND kind='user' AND COALESCE(left_at,last_seen)<?1
                         AND id NOT IN (SELECT member_id FROM bans) ORDER BY id",
                     )
                     .and_then(|mut s| s.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
@@ -749,7 +774,9 @@ pub(super) fn apply(
             | "invite.linked"
             | "invite.unlinked"
             | "webhook.list"
-            | "webhook.delete" => {}
+            | "webhook.delete"
+            | "bot.list"
+            | "bot.delete" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -791,6 +818,10 @@ pub(super) fn apply(
         }
         return Ok(out);
     }
+    if crate::bot::handles(op) {
+        crate::bot::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
     if crate::messages::handles(op) {
         crate::messages::apply(tx, state, request, &mut out)?;
         // A new thread is one more place its channel's readers can see.
@@ -812,7 +843,7 @@ pub(super) fn apply(
         }
         // A shortcut for giving or taking the Admin role.
         "member.admin" => {
-            let (target, _) = member(tx, &record["userId"])?;
+            let (target, _) = holder(tx, &record["userId"])?;
             let mut wanted = tx
                 .prepare("SELECT role_id FROM member_roles WHERE member_id=?1 AND role_id NOT IN ('admin','everyone')")
                 .and_then(|mut s| s.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
@@ -890,6 +921,9 @@ pub(super) fn apply(
                     "roleIds":held(tx, member)?,"lastSeen":last_seen});
                 if let Some(nickname) = crate::nickname::of(tx, member).map_err(failed)? {
                     entry["nickname"] = nickname.into();
+                }
+                if crate::bot::is(member as u64) {
+                    entry["kind"] = "bot".into();
                 }
                 members.push(entry);
             }

@@ -121,6 +121,9 @@ pub(super) fn members(db: &Connection, online: &[Value]) -> Read {
         if let Some(nickname) = crate::nickname::of(db, id)? {
             member["nickname"] = nickname.into();
         }
+        if crate::bot::is(id as u64) {
+            member["kind"] = "bot".into();
+        }
         list.push(member);
     }
     Ok(list)

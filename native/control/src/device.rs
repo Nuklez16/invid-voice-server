@@ -195,6 +195,17 @@ impl Registration {
                 "That device is the server's own.",
             ));
         }
+        // A bot may have been deleted or renamed since it signed in.
+        let bot = crate::bot::is(self.user);
+        let name = match bot {
+            true => crate::bot::name(&tx, user)?
+                .ok_or_else(|| unregistered("not_found", "That bot no longer exists."))?,
+            false => self.name.clone(),
+        };
+        let (who, most) = match bot {
+            true => ("bot", crate::bot::DEVICES),
+            false => ("person", 10),
+        };
         let existing = tx
             .prepare_cached("SELECT user_id,bundle FROM devices WHERE device_id=?1")?
             .query_row([&self.device], |row| {
@@ -212,11 +223,11 @@ impl Registration {
         } else if tx
             .prepare_cached("SELECT count(*) FROM devices WHERE user_id=?1")?
             .query_row([user], |row| row.get::<_, i64>(0))?
-            >= 10
+            >= most
         {
             return Err(unregistered(
                 "full",
-                "A person can have up to 10 devices on this server.",
+                &format!("A {who} can have up to {most} devices on this server."),
             ));
         }
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -229,11 +240,11 @@ impl Registration {
             .optional()?;
         let announce = before
             .as_ref()
-            .is_none_or(|(name, left)| *left || *name != self.name);
+            .is_none_or(|(old, left)| *left || *old != name);
         tx.prepare_cached("INSERT INTO members (id,username,avatar,first_seen,last_seen)
             VALUES (?1,?2,?3,?4,?4) ON CONFLICT(id) DO UPDATE SET
             username=excluded.username, avatar=excluded.avatar, last_seen=excluded.last_seen,left_server_at=NULL")?
-            .execute(params![user,self.name,self.avatar,now])?;
+            .execute(params![user,name,self.avatar,now])?;
         tx.prepare_cached(
             "INSERT INTO devices(device_id,user_id,bundle,created_at,last_seen)
             VALUES(?1,?2,?3,?4,?4) ON CONFLICT(device_id) DO UPDATE SET
@@ -335,11 +346,13 @@ pub(super) fn snapshot(
     let access = crate::permissions::read_access(tx, user)?;
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     // What the application shows and offers this person.
-    events.push(
-        json!({"event":"me","me":{"id":user,"username":name,"avatar":avatar,
+    let mut me = json!({"id":user,"username":name,"avatar":avatar,
         "admin":access.admin(),"serverMuted":server_muted,"permissions":access.keys(),
-        "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)}}),
-    );
+        "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)});
+    if crate::bot::is(user as u64) {
+        me["kind"] = "bot".into();
+    }
+    events.push(json!({"event":"me","me":me}));
     events.push(json!({"event":"roles","roles":crate::structure::roles(tx)?}));
     // The history device's public keys, so applications wrap text epochs for it.
     let history = crate::keys::history(tx)?.map(|(_, bundle)| bundle);
@@ -456,7 +469,7 @@ impl Moderation {
         {
             return Err(("forbidden", "You don't have permission to do that.".into()));
         }
-        let (_, name) = crate::admin::person(&tx, target)?;
+        let (_, name) = crate::admin::member(&tx, &json!(target))?;
         if matches!(self.action, Action::Kick(_) | Action::Move(_)) && !self.online {
             return Err(("not_found", format!("{name} is not connected.")));
         }

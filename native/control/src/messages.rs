@@ -4,6 +4,7 @@
 //! keys, and never reads one.
 use crate::{
     admin::{Applied, Request, failed, now},
+    bot::READS,
     device::{Refused, snapshot},
     keys::{Viewers, b64, integer},
     permissions::{Access, Permission, read_access},
@@ -220,8 +221,8 @@ struct Row {
     author: i64,
     username: String,
     avatar: Option<String>,
-    /// Posted by a webhook, not by a person.
-    webhook: bool,
+    /// What wrote it: `user`, `webhook` or `bot`.
+    kind: String,
     body: String,
     sealed: Option<String>,
     created_at: i64,
@@ -235,7 +236,7 @@ struct Row {
 
 const SELECT: &str =
     "SELECT g.id,g.channel_id,g.author_id,m.username,m.avatar,g.body,g.sealed,g.created_at,
-    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind='webhook'
+    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind
     FROM messages g JOIN members m ON m.id=g.author_id";
 
 fn rows(
@@ -261,7 +262,7 @@ fn rows(
                     mentions: r.get(11)?,
                     pinned_at: r.get(12)?,
                     pinned_by: r.get(13)?,
-                    webhook: r.get(14)?,
+                    kind: r.get(14)?,
                 })
             })?
             .collect()
@@ -276,11 +277,12 @@ fn row(tx: &Transaction<'_>, id: &Value) -> Result<Option<Row>, Refused> {
     Ok(rows(tx, "WHERE g.id=?1", &[&id])?.into_iter().next())
 }
 
-/// `kind` is there only for a webhook, so people read as they always have.
+/// `kind` is there only for a webhook or a bot, so people read as they always
+/// have.
 fn author(message: &Row) -> Value {
     let mut author = json!({"id":message.author,"username":message.username});
-    if message.webhook {
-        author["kind"] = "webhook".into();
+    if message.kind != "user" {
+        author["kind"] = message.kind.as_str().into();
     }
     author
 }
@@ -450,7 +452,7 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
             fields.insert("poll".into(), poll);
         }
         // A webhook has no link previews, and people no fetched pictures.
-        let beside = if message.webhook {
+        let beside = if message.kind == "webhook" {
             "pictures"
         } else {
             "previews"
@@ -673,7 +675,9 @@ impl Work<'_, '_> {
         let state = self.state.spam.entry(id).or_default();
         state.strikes.retain(|then| at - then < STRIKE_WINDOW);
         state.strikes.push(at);
-        if state.strikes.len() >= STRIKES && !self.me.access.admin() {
+        // Admins are trusted not to flood. A bot is a program, whatever its roles.
+        let spared = self.me.access.admin() && !crate::bot::is(self.request.actor);
+        if state.strikes.len() >= STRIKES && !spared {
             state.strikes.clear();
             let timed = tx
                 .execute(
@@ -820,7 +824,7 @@ impl Work<'_, '_> {
         };
         let mut who: Vec<i64> = Vec::new();
         if mentions.everyone {
-            who.extend(list("SELECT id FROM members WHERE kind!='webhook'")?);
+            who.extend(list(&format!("SELECT id FROM members m WHERE {READS}"))?);
         }
         if mentions.here {
             who.extend(self.request.online.iter().map(|id| *id as i64));
@@ -835,9 +839,9 @@ impl Work<'_, '_> {
         }
         who.sort_unstable();
         who.dedup();
-        let known = list(
-            "SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans)",
-        )?;
+        let known = list(&format!(
+            "SELECT id FROM members m WHERE {READS} AND id NOT IN (SELECT member_id FROM bans)"
+        ))?;
         let mut viewers = Viewers::load(tx)?;
         for member in who {
             if member == self.me.id || !known.contains(&member) || !viewers.can(member, channel)? {

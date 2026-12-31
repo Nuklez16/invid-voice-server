@@ -93,6 +93,8 @@ pub enum Error {
     PasswordRequired,
     WrongPassword,
     InviteInvalid,
+    /// No bot has the token.
+    WrongBot,
     SlowDown,
     Busy,
 }
@@ -102,9 +104,11 @@ pub enum Error {
 struct Request {
     protocol: u32,
     device_id: String,
-    pass: String,
+    pass: Option<String>,
     password: Option<String>,
     invite: Option<String>,
+    /// A bot's token, which stands in for the pass and the password.
+    bot: Option<String>,
 }
 
 pub struct Checked {
@@ -112,10 +116,18 @@ pub struct Checked {
     pub(crate) device: [u8; 16],
     /// The live invite they came with, whose use is still to be counted.
     pub(crate) invite: Option<String>,
+    /// The hash of the token a bot came with, to be looked at once more.
+    pub(crate) bot: Option<String>,
 }
 
 /// Asks whether an account may come in with an invite's token.
 pub type Invites<'a> = dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
+
+/// Asks which bot has the token with a hash.
+pub type Bots<'a> = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Error>> + Send + 'a>>
     + Send
     + Sync
     + 'a;
@@ -129,11 +141,15 @@ pub struct Policy<'a> {
     pub relay_available: bool,
     /// How invites are looked up; none refuses every invite.
     pub invites: Option<&'a Invites<'a>>,
+    /// How bots are looked up; none refuses every bot.
+    pub bots: Option<&'a Bots<'a>>,
 }
 
 pub struct Admission {
     passes: Mutex<Passes>,
     limits: Mutex<Limits>,
+    /// Bots' own, so one with an old token shuts out nobody at its address.
+    bots: Mutex<Limits>,
 }
 
 impl Admission {
@@ -141,6 +157,7 @@ impl Admission {
         Self {
             passes: Mutex::new(passes),
             limits: Mutex::default(),
+            bots: Mutex::default(),
         }
     }
 
@@ -154,21 +171,31 @@ impl Admission {
         body: &[u8],
     ) -> Result<Checked, Error> {
         let peer = peer.to_canonical();
-        self.limits
+        let req = (body.len() <= 65536)
+            .then(|| serde_json::from_slice::<Request>(body).ok())
+            .flatten();
+        let limits = match &req {
+            Some(req) if req.bot.is_some() => &self.bots,
+            _ => &self.limits,
+        };
+        limits
             .lock()
             .map_err(|_| Error::Busy)?
             .reserve(peer, Instant::now())?;
         let mut attempt = Attempt {
-            limits: &self.limits,
+            limits,
             peer,
             failed: false,
         };
-        if body.len() > 65536 {
+        let req = req.ok_or(Error::Invalid)?;
+        let password = req.password.map(Zeroizing::new);
+        let pass = req.pass.map(Zeroizing::new);
+        let bot = req.bot.map(Zeroizing::new);
+        // Who comes is one or the other, and a bot needs nothing else.
+        let alone = pass.is_none() && password.is_none() && req.invite.is_none();
+        if (bot.is_some() && !alone) || (bot.is_none() && pass.is_none()) {
             return Err(Error::Invalid);
         }
-        let req: Request = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
-        let password = req.password.map(Zeroizing::new);
-        let pass = Zeroizing::new(req.pass);
         if req.protocol != 2 {
             return Err(Error::Protocol);
         }
@@ -183,6 +210,22 @@ impl Admission {
         if !policy.relay_available {
             return Err(Error::Unavailable);
         }
+        if let Some(token) = bot {
+            let hash = crate::webhook::hashed(&token);
+            attempt.failed = true;
+            let found = match policy.bots {
+                Some(bots) => bots(hash.clone()).await,
+                None => Ok(None),
+            };
+            attempt.failed = matches!(found, Ok(None));
+            return Ok(Checked {
+                identity: found?.ok_or(Error::WrongBot)?,
+                device,
+                invite: None,
+                bot: Some(hash),
+            });
+        }
+        let pass = pass.ok_or(Error::Invalid)?;
         let identity = self
             .passes
             .lock()
@@ -225,6 +268,7 @@ impl Admission {
             identity,
             device,
             invite: req.invite,
+            bot: None,
         })
     }
 }

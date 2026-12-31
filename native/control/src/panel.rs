@@ -294,8 +294,8 @@ impl Panel {
                 "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "address": address, "addresses": addresses()},
                 "online": online,
                 "counts": {
-                    "members": count("SELECT count(*) FROM members WHERE kind!='webhook'")?,
-                    "admins": count("SELECT count(DISTINCT member_id) FROM member_roles WHERE role_id='admin'")?,
+                    "members": count("SELECT count(*) FROM members WHERE kind='user'")?,
+                    "admins": count("SELECT count(*) FROM member_roles r JOIN members m ON m.id=r.member_id WHERE r.role_id='admin' AND m.kind='user'")?,
                     "channels": count("SELECT count(*) FROM channels WHERE kind!='thread'")?,
                     "bans": count("SELECT count(*) FROM bans")?,
                 },
@@ -1187,6 +1187,14 @@ impl Panel {
             (&Method::DELETE, ["webhooks", id]) if number(id).is_some() => {
                 body.insert("webhookId".into(), number(id).into());
                 done(self.change("webhook.delete", body).await?)
+            }
+            (&Method::GET, ["bots"]) => {
+                let found = self.change("bot.list", body).await?;
+                Ok(send(StatusCode::OK, &json!({"bots": found["bots"]})))
+            }
+            (&Method::DELETE, ["bots", id]) if number(id).is_some() => {
+                body.insert("botId".into(), number(id).into());
+                done(self.change("bot.delete", body).await?)
             }
             (&Method::GET, ["roles"]) => {
                 let roles = self

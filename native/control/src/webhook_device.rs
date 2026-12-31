@@ -309,7 +309,8 @@ enum Verdict {
 }
 
 /// The newest messages of the people who wrote under an epoch, two of each. A
-/// damaged one is passed over.
+/// damaged one is passed over. A bot is not one of them: whoever made it could
+/// have it write, and so count as two.
 fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, Value)>, Refused> {
     let found: Vec<(i64, String)> = tx
         .prepare_cached(

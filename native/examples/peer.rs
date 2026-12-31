@@ -108,6 +108,11 @@ async fn main() -> Result<()> {
                 let made = keeper.lock().unwrap().start(&frame["start"]);
                 line = made.ok_or("invalid epoch")?.to_string();
             }
+            // {"seal": {...}}: writes a message (see Keeper::seal).
+            if let Some((keeper, _)) = keys.as_ref().filter(|_| frame["seal"].is_object()) {
+                let sealed = keeper.lock().unwrap().seal(&frame["seal"]);
+                line = sealed.ok_or("no key for the message")?.to_string();
+            }
             // A media datagram, as hex. The relay forwards or drops it unread.
             if let Some(hex) = frame["datagram"].as_str() {
                 let bytes = (0..hex.len() / 2)
@@ -133,7 +138,8 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            let out = if frame["op"].as_str().unwrap_or("").starts_with("text.") {
+            let text_op = frame["op"].as_str().unwrap_or("").starts_with("text.");
+            let out = if text_op || frame["seal"].is_object() {
                 &mut text
             } else {
                 &mut control

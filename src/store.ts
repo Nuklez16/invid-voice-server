@@ -621,6 +621,18 @@ export const SCHEMA = [
      owed INTEGER NOT NULL,
      asked_at INTEGER NOT NULL
    ) STRICT;`,
+  // Bots (native server only). Each is also a member of kind `bot` with the
+  // same id, from the same numbers as webhooks, which stays as the author of
+  // its messages once it is deleted.
+  `CREATE TABLE bots (
+     id INTEGER PRIMARY KEY REFERENCES members(id),
+     name TEXT NOT NULL,
+     avatar TEXT,
+     token_hash TEXT NOT NULL,
+     creator INTEGER NOT NULL,
+     created_at INTEGER NOT NULL,
+     deleted_at INTEGER
+   ) STRICT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */
