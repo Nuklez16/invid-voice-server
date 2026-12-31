@@ -77,9 +77,10 @@ fn canonical(
             fields.sort_by_key(|(name, _)| *name);
             out.push('{');
             for (at, (name, item)) in fields.into_iter().enumerate() {
-                // Plain names sort the same by bytes, code points and UTF-16.
+                // Plain names sort the same by bytes, code points and UTF-16,
+                // but JavaScript puts those that are numbers first, by value.
                 let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-                if name.is_empty() || !name.bytes().all(plain) {
+                if name.bytes().all(|b| b.is_ascii_digit()) || !name.bytes().all(plain) {
                     return Err(Unsealed::Shape);
                 }
                 let names_one = matches!(name.as_str(), "picture" | "icon_picture");
@@ -429,6 +430,8 @@ pub(crate) mod tests {
             json!({"color":9_007_199_254_740_992u64}),
             json!({"na me":1}),
             json!({"":1}),
+            json!({"10":1,"9":1}),
+            json!({"a":{"0":1}}),
             deep,
         ] {
             assert_eq!(
