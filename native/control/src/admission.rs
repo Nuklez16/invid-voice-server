@@ -32,13 +32,37 @@ impl Attempts {
     }
 }
 
-#[derive(Default)]
-struct Limits {
+/// Failures counted by address over the last ten minutes. Sign-in has one, and
+/// the integrations port another (integrations.rs): neither counts for the other.
+pub(crate) struct Limits {
     peers: HashMap<IpAddr, Attempts>,
     last_sweep: Option<Instant>,
+    /// How many failures shut an address out.
+    failures: usize,
+    /// How many failures and attempts still running it may have together.
+    together: usize,
 }
 
 impl Limits {
+    pub(crate) fn new(failures: usize, together: usize) -> Self {
+        Self {
+            peers: HashMap::new(),
+            last_sweep: None,
+            failures,
+            together,
+        }
+    }
+
+    /// How long an address that is shut out has to wait.
+    pub(crate) fn wait(&self, peer: IpAddr, now: Instant) -> Duration {
+        let failures = self.peers.get(&peer).map_or(&[][..], |a| &a.failures);
+        (failures.len().checked_sub(self.failures))
+            .and_then(|at| failures.get(at))
+            .map_or(Duration::ZERO, |at| {
+                (*at + WINDOW).saturating_duration_since(now)
+            })
+    }
+
     fn reserve(&mut self, peer: IpAddr, now: Instant) -> Result<(), Error> {
         if self
             .last_sweep
@@ -52,7 +76,9 @@ impl Limits {
         }
         let attempts = self.peers.entry(peer).or_default();
         attempts.active(now);
-        if attempts.failures.len() + attempts.pending >= LIMIT {
+        if attempts.failures.len() >= self.failures
+            || attempts.failures.len() + attempts.pending >= self.together
+        {
             return Err(Error::SlowDown);
         }
         attempts.pending += 1;
@@ -61,10 +87,21 @@ impl Limits {
 }
 
 // Count pending requests too. A cancelled login cannot evade the failure limit.
-struct Attempt<'a> {
+pub(crate) struct Attempt<'a> {
     limits: &'a Mutex<Limits>,
     peer: IpAddr,
-    failed: bool,
+    pub(crate) failed: bool,
+}
+
+impl<'a> Attempt<'a> {
+    pub(crate) fn begin(limits: &'a Mutex<Limits>, peer: IpAddr) -> Result<Self, Error> {
+        (limits.lock().map_err(|_| Error::Busy)?).reserve(peer, Instant::now())?;
+        Ok(Self {
+            limits,
+            peer,
+            failed: false,
+        })
+    }
 }
 
 impl Drop for Attempt<'_> {
@@ -140,7 +177,7 @@ impl Admission {
     pub fn new(passes: Passes) -> Self {
         Self {
             passes: Mutex::new(passes),
-            limits: Mutex::default(),
+            limits: Mutex::new(Limits::new(LIMIT, LIMIT)),
         }
     }
 
@@ -154,15 +191,7 @@ impl Admission {
         body: &[u8],
     ) -> Result<Checked, Error> {
         let peer = peer.to_canonical();
-        self.limits
-            .lock()
-            .map_err(|_| Error::Busy)?
-            .reserve(peer, Instant::now())?;
-        let mut attempt = Attempt {
-            limits: &self.limits,
-            peer,
-            failed: false,
-        };
+        let mut attempt = Attempt::begin(&self.limits, peer)?;
         if body.len() > 65536 {
             return Err(Error::Invalid);
         }
@@ -243,7 +272,7 @@ mod tests {
     use super::*;
     #[test]
     fn limit_includes_in_flight_and_expires_at_ten_minutes() {
-        let mut limits = Limits::default();
+        let mut limits = Limits::new(LIMIT, LIMIT);
         let peer = "127.0.0.1".parse().unwrap();
         let now = Instant::now();
         for _ in 0..LIMIT {
@@ -258,5 +287,34 @@ mod tests {
             Err(Error::SlowDown)
         );
         limits.reserve(peer, now + WINDOW * 2).unwrap();
+    }
+
+    #[test]
+    fn another_limit_counts_only_its_own_failures() {
+        let (signing_in, posting) = (
+            Mutex::new(Limits::new(LIMIT, LIMIT)),
+            Mutex::new(Limits::new(20, 100)),
+        );
+        let peer = "192.0.2.1".parse().unwrap();
+        for _ in 0..20 {
+            Attempt::begin(&posting, peer).unwrap().failed = true;
+        }
+        assert!(matches!(
+            Attempt::begin(&posting, peer),
+            Err(Error::SlowDown)
+        ));
+        let wait = posting.lock().unwrap().wait(peer, Instant::now());
+        assert!(wait > WINDOW - Duration::from_secs(5) && wait <= WINDOW);
+        let other = "192.0.2.2".parse().unwrap();
+        assert_eq!(
+            posting.lock().unwrap().wait(other, Instant::now()),
+            Duration::ZERO
+        );
+        // Many at once are no failures.
+        let running: Vec<_> = (0..64).map(|_| Attempt::begin(&posting, other)).collect();
+        assert!(running.iter().all(Result::is_ok));
+        drop(running);
+        assert!(!posting.lock().unwrap().peers.contains_key(&other));
+        assert!(Attempt::begin(&signing_in, peer).is_ok());
     }
 }
