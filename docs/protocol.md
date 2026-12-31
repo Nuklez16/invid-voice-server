@@ -288,8 +288,9 @@ Webhook ids start at 2^52 (4503599627370496) and are never used again. Ids from 
 
 - The first 6 different addresses are fetched, all at once, and the post waits up to 5 seconds for them together.
 - PNG, JPEG, GIF and WebP, told by their first bytes, up to 2 MB. The answer must be 200: redirects are not followed.
-- http on port 80 or https on port 443, or either on the other's. The host is a name, or an IP address in its usual form, and must be on the public internet: if any address of a name is private, local, reserved or the server's own, the picture is not fetched.
-- A webhook may have 300 pictures and 20 MB fetched, and 60 MB stored, in an hour, and 4 fetches going on at once; the server has 12. A picture is remembered for up to an hour, by webhook and address, and one that could not be had for a minute.
+- http on port 80 or https on port 443, or either on the other's. The host is a name, or an IP address in its usual form, and must be on the public internet: if any address of a name is private, local, reserved or the server's own, or it has more than 16, the picture is not fetched. The server tries the first 3. A name without a dot, or ending in `arpa`, `corp`, `example`, `home`, `internal`, `intranet`, `invalid`, `lan`, `local`, `localdomain`, `localhost`, `onion`, `private` or `test`, is not looked up.
+- Nothing is fetched while the server doesn't know its own public address (docs/operating.md, Pictures), or for a post that is refused, also for its length without pictures.
+- A webhook may have 300 pictures and 20 MB fetched, and 60 MB stored, in an hour, and 4 fetches and 2 name lookups going on at once; the server has 12 and 24. A picture is remembered for up to an hour, by webhook and address, and one that could not be had for a minute.
 - Pictures count towards the file storage limit and are left out when it is reached, or when they are larger than people may attach (`maxImageMb`).
 
 The reply is 204, or with `?wait=true` 200 and `{ id, type: 0, channel_id, webhook_id, timestamp }`, ids as strings. A refusal is `{ "message": "...", "code": 0 }`, with Discord's code where it has one:
