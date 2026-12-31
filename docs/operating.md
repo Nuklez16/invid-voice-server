@@ -178,6 +178,7 @@ A bot is a program that takes part in the server as a member: it reads and write
   3. Check **Invites** for ones the bot made, and **Roles** and **People** for roles it gave. Both stay as they are, and so do the bot's invites, which keep working after a new token.
 
   If you aren't sure, delete the bot and make another. That also ends its invites, but not what it changed.
+- **Commands.** A bot can offer slash commands, which people use in the chat. **Use commands** under **Roles** decides who may, and a channel's permissions decide where; at first everyone may, everywhere the bot can see. The server can tell who used which command, but not what they wrote with it.
 - **To remove one,** delete it, in the app or under **Settings**, **Bots** in the panel. A bot can't be kicked, banned or muted. It is disconnected at once, and its messages stay.
 
 **Logs** records who made, renamed and deleted bots or asked for a new token, and when a token stopped working and why, never the token.

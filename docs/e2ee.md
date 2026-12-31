@@ -223,6 +223,12 @@ A bot (feature `bot`) is an ordinary encrypted member. The program that runs it 
 
 Whoever runs the bot can read every channel the bot can view, as a person with its roles could. A bot has at most two devices. A leaked token lets someone register another device as the bot, which apps show as they show any new device, and then ask for the keys of what it can view. A new token (`bot.token`) shuts them out; the device they registered stays until it is removed (`device.remove`, or `bot.token` with `removeDevices`), which has the keys remade. `bot.list` shows a bot's devices. Deleting a bot removes its devices and wraps and has the keys of the channels remade without it. As with a ban, it may have kept what it could read until then.
 
+## Slash commands
+
+Asking a bot for something (feature `command`) is an ordinary sealed message in the format above, with nothing new in its envelope. Beside it the app tells the server which bot and which command it is for (`command: { bot, name }` in `text.send`), and the server passes that on with the message. So **the server sees that a message uses a command, which one and of which bot, but not what was chosen for its options**: those are part of the plaintext, for the app and the program that runs the bot to agree on.
+
+The `command` beside a message is the server's word: that the sender may use commands in that channel. It isn't signed by the sender, and a dishonest server could add or change it. So the plaintext has to say as well which bot and command it is for, under the sender's signature, and whoever runs the bot acts only when the two agree. Apps from before slash commands, which don't know of either, show the message's text.
+
 ## Attachments and channel files
 
 The app encrypts the file with a fresh 256-bit key and 12-byte IV (AES-256-GCM over the whole file) and uploads the ciphertext as `application/octet-stream`, declaring `kind` (`image`, `video`, `audio`) for the server's size limits. The server cannot check what it is and only serves it as a download (`application/octet-stream`, `nosniff`, sandboxing CSP). The app decrypts it into a local `blob:` URL with the type from the sealed message.
