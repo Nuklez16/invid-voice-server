@@ -90,6 +90,7 @@ All of this was on Debian 13, before the version number was changed.
 - **Automated tests**: those of the server and relay, the Node tests, and every script that drives the built server except the one for signed updates (`update.mjs`). They cover posting over HTTPS, also with `curl`, the limits, keys that are late, wrong or missing, and pictures from a host on the same machine.
 - **The database step** from schema 17 to 18, with made-up records.
 - **Pictures from the internet**: a PNG from python.org was fetched over IPv4, stored, and opened again with the message's key. An SVG, a GitHub avatar link that redirects, and a name that leads to the machine itself were left out.
+- **The core of Invid Desktop 1.19.0**, run without its window: one made a webhook and built its address as the app's Server settings page does, `curl` posted to that address, and another opened and checked the message, its name, an embed and two pictures. This also passed in a channel where two people had already written, and all of the app's other server checks (voice, screen share, moderation and the rest) passed against this server.
 - **The core of Invid Desktop 1.18.0**, run without its window on a server with webhook messages in the channel: two of them connected, talked in voice and text, and came back after a restart.
 
 ## Not yet checked
