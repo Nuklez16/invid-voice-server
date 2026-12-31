@@ -102,7 +102,7 @@ pub(super) fn members(db: &Connection, online: &[Value]) -> Read {
     let mut rows = db.prepare(
         "SELECT m.id,m.username,m.avatar,m.first_seen,m.last_seen,m.server_muted,m.timeout_until,
         EXISTS (SELECT 1 FROM member_roles r WHERE r.member_id=m.id AND r.role_id='admin')
-        FROM members m WHERE m.left_server_at IS NULL ORDER BY m.last_seen DESC",
+        FROM members m WHERE m.left_server_at IS NULL AND m.kind!='webhook' ORDER BY m.last_seen DESC",
     )?;
     let mut list = Vec::new();
     let mut found = rows.query([])?;

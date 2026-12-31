@@ -96,6 +96,8 @@ pub(super) fn handles(op: &str) -> bool {
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
 const UNKNOWN: &str = "That person has not connected to this server.";
+/// Roles, moderation, nicknames and pokes are for people.
+pub(super) const WEBHOOK: &str = "That is a webhook, not a person.";
 
 pub(super) fn failed<E>(_: E) -> Refused {
     ("unavailable", "The server could not save that.".to_owned())
@@ -167,14 +169,24 @@ pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), 
         .as_u64()
         .and_then(|id| i64::try_from(id).ok())
         .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    let name = tx
-        .query_row("SELECT username FROM members WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+    person(tx, id)
+}
+
+/// The person `id`, and never a webhook.
+pub(super) fn person(tx: &Transaction<'_>, id: i64) -> Result<(i64, String), Refused> {
+    let (name, webhook) = tx
+        .query_row(
+            "SELECT username,kind='webhook' FROM members WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()
         .map_err(failed)?
         .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    Ok((id, name))
+    match webhook {
+        true => Err(("invalid", WEBHOOK.into())),
+        false => Ok((id, name)),
+    }
 }
 
 pub(super) fn audit(
@@ -263,11 +275,12 @@ fn check_poke(
     Ok(sealed.clone())
 }
 
-/// One person as `member.list` gives them; none once banned or gone.
+/// One person as `member.list` gives them; none once banned or gone, and
+/// none for a webhook.
 pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
     let row = tx
         .query_row(
-            "SELECT username,left_at FROM members WHERE id=?1 AND left_server_at IS NULL
+            "SELECT username,left_at FROM members WHERE id=?1 AND left_server_at IS NULL AND kind!='webhook'
             AND NOT EXISTS (SELECT 1 FROM bans WHERE member_id=?1)",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
@@ -580,7 +593,7 @@ pub(super) fn apply(
                 let before = now() - days * 24 * 3_600_000;
                 let idle = tx
                     .prepare(
-                        "SELECT id FROM members WHERE left_server_at IS NULL AND COALESCE(left_at,last_seen)<?1
+                        "SELECT id FROM members WHERE left_server_at IS NULL AND kind!='webhook' AND COALESCE(left_at,last_seen)<?1
                         AND id NOT IN (SELECT member_id FROM bans) ORDER BY id",
                     )
                     .and_then(|mut s| s.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
@@ -810,7 +823,7 @@ pub(super) fn apply(
             };
             let mut page = tx
                 .prepare(
-                    "SELECT id,username,left_at FROM members WHERE id>?1 AND left_server_at IS NULL
+                    "SELECT id,username,left_at FROM members WHERE id>?1 AND left_server_at IS NULL AND kind!='webhook'
                     AND id NOT IN (SELECT member_id FROM bans) ORDER BY id LIMIT ?2",
                 )
                 .and_then(|mut s| {

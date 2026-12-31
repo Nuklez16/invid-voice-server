@@ -527,6 +527,7 @@ fn ask(
 }
 
 /// Who can view each channel with text keys, to see whose readers change.
+/// A webhook reads nothing.
 pub(super) fn readers(tx: &Transaction<'_>) -> Result<HashMap<String, String>, Refused> {
     let channels = epoch_channels(tx)?;
     let mut found = HashMap::new();
@@ -534,7 +535,7 @@ pub(super) fn readers(tx: &Transaction<'_>) -> Result<HashMap<String, String>, R
         return Ok(found);
     }
     let members: Vec<i64> = tx
-        .prepare("SELECT id FROM members WHERE id NOT IN (SELECT member_id FROM bans) ORDER BY id")
+        .prepare("SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans) ORDER BY id")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
         .map_err(failed)?;
     let mut viewers = Viewers::load(tx)?;

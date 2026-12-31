@@ -800,7 +800,7 @@ impl Work<'_, '_> {
         };
         let mut who: Vec<i64> = Vec::new();
         if mentions.everyone {
-            who.extend(list("SELECT id FROM members")?);
+            who.extend(list("SELECT id FROM members WHERE kind!='webhook'")?);
         }
         if mentions.here {
             who.extend(self.request.online.iter().map(|id| *id as i64));
@@ -815,7 +815,9 @@ impl Work<'_, '_> {
         }
         who.sort_unstable();
         who.dedup();
-        let known = list("SELECT id FROM members WHERE id NOT IN (SELECT member_id FROM bans)")?;
+        let known = list(
+            "SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans)",
+        )?;
         let mut viewers = Viewers::load(tx)?;
         for member in who {
             if member == self.me.id || !known.contains(&member) || !viewers.can(member, channel)? {
@@ -2785,6 +2787,71 @@ mod tests {
         ] {
             assert!(!standard_emoji(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_webhook_is_an_author_and_never_mentioned() {
+        let (dir, mut db, lobby) = server();
+        let id = 1i64 << 52;
+        db.execute(
+            "INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES (?1,'GitHub',0,0,'webhook')",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id,channel_id,author_id,body,created_at) VALUES (500,?1,?2,'',1)",
+            params![lobby, id],
+        )
+        .unwrap();
+        let mut state = State::default();
+        let history = json!({"op":"text.history","channelId":lobby});
+        let read = ask(&mut db, &mut state, 1, history).unwrap();
+        let author = &read.reply["messages"][0]["author"];
+        assert_eq!(
+            (&author["id"], &author["username"]),
+            (&json!(id), &json!("GitHub"))
+        );
+        // Named outright or with everyone, only people are told.
+        let tx = db.transaction().unwrap();
+        let request = Request {
+            actor: 1,
+            actor_name: "ana".into(),
+            panel: false,
+            record: json!({}),
+            online: vec![1, 2, 3],
+            device: "device1".into(),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: HashMap::new(),
+        };
+        let mut out = Applied::default();
+        let mentions = parse_mentions(&json!({"everyone":true,"users":[2, id]}));
+        let mentions = mentions.unwrap_or_else(|_| panic!("mentions")).unwrap();
+        let mut work = Work {
+            tx: &tx,
+            state: &mut state,
+            request: &request,
+            out: &mut out,
+            me: Me {
+                id: 1,
+                name: "ana",
+                access: read_access(&tx, 1).unwrap(),
+            },
+            at: 1,
+        };
+        work.notify(500, &lobby, Some(&mentions)).unwrap();
+        let told: Vec<i64> = tx
+            .prepare("SELECT member_id FROM message_mentions ORDER BY member_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(told, [2, 3]);
+        drop(tx);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

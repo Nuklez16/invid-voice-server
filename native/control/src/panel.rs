@@ -292,7 +292,7 @@ impl Panel {
                 "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "address": address, "addresses": addresses()},
                 "online": online,
                 "counts": {
-                    "members": count("SELECT count(*) FROM members")?,
+                    "members": count("SELECT count(*) FROM members WHERE kind!='webhook'")?,
                     "admins": count("SELECT count(DISTINCT member_id) FROM member_roles WHERE role_id='admin'")?,
                     "channels": count("SELECT count(*) FROM channels WHERE kind!='thread'")?,
                     "bans": count("SELECT count(*) FROM bans")?,

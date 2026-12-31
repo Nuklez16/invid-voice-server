@@ -421,13 +421,7 @@ impl Moderation {
         {
             return Err(("forbidden", "You don't have permission to do that.".into()));
         }
-        let name: String = tx
-            .query_row("SELECT username FROM members WHERE id=?1", [target], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(failed)?
-            .ok_or(("not_found", UNKNOWN.to_owned()))?;
+        let (_, name) = crate::admin::person(&tx, target)?;
         if matches!(self.action, Action::Kick(_) | Action::Move(_)) && !self.online {
             return Err(("not_found", format!("{name} is not connected.")));
         }

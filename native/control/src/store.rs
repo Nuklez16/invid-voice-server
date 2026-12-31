@@ -83,7 +83,7 @@ fn now() -> i64 {
 }
 
 /// The schema this server reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 
 fn steps() -> Vec<String> {
     serde_json::from_str(include_str!("schema-steps.json")).expect("schema steps")
@@ -784,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn nicknames_and_invites_come_to_an_older_server_without_touching_its_roles() {
+    fn nicknames_invites_and_webhooks_come_to_an_older_server_without_touching_its_roles() {
         let dir = std::env::temp_dir().join(format!("invid-store-{}", token(8).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("voice.db");
@@ -810,16 +810,27 @@ mod tests {
         // Nobody is given the new permissions.
         assert_eq!(roles(&db), before);
         assert!(before.iter().all(|role| {
-            ["nickname.", "invite.", "record", "priority", "whisper"]
-                .iter()
-                .all(|key| !role.contains(key))
+            [
+                "nickname.",
+                "invite.",
+                "record",
+                "priority",
+                "whisper",
+            ]
+            .iter()
+            .all(|key| !role.contains(key))
         }));
-        for table in ["nicknames", "invites", "invite_uses"] {
+        for table in ["nicknames", "invites", "invite_uses", "webhooks"] {
             let rows: i64 = db
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(rows, 0, "{table}");
         }
+        // Everyone there already is a person.
+        let kind: String = db
+            .query_row("SELECT kind FROM members WHERE id=7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "user");
         let tx = db.transaction().unwrap();
         crate::validate_snapshot(&tx, SCHEMA_VERSION).unwrap();
         // A new table with a column missing is noticed, as an old one is.
