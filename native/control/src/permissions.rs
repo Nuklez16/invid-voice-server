@@ -1,7 +1,7 @@
 //! Role and channel resolution for schema 11. These grants alone do not
 //! authorise a session, device, subscription or media packet.
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
@@ -96,8 +96,31 @@ const NOT_FOR_BOTS: &[Permission] = &[
     Permission::UseCommands,
     Permission::ManageWebhooks,
 ];
-/// Stands for the Admin role in `Access::beyond`.
+/// Stands for the Admin role in `Beyond`.
 const ADMIN: u32 = 1 << 31;
+
+/// What a bot may do that someone else may not.
+#[derive(Default)]
+pub(crate) struct Beyond {
+    /// Whatever the channel.
+    rule: u32,
+    /// In a channel without permissions of its own, as each is when it's made.
+    plain: u32,
+    channels: HashMap<String, u32>,
+}
+
+impl Beyond {
+    pub fn nothing(&self) -> bool {
+        self.rule == 0 && self.channels.values().all(|more| *more == 0)
+    }
+
+    /// Whether it is anything that it was not `before`.
+    pub fn grew(&self, before: &Self) -> bool {
+        self.rule & !before.rule != 0
+            || (self.channels.iter())
+                .any(|(id, more)| more & !before.channels.get(id).unwrap_or(&before.plain) != 0)
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Changes {
@@ -288,30 +311,39 @@ impl Access {
     pub fn server(&self) -> Grants {
         self.server
     }
-    /// What a bot with this access may do that `other` may not: permissions by
-    /// channel, and under "" the server's own. All are 0, or there are none,
-    /// when `other` may do all of it.
-    pub(crate) fn beyond(&mut self, other: &mut Self) -> BTreeMap<String, u32> {
-        let mut found = BTreeMap::new();
+    /// What a bot with this access may do that `other` may not, if anything.
+    /// Someone who manages channels can let themselves do anything in them, so
+    /// they count as holding all of that already.
+    pub(crate) fn beyond(&mut self, other: &mut Self) -> Beyond {
         if other.admin {
-            return found;
+            return Beyond::default();
         }
         let used = ((1 << PERMISSIONS) - 1) & !Grants::from_keys(NOT_FOR_BOTS).0;
-        let server = self.server.0 & !other.server.0 & used;
-        let admin = if self.admin { ADMIN } else { 0 };
-        found.insert(String::new(), server | admin);
-        let ids: Vec<String> = self.channels.iter().cloned().collect();
-        for id in ids {
-            // Someone who can't see a channel can do nothing in it.
-            let seen = |access: &mut Self| {
-                (access.channel(&id))
-                    .filter(|grants| grants.contains(Permission::View))
-                    .map_or(0, |grants| grants.0)
-            };
-            let more = seen(self) & !seen(other) & used;
-            found.insert(id, more);
+        let manages = other.server.contains(Permission::ManageChannels);
+        // Someone who can't see a channel can do nothing in it.
+        let seen = |grants: Grants| match grants.contains(Permission::View) {
+            true => grants.0 & CHANNEL_MASK,
+            false => 0,
+        };
+        let theirs = |grants: Grants| if manages { CHANNEL_MASK } else { seen(grants) };
+        let held = other.server.0 | if manages { CHANNEL_MASK } else { 0 };
+        let mut rule = self.server.0 & !held & used;
+        if self.admin {
+            rule |= ADMIN;
         }
-        found
+        let plain = seen(self.server) & !theirs(other.server) & used;
+        let ids: Vec<String> = self.channels.iter().cloned().collect();
+        let mut channels = HashMap::new();
+        for id in ids {
+            let mine = seen(self.channel(&id).unwrap_or_default());
+            let more = mine & !theirs(other.channel(&id).unwrap_or_default()) & used;
+            channels.insert(id, more);
+        }
+        Beyond {
+            rule,
+            plain,
+            channels,
+        }
     }
     pub fn channel(&mut self, id: &str) -> Option<Grants> {
         let base = self.parents.get(id).map_or(id, String::as_str);
@@ -375,6 +407,21 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read(tx, "SELECT id, kind, parent_id FROM channels")
+    }
+
+    /// Without the threads, which follow their channels.
+    pub fn of_channels(tx: &rusqlite::Transaction<'_>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read(
+            tx,
+            "SELECT id, kind, parent_id FROM channels WHERE kind!='thread'",
+        )
+    }
+
+    fn read(
+        tx: &rusqlite::Transaction<'_>,
+        places: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut roles = Vec::new();
         let mut stmt = tx.prepare("SELECT id, position, permissions FROM roles")?;
         let mut rows = stmt.query([])?;
@@ -387,7 +434,7 @@ impl Policy {
         }
         let mut channels = HashSet::new();
         let mut parents = HashMap::new();
-        let mut stmt = tx.prepare("SELECT id, kind, parent_id FROM channels")?;
+        let mut stmt = tx.prepare(places)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;

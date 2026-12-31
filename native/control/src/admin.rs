@@ -1160,18 +1160,38 @@ pub(crate) mod tests {
         actor: i64,
         record: Value,
     ) -> Result<Done, Refused> {
+        asked(db, state, Some(actor), record, vec![1, 2, 3, 4, 5])
+    }
+
+    /// One request from the web panel, with nobody connected.
+    pub(crate) fn from_panel(db: &mut Connection, record: Value) -> Result<Done, Refused> {
+        asked(db, &mut Default::default(), None, record, Vec::new())
+    }
+
+    fn asked(
+        db: &mut Connection,
+        state: &mut crate::messages::State,
+        actor: Option<i64>,
+        record: Value,
+        online: Vec<u64>,
+    ) -> Result<Done, Refused> {
         let tx = db.transaction().unwrap();
-        let actor_name = tx
-            .query_row("SELECT username FROM members WHERE id=?1", [actor], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let panel = actor.is_none();
+        let actor = actor.unwrap_or(0);
+        let actor_name = match panel {
+            true => crate::panel::ACTOR.to_owned(),
+            false => tx
+                .query_row("SELECT username FROM members WHERE id=?1", [actor], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+        };
         let request = Request {
             actor: actor as u64,
             actor_name,
-            panel: false,
+            panel,
             record,
-            online: vec![1, 2, 3, 4, 5],
+            online,
             device: format!("device{actor}"),
             devices: Vec::new(),
             kicked: Vec::new(),
