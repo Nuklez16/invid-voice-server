@@ -102,7 +102,9 @@ The port programs post to is off until you choose one:
 
 The port listens on every address of the machine, as the app port does, and answers posts to webhooks only: not the app, the panel or files. The service may also use a port below 1024, such as 443.
 
-**Certificate.** The port has the server's own certificate. Services such as GitHub Actions or a hosted Grafana check it and refuse a self-signed one, so for those use Let's Encrypt or your own certificate (above). A program you run yourself can be told to trust the self-signed one, `tls/self-signed.crt` in the data folder. Unlike the app port, this one takes ordinary TLS 1.3. A program that knows only TLS 1.2 can't connect.
+**Certificate.** The port has the server's own certificate. Services such as GitHub Actions or a hosted Grafana check it and refuse a self-signed one, so for webhooks use Let's Encrypt or your own certificate (above). Unlike the app port, this one takes ordinary TLS 1.3. A program that knows only TLS 1.2 can't connect.
+
+A program you run yourself can be told to trust the self-signed certificate, `tls/self-signed.crt` in the data folder, but it must also reach the server by a name in it. The certificate is made once, on the first start, for `localhost`, the machine's own addresses, and the **Public address** and domain if they were set by then, which they rarely are. So on the same machine or network it works, and by a public address or domain set later the program reports that the name doesn't match. To make the certificate again, set **Public address**, stop the service, delete `self-signed.crt` and `self-signed.key` from `tls` in the data folder, and start it. **This changes the fingerprint that apps trust**: everyone who connected before is warned that the server's certificate changed and has to accept the new one. A real certificate avoids all of this.
 
 ### Trying one
 
@@ -112,9 +114,13 @@ curl -H "Content-Type: application/json" \
   "https://voice.example.org:9989/api/webhooks/4503599627370496/<token>"
 ```
 
-No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate. The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. Files can't be sent, and pictures (`avatar_url`, and those in embeds) are not shown yet.
+No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate, with an address that is in it, such as `https://localhost:9989` on the server itself (see **Certificate** above). The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. It can't be posted in a thread (`thread_id`). Files can't be sent, and pictures (`avatar_url`, and those in embeds) are not shown yet.
 
-A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the message itself may be about 12 KB. Twenty wrong addresses from one network address in 10 minutes shut it out of the webhook port, but not out of signing in, for up to 10 minutes. When a post is refused the answer says why:
+A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the message itself may be about 12 KB. Twenty different wrong webhook addresses from one network address in 10 minutes shut it out of the webhook port, but not out of signing in, for up to 10 minutes: its connections are closed without an answer. The same wrong one again doesn't count, so one program left with an old address does no harm. A network address can have 8 connections open at once, and more are closed in the same way.
+
+**Behind a proxy or NAT, all senders share these limits**, because the server sees one address for all of them.
+
+When a post is refused the answer says why:
 
 | Answer | Meaning |
 | --- | --- |
@@ -122,8 +128,8 @@ A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the messa
 | 401 | The address is wrong, or was replaced, or the webhook was deleted |
 | 413 | The post is over 64 KB |
 | 415 | It was not sent as `application/json` |
-| 429 | Too many posts, or too many wrong addresses. `Retry-After` says how many seconds to wait |
-| 503 | Try again after `Retry-After` seconds: the server is stopped or busy, or doesn't have the channel's key yet. The key comes from an app of someone who can see the channel, so it needs one of them to connect with a version that knows webhooks. **Ready** in the panel's list says whether it has arrived |
+| 429 | Too many posts, or this network address was just shut out. `Retry-After` says how many seconds to wait |
+| 503 | Try again after `Retry-After` seconds: the server is stopped or busy, no longer takes webhooks on this port, or doesn't have the channel's key yet. The key comes from an app of someone who can see the channel, so it needs one of them to connect with a version that knows webhooks. **Ready** in the panel's list says whether it has arrived |
 
 [protocol.md](protocol.md#posting-to-a-webhook) has every limit and code.
 

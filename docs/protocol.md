@@ -276,31 +276,32 @@ Webhook ids start at 2^52 (4503599627370496) and are never used again. Ids from 
 
 `POST https://<server>:<integrationsPort>/api/webhooks/<id>/<token>`, with Discord's [Execute Webhook](https://discord.com/developers/docs/resources/webhook#execute-webhook) JSON. `<server>` is the address apps connect to. The port is apart from the app port and off by default (setting `integrationsPort`). It has the same certificate and takes TLS 1.3 only, but with the ordinary key exchanges (X25519, P-256, P-384) as well as X25519MLKEM768. HTTP/1.1, one request for each connection. Nothing else is served there, and the app port doesn't serve this.
 
-- `content`: up to 2000 characters (code points).
+- `content`: up to 2000 characters (code points), kept as it is except that NUL is taken out.
 - `username`: the name this message goes under, 1 to 80 characters, cleaned as names are.
 - `avatar_url`: http or https. Accepted, but the picture is not shown yet.
-- `embeds`: up to 10. Kept of each are `title` (256), `description` (4096), `url`, `color` (0 to 16777215), `timestamp`, `author` (`name` 256, `url`, `icon_url`), `footer` (`text` 2048, `icon_url`), `image.url`, `thumbnail.url` and up to 25 `fields` (`name` 256, `value` 1024, `inline`). `author.name`, `footer.text`, and the `name` and `value` of a field are required where their object is there. All that text together is at most 6000 characters. Addresses are http or https and at most 2048 characters. A `timestamp` is ISO 8601, UTC if it names no offset, and reaches apps as `2026-12-31T23:59:59.000Z`. An embed with nothing to show is refused. Pictures are not shown yet: their addresses reach apps, which never load them.
+- `embeds`: up to 10. Kept of each are `title` (256), `description` (4096), `url`, `color` (0 to 16777215), `timestamp`, `author` (`name` 256, `url`, `icon_url`), `footer` (`text` 2048, `icon_url`), `image.url`, `thumbnail.url` and up to 25 `fields` (`name` 256, `value` 1024, `inline`). `author.name`, `footer.text`, and the `name` and `value` of a field are required where their object is there. All that text together is at most 6000 characters. Addresses are http or https and at most 2048 characters. One with a user name or password (`https://good.example@evil.example`), white space, or characters that are invisible or change the direction of text is refused. A `timestamp` is ISO 8601, UTC if it names no offset, and reaches apps as `2026-12-31T23:59:59.000Z`. An embed with nothing to show is refused. Pictures are not shown yet: their addresses reach apps, which never load them.
 - Null, and empty text, count as left out. `content` or `embeds` must be there.
-- Every other member, in the message or an embed, is passed over: `allowed_mentions` (a webhook never notifies as a mention), `tts`, `flags`, `thread_name`, `components`, `attachments`, `poll`. So is `thread_id` in the query: the message goes to the channel.
+- Every other member, in the message or an embed, is passed over: `allowed_mentions` (a webhook never notifies as a mention), `tts`, `flags`, `thread_name`, `components`, `attachments`, `poll`.
+- `thread_id` in the query is refused: messages can't be posted in a thread.
 
 The reply is 204, or with `?wait=true` 200 and `{ id, type: 0, channel_id, webhook_id, timestamp }`, ids as strings. A refusal is `{ "message": "...", "code": 0 }`, with Discord's code where it has one:
 
 | Status | `code` | When |
 | --- | --- | --- |
 | 400 | 50109, 50006, 50035 | Not a JSON object; nothing to post; a member is wrong, or the message is too long. Within the limits above it can still be more than the 12 KB one sealed message holds |
-| 400 | 0 | `multipart/form-data`: files are not taken. Also a body that was cut short |
-| 401 | 50027 | "Invalid Webhook Token": a wrong token, or an id that is nobody's or was deleted, all answered alike |
+| 400 | 0 | `multipart/form-data`: files are not taken. Also `thread_id` in the query, and a body that was cut short |
+| 401 | 50027 | "Invalid Webhook Token": a wrong token, or an id that is nobody's, was deleted or isn't written as the server writes it (`+12`, `0012`), all answered alike |
 | 404 | 0, 10015 | Any other path; the webhook was deleted while its post was on the way |
 | 405 | 0 | Any method but `POST` |
 | 408 | 0 | The body took more than 10 seconds |
 | 413 | 40005 | The body is over 64 KB (65,536 bytes) |
 | 415 | 0 | Not `application/json` |
 | 429 | none | `{ "message": "You are being rate limited.", "retry_after": <seconds>, "global": false }`, with `Retry-After` in whole seconds |
-| 503 | 0 | With `Retry-After`. The channel's key hasn't reached the server yet (30), the server is stopped (30), or it is busy (5) |
+| 503 | 0 | With `Retry-After`. The channel's key hasn't reached the server yet (30), the server is stopped or no longer takes webhooks on this port (30), or it is busy (5) |
 
-A webhook takes 5 posts in 2 seconds, counted from the first. Every answer to a right token has `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` (seconds), and a post that is refused for what is in it counts too. After 20 wrong ids or tokens in 10 minutes an address (for IPv6, its /64 network) gets 429 for everything it posts, until the oldest is 10 minutes old. That is counted apart from failed sign-ins, and neither affects the other. At most 64 connections are open at once.
+A webhook takes 5 posts in 2 seconds, counted from the first. Every answer after the token was accepted has `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` (seconds), and a post that is refused for what is in it counts too. After 20 different wrong pairs of id and token in 10 minutes an address (for IPv6, its /64 network) is shut out until the oldest is 10 minutes old: its connections are closed before the TLS handshake, and one that was open already gets 429. The same pair again counts once. That is counted apart from failed sign-ins, and neither affects the other. At most 64 connections are open at once, 8 of them from one address (or /64 network); more are closed before the handshake. Senders behind one proxy or NAT share these limits. A handshake and a request's headers may take 5 seconds each, a body 10, and everything together 30.
 
-The token is checked before the body is read, and again as the message is stored, so a post never goes through on a token that was replaced meanwhile.
+The token is checked before the body is read, and again as the message is stored, so a post never goes through on a token that was replaced meanwhile. Whether the server is stopped, or the port closed or moved, is also looked at again once the body is read.
 
 The audit log has `webhook.create`, `webhook.update`, `webhook.delete` and `webhook.token`, with the webhook's name and channel and never its token. A change that changes nothing is not written down, and webhooks that went with their channel are covered by its `channel.delete`.
 
