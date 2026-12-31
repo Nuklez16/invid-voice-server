@@ -92,6 +92,7 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::files::handles(op)
         || crate::nickname::handles(op)
         || crate::invite::handles(op)
+        || crate::webhook::handles(op)
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
@@ -712,7 +713,9 @@ pub(super) fn apply(
             | "invite.update"
             | "invite.revoke"
             | "invite.linked"
-            | "invite.unlinked" => {}
+            | "invite.unlinked"
+            | "webhook.list"
+            | "webhook.delete" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -740,6 +743,10 @@ pub(super) fn apply(
     }
     if crate::invite::handles(op) {
         crate::invite::apply(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
+    if crate::webhook::handles(op) {
+        crate::webhook::apply(tx, &actor, request, &mut out)?;
         return Ok(out);
     }
     if crate::messages::handles(op) {

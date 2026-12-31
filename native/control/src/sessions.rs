@@ -244,6 +244,10 @@ const POKE_WINDOW: Duration = Duration::from_secs(30);
 /// down in the audit log, and may have the website told of it.
 const INVITE_BURST: usize = 10;
 const INVITE_WINDOW: Duration = Duration::from_secs(60);
+/// Changes to webhooks one person may ask for in a window: each is written
+/// down in the audit log, and a deleted webhook's author is kept for good.
+const WEBHOOK_BURST: usize = 20;
+const WEBHOOK_WINDOW: Duration = Duration::from_secs(60);
 /// Invites one person may open in a window, refused ones included.
 const OPEN_BURST: usize = 10;
 const OPEN_WINDOW: Duration = Duration::from_secs(60);
@@ -333,6 +337,8 @@ struct Voice {
     pokes: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change an invite.
     invites: HashMap<u64, Vec<Instant>>,
+    /// When each person last asked to change a webhook.
+    webhooks: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change the server's icon.
     icons: HashMap<u64, Vec<Instant>>,
     /// When each person last asked to change the server's name or name colour.
@@ -1475,6 +1481,17 @@ impl Sessions {
             if let Some(wait) = too_soon(recent, INVITE_BURST, INVITE_WINDOW, now) {
                 return Some(
                     json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing invites too quickly.","retryAfter":wait}),
+                );
+            }
+            recent.push(now);
+        }
+        if record["op"].as_str().is_some_and(crate::webhook::changes) {
+            let now = Instant::now();
+            let mut voice = self.voice.lock().expect("voice");
+            let recent = voice.webhooks.entry(entry.user).or_default();
+            if let Some(wait) = too_soon(recent, WEBHOOK_BURST, WEBHOOK_WINDOW, now) {
+                return Some(
+                    json!({"re":re,"ok":false,"error":"slow_down","message":"You're changing webhooks too quickly.","retryAfter":wait}),
                 );
             }
             recent.push(now);

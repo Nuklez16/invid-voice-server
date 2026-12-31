@@ -79,6 +79,7 @@ mod transfer;
 pub mod update;
 pub mod updater;
 pub mod upgrade;
+mod webhook;
 mod whisper;
 pub mod windows;
 

@@ -60,6 +60,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "server.icon",
     "server.update",
     "voice.device",
+    "webhook",
 ];
 
 #[derive(Serialize, Clone)]

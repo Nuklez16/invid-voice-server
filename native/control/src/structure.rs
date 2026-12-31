@@ -966,6 +966,7 @@ fn channel_op(
                 [&gone.id],
             )
             .map_err(failed)?;
+            crate::webhook::channel_deleted(tx, &gone.id)?;
             audit(tx, actor, "channel.delete", &gone.name)?;
             out.deleted = Some(gone.id);
         }
