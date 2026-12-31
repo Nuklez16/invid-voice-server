@@ -426,17 +426,25 @@ fn posted(message: &Value) -> Value {
 }
 
 /// The id and token in a webhook's address. An id that is not a number is
-/// nobody's, and is refused like any wrong one.
+/// nobody's, and is refused like any wrong one. So is one not written as this
+/// server writes them, so that a webhook has one address only.
 fn address(path: &str) -> Option<(u64, &str)> {
     let (id, token) = path.strip_prefix("/api/webhooks/")?.split_once('/')?;
     let whole = !id.is_empty() && !token.is_empty() && !token.contains('/');
-    whole.then(|| (id.parse().unwrap_or(0), token))
+    let number = |id: &str| id.parse().ok().filter(|n: &u64| n.to_string() == id);
+    whole.then(|| (number(id).unwrap_or(0), token))
 }
 
 /// Whether the query asks for the message (`wait=true`).
 fn waits(query: Option<&str>) -> bool {
     (query.unwrap_or("").split('&'))
         .any(|part| matches!(part, "wait=true" | "wait=True" | "wait=1"))
+}
+
+/// Whether the query names a thread to post in.
+fn threaded(query: Option<&str>) -> bool {
+    (query.unwrap_or("").split('&'))
+        .any(|part| (part.strip_prefix("thread_id=")).is_some_and(|id| !id.is_empty()))
 }
 
 /// The media type of the body, without its parameters.
@@ -640,6 +648,10 @@ impl Desk {
 
     /// Reads a post whose token was right, and makes it.
     async fn take(&self, webhook: (u64, &str), parts: &Parts, sent: &mut Sent, port: u16) -> Reply {
+        if threaded(parts.uri.query()) {
+            let message = "This server doesn't post in threads. Leave thread_id out of the address to post in the channel.";
+            return refuse(StatusCode::BAD_REQUEST, 0, message);
+        }
         match kind(&parts.headers).as_str() {
             "application/json" => {}
             "multipart/form-data" => {
@@ -747,7 +759,23 @@ mod tests {
     #[test]
     fn only_a_webhooks_address_is_one() {
         assert_eq!(address("/api/webhooks/12/abc"), Some((12, "abc")));
-        assert_eq!(address("/api/webhooks/x/abc"), Some((0, "abc")));
+        // Neither a number too large nor one written another way is an id.
+        for id in [
+            "x",
+            "+12",
+            "0012",
+            "-12",
+            "12.0",
+            " 12",
+            "%31%32",
+            "18446744073709551616",
+            "99999999999999999999999",
+        ] {
+            let path = format!("/api/webhooks/{id}/abc");
+            assert_eq!(address(&path), Some((0, "abc")), "{id}");
+        }
+        let largest = "/api/webhooks/18446744073709551615/abc";
+        assert_eq!(address(largest), Some((u64::MAX, "abc")));
         for path in [
             "/",
             "/api/info",
@@ -764,6 +792,8 @@ mod tests {
         }
         assert!(waits(Some("thread_id=1&wait=true")) && waits(Some("wait=1")));
         assert!(!waits(None) && !waits(Some("wait=false")) && !waits(Some("await=true")));
+        assert!(threaded(Some("wait=true&thread_id=1")));
+        assert!(!threaded(None) && !threaded(Some("thread_id=&wait=true")));
     }
 
     #[test]
