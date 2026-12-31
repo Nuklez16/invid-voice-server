@@ -210,6 +210,12 @@ An app shows a version 3 message as a webhook's only if all of this holds, and o
 
 The other way round, a message of version 1 or 2, or one with no `kind`, is never taken as a webhook's, and the webhook device never signs one. What the signature says is that the server posted it, not who sent it to the server: whoever has the webhook's token can. A webhook message never notifies as a mention, whatever its text says.
 
+## Bots
+
+A bot (feature `bot`) is an ordinary encrypted member. The program that runs it makes a device of its own, as an app does, keeps the private keys itself and registers only the bundle, with the bot's id as `userId`. It takes wraps, makes and shares epochs, and seals and signs its messages by the same rules as everyone, and apps check them the same way. **The server holds no keys for a bot**, unlike for webhooks, and can't read a channel because a bot is in it.
+
+Whoever runs the bot can read every channel the bot can view, as a person with its roles could. A bot has at most two devices. A leaked token lets someone register another device as the bot, which apps show as they show any new device, and then ask for the keys of what it can view. A new token (`bot.token`) shuts them out; the device they registered stays until it is removed (`device.remove`), which has the keys remade. Deleting a bot removes its devices and wraps and has the keys of the channels remade without it. As with a ban, it may have kept what it could read until then.
+
 ## Attachments and channel files
 
 The app encrypts the file with a fresh 256-bit key and 12-byte IV (AES-256-GCM over the whole file) and uploads the ciphertext as `application/octet-stream`, declaring `kind` (`image`, `video`, `audio`) for the server's size limits. The server cannot check what it is and only serves it as a download (`application/octet-stream`, `nosniff`, sandboxing CSP). The app decrypts it into a local `blob:` URL with the type from the sealed message.

@@ -159,6 +159,18 @@ To turn this off, clear **Show pictures in webhook messages** under **Settings**
 
 **Settings**, **Webhooks** in the panel lists every webhook, with its channel, who made it and when it was last used, and can delete one. Deleting stops it at once and keeps its messages. **Logs** records who made, changed and deleted them, never their addresses.
 
+## Bots
+
+A bot is a program that takes part in the server as a member: it reads and writes in the channels it can see, and with roles it can moderate. It can't join voice. People with **Manage server** make bots in the app, which shows a bot's token once. Whoever has the token is the bot, with all its roles, so treat it as a password.
+
+- **Nothing to set up on the server.** A bot connects to the app port as the apps do, and needs neither an Invid account nor the server password. It doesn't count towards the user limit. A server can have 50.
+- **What it can read.** Messages stay encrypted, and the server gets no keys because of a bot. The program that runs the bot does: whoever runs it can read every channel the bot can see. Hide a channel from the bot with the channel's permissions.
+- **Roles.** Give a bot only the roles it needs, under **People**, **Roles** or in the app. Not even with **Admin** can it manage bots or webhooks, or use a privilege key.
+- **If a token leaks,** ask for a new one in the app. The old one stops working at once and whoever used it is disconnected. Then remove any device of the bot that isn't yours. If you aren't sure, delete the bot and make another.
+- **To remove one,** delete it, in the app or under **Settings**, **Bots** in the panel. A bot can't be kicked, banned or muted. It is disconnected at once, and its messages stay.
+
+**Logs** records who made, renamed and deleted bots or asked for a new token, never the token.
+
 ## Admins
 
 Enter a privilege key in the app (right-click the server name, **Use privilege key**) to become an admin. The first key is shown on the panel's Overview until it is used. Make more under **Privilege keys**, or on the command line with `invid-voice privilege-key "for Sam"`. The Admin role can also be given and taken under **People**, **Roles**.
