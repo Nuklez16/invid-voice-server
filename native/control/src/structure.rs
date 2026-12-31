@@ -1152,6 +1152,7 @@ pub(crate) mod tests {
             "member.ban",
             "nickname.manage",
             "invite.create",
+            "webhook.manage",
             "role.manage",
             "server.manage",
         ]

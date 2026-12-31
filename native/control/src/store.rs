@@ -816,6 +816,7 @@ mod tests {
                 "record",
                 "priority",
                 "whisper",
+                "webhook.",
             ]
             .iter()
             .all(|key| !role.contains(key))

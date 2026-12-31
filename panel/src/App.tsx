@@ -595,6 +595,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "member.ban": ["Ban", "Ban and unban people below them"],
   "nickname.manage": ["Manage nicknames", "Change or remove the nicknames of people below them"],
   "invite.create": ["Create invites", "Make invite links, which let people in without the server password"],
+  "webhook.manage": ["Manage webhooks", "Make, change and delete webhooks, which let other programs post in channels they can see"],
   "role.manage": ["Manage roles", "Make, edit and give roles below their own, with permissions they hold"],
   "server.manage": ["Manage server", "The server's icon; anti-spam settings; see, change and revoke everyone's invites"],
   "channel.view": ["View channel", "See it, its history, typing and files"],

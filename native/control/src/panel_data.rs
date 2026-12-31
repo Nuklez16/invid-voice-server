@@ -23,7 +23,7 @@ pub(super) const CHANNEL_KEYS: [&str; 16] = [
     "voice.whisper",
 ];
 
-pub(super) const SERVER_KEYS: [&str; 10] = [
+pub(super) const SERVER_KEYS: [&str; 11] = [
     "channel.manage",
     "member.poke",
     "member.kick",
@@ -32,6 +32,7 @@ pub(super) const SERVER_KEYS: [&str; 10] = [
     "member.ban",
     "nickname.manage",
     "invite.create",
+    "webhook.manage",
     "role.manage",
     "server.manage",
 ];
