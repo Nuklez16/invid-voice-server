@@ -531,6 +531,8 @@ pub(super) fn apply(
             .insert("name".into(), setting("serverName")?.into());
         let colour = setting("nameColour")?.filter(|colour| !colour.is_empty());
         out.reply.insert("nameColour".into(), colour.into());
+        let port = crate::integrations::port(tx).map_err(failed)?;
+        out.reply.insert("integrationsPort".into(), port.into());
         let address = crate::store::advertised(tx).map_err(failed)?;
         out.reply.insert(
             "address".into(),
@@ -565,8 +567,13 @@ pub(super) fn apply(
         crate::messages::expire_polls(tx, &mut out)?;
         return Ok(out);
     }
-    // A post from outside, whose token was already checked, and the webhook
-    // device's missing keys.
+    // A token someone outside posts with, then the post itself, and the
+    // webhook device's missing keys.
+    if op == "webhook.check" {
+        let known = crate::webhook::check(tx, record)?;
+        out.reply.insert("known".into(), known.into());
+        return Ok(out);
+    }
     if op == "webhook.post" {
         crate::webhook_device::post(tx, record, &mut out)?;
         return Ok(out);

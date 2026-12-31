@@ -23,6 +23,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("panelPassword", ""),
     ("clientPort", "9987"),
     ("panelPort", "9988"),
+    // Where programs outside post to webhooks; 0 is off.
+    ("integrationsPort", "0"),
     ("panelHost", "127.0.0.1"),
     ("tlsMode", "self-signed"),
     ("domain", ""),
@@ -72,6 +74,7 @@ const LIVE: &[&str] = &[
     "afkMinutes",
     "inviteSite",
     "publicIp",
+    "integrationsPort",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -548,6 +551,10 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             next.push((key, whole(value, 1.0, 65535.0, &refusal)?));
         }
     }
+    if let Some(value) = given("integrationsPort") {
+        let refusal = "The webhook port must be between 1 and 65535, or 0 for off.";
+        next.push(("integrationsPort", whole(value, 0.0, 65535.0, refusal)?));
+    }
     if let Some(value) = given("voiceFrameMs") {
         let ms = text(value);
         if ms != "5" && ms != "10" {
@@ -611,6 +618,22 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
     };
     if after("tlsMode")? == "acme" && after("domain")?.is_empty() {
         return Err("A Let's Encrypt certificate needs a domain.".into());
+    }
+    let outside = after("integrationsPort")?;
+    if outside != "0" {
+        for (key, what) in [
+            ("clientPort", "the app port"),
+            ("panelPort", "the panel port"),
+        ] {
+            if after(key)? == outside {
+                return Err(format!("The webhook port can't be the same as {what}.").into());
+            }
+        }
+        if outside == "80" && after("tlsMode")? == "acme" {
+            return Err(
+                "The webhook port can't be 80: Let's Encrypt checks the domain there.".into(),
+            );
+        }
     }
     let (mut restart, mut told) = (false, false);
     for (key, value) in &next {
@@ -1006,6 +1029,40 @@ mod tests {
         ] {
             assert_eq!(save(input), Err(refusal.to_owned()));
         }
+        // Off until it is given a port, which no other listener has.
+        assert_eq!(setting(&db, "integrationsPort").unwrap(), "0");
+        assert_eq!(save(json!({"integrationsPort":"9443"})), Ok((false, false)));
+        for (input, refusal) in [
+            (
+                json!({"integrationsPort":65536}),
+                "The webhook port must be between 1 and 65535, or 0 for off.",
+            ),
+            (
+                json!({"integrationsPort":9000}),
+                "The webhook port can't be the same as the app port.",
+            ),
+            (
+                json!({"integrationsPort":9988}),
+                "The webhook port can't be the same as the panel port.",
+            ),
+            (
+                json!({"clientPort":9443}),
+                "The webhook port can't be the same as the app port.",
+            ),
+            (
+                json!({"integrationsPort":80,"tlsMode":"acme","domain":"voice.example.org"}),
+                "The webhook port can't be 80: Let's Encrypt checks the domain there.",
+            ),
+        ] {
+            assert_eq!(save(input), Err(refusal.to_owned()));
+        }
+        // Moving both at once is fine, and so is turning it off.
+        assert_eq!(
+            save(json!({"clientPort":9443,"integrationsPort":9000})),
+            Ok((true, false))
+        );
+        assert_eq!(save(json!({"integrationsPort":0})), Ok((false, false)));
+        assert!(view(&db).unwrap().contains(&("integrationsPort", json!(0))));
         assert_eq!(
             save(json!({"tlsMode":"acme","domain":"Voice.Example.org"})),
             Ok((true, true))

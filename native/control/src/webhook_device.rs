@@ -46,7 +46,7 @@ fn channels(tx: &Transaction<'_>) -> rusqlite::Result<Vec<String>> {
 }
 
 /// The `webhooks` record for one person: the device's bundle, and those of the
-/// channels with a webhook that they can see.
+/// channels with a webhook that they can see, and the port posts are taken on.
 pub(super) fn event(
     tx: &Transaction<'_>,
     access: &mut Access,
@@ -55,7 +55,8 @@ pub(super) fn event(
     let seen: Vec<String> = (channels(tx)?.into_iter())
         .filter(|id| (access.channel(id)).is_some_and(|grants| grants.contains(Permission::View)))
         .collect();
-    Ok(json!({"event":"webhooks","device":device,"channels":seen}))
+    let port = crate::integrations::port(tx)?;
+    Ok(json!({"event":"webhooks","device":device,"channels":seen,"integrationsPort":port}))
 }
 
 /// Holders of the newest text key of `channel` to ask for it, when a webhook

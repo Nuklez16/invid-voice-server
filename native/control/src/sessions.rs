@@ -413,6 +413,8 @@ pub(super) struct Sessions {
     invalid: AtomicBool,
     /// Off while the operator has stopped voice from the panel.
     enabled: AtomicBool,
+    /// The port posts to webhooks are taken on, and how that is going.
+    pub(super) integrations: crate::integrations::Door,
     /// Set when an app that can give the webhook device its keys connected.
     webhooks_owed: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
@@ -521,6 +523,7 @@ impl Sessions {
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            integrations: Default::default(),
             webhooks_owed: AtomicBool::new(false),
             security,
             relay,
@@ -559,6 +562,8 @@ impl Sessions {
         {
             self.max_users.store(most, Ordering::Relaxed);
         }
+        let port = now["integrationsPort"].as_u64().unwrap_or(0);
+        self.integrations.move_to(port as u16);
         if let Some(emojis) = now["emojis"].as_array() {
             let names = emoji_names(emojis);
             let mut held = self.emojis.write().expect("emojis");
@@ -1713,26 +1718,41 @@ impl Sessions {
         }
     }
 
+    /// Whether `hash` is the hash of this webhook's token.
+    pub(super) async fn webhook_known(
+        &self,
+        webhook: u64,
+        hash: &str,
+    ) -> Result<bool, crate::webhook_device::Unposted> {
+        let record = json!({"op":"webhook.check","webhookId":webhook,"hash":hash});
+        Ok(self.outside(record).await?["known"] == true)
+    }
+
     /// Posts what a program outside sent to a webhook, whose token the caller
     /// has checked. Answers the message as `message` events carry it.
     pub(super) async fn webhook_post(
         &self,
         post: crate::webhook_device::Post,
     ) -> Result<Value, crate::webhook_device::Unposted> {
-        let record = post.record();
+        let mut reply = self.outside(post.record()).await?;
+        Ok(reply.remove("message").unwrap_or_default())
+    }
+
+    /// A step for a program outside, who is nobody here.
+    async fn outside(
+        &self,
+        record: Value,
+    ) -> Result<serde_json::Map<String, Value>, crate::webhook_device::Unposted> {
         let done = match self.internal(None, record.clone()).await {
             // Something else wrote to the database since it was last read.
-            // Nothing of the post was kept, so it can be made again.
+            // Nothing of this was kept, so it can be asked again.
             Err(("unavailable", ..)) => {
                 self.resync().await;
                 self.internal(None, record).await
             }
             done => done,
         };
-        match done {
-            Ok(mut reply) => Ok(reply.remove("message").unwrap_or_default()),
-            Err((code, message, _)) => Err(crate::webhook_device::Unposted::from((code, message))),
-        }
+        done.map_err(|(code, message, _)| (code, message).into())
     }
 
     pub(super) async fn internal(

@@ -39,10 +39,37 @@ pub(super) fn changes(op: &str) -> bool {
 /// A new token, and what is kept of it.
 fn new_token() -> Result<(String, String), Refused> {
     let token = crate::store::token(32).map_err(failed)?;
-    let hash = (digest(&SHA256, token.as_bytes()).as_ref().iter())
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = hashed(&token);
     Ok((token, hash))
+}
+
+/// The hash of a token, as it is kept: SHA-256 in hexadecimal.
+pub(super) fn hashed(token: &str) -> String {
+    (digest(&SHA256, token.as_bytes()).as_ref().iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `webhook.check`: whether `hash` is that of the webhook's token. An id that
+/// is no webhook's takes the same steps as a wrong token, and says the same.
+pub(super) fn check(tx: &Transaction<'_>, record: &Value) -> Result<bool, Refused> {
+    let kept: Option<String> = tx
+        .prepare_cached("SELECT token_hash FROM webhooks WHERE id=?1 AND deleted_at IS NULL")
+        .and_then(|mut s| {
+            s.query_row([record["webhookId"].as_i64().unwrap_or(0)], |r| r.get(0))
+                .optional()
+        })
+        .map_err(failed)?;
+    Ok(matches(kept.as_deref(), &record["hash"]))
+}
+
+/// Whether `given` is the hash kept, in the same time also when none is.
+pub(super) fn matches(kept: Option<&str>, given: &Value) -> bool {
+    let nobody = "0".repeat(64);
+    let known = kept.filter(|hash| hash.len() == nobody.len());
+    let given = given.as_str().unwrap_or("");
+    let same = crate::password::same(given.as_bytes(), known.unwrap_or(&nobody).as_bytes());
+    same & known.is_some()
 }
 
 /// Which channels the person asking can see: all of them for the panel.
@@ -357,6 +384,8 @@ pub(super) fn apply(
         _ => {
             let webhooks = list(tx, &mut sight, None)?;
             out.reply.insert("webhooks".into(), webhooks.into());
+            let port = crate::integrations::port(tx).map_err(failed)?;
+            out.reply.insert("integrationsPort".into(), port.into());
             Ok(())
         }
     }
@@ -500,6 +529,46 @@ mod tests {
                 "ana|webhook.create|Next in Lobby",
             ]
         );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_is_good_for_its_own_webhook_until_it_is_replaced() {
+        let (dir, mut db) = server();
+        let lobby = channel(&db, "Lobby");
+        let mut made = |name: &str| {
+            let done = make(&mut db, 1, name, &lobby).unwrap();
+            done.reply["token"].as_str().unwrap().to_owned()
+        };
+        let (one, two) = (made("One"), made("Two"));
+        let good = |db: &mut Connection, id: Value, hash: String| {
+            let tx = db.transaction().unwrap();
+            check(&tx, &json!({"webhookId":id,"hash":hash})).unwrap()
+        };
+        assert!(good(&mut db, FIRST.into(), hashed(&one)));
+        assert!(good(&mut db, (FIRST + 1).into(), hashed(&two)));
+        for (id, hash) in [
+            (json!(FIRST), hashed(&two)),
+            (json!(FIRST), one.clone()),
+            (json!(FIRST), String::new()),
+            (json!(FIRST + 2), hashed(&one)),
+            (json!(FIRST + 2), "0".repeat(64)),
+            (json!(0), hashed(&one)),
+            (json!(null), "0".repeat(64)),
+        ] {
+            assert!(!good(&mut db, id, hash));
+        }
+        let new = did(&mut db, 1, json!({"op":"webhook.token","webhookId":FIRST})).unwrap();
+        let new = hashed(new.reply["token"].as_str().unwrap());
+        assert!(!good(&mut db, FIRST.into(), hashed(&one)));
+        assert!(good(&mut db, FIRST.into(), new.clone()));
+        did(&mut db, 1, json!({"op":"webhook.delete","webhookId":FIRST})).unwrap();
+        for hash in [new, String::new()] {
+            assert!(!good(&mut db, FIRST.into(), hash));
+        }
+        // Nobody asks for it over a connection.
+        assert!(!handles("webhook.check"));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

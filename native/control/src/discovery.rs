@@ -175,12 +175,43 @@ pub(super) fn acceptor(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
-    let mut provider = aws::default_provider();
-    provider.cipher_suites = vec![
+    let suites = vec![
         aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
         aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ];
-    provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
+    accepting(certs, key, suites, vec![aws::kx_group::X25519MLKEM768])
+}
+
+/// TLS 1.3 only too, for the integrations port: with the ordinary key
+/// exchanges as well, and the one cipher every TLS 1.3 client has, because
+/// programs that post to webhooks rarely know the hybrid one.
+pub(super) fn ordinary_acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let suites = vec![
+        aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let groups = vec![
+        aws::kx_group::X25519MLKEM768,
+        aws::kx_group::X25519,
+        aws::kx_group::SECP256R1,
+        aws::kx_group::SECP384R1,
+    ];
+    accepting(certs, key, suites, groups)
+}
+
+fn accepting(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    suites: Vec<rustls::SupportedCipherSuite>,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let mut provider = aws::default_provider();
+    provider.cipher_suites = suites;
+    provider.kx_groups = groups;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -303,8 +334,8 @@ pub(super) async fn serve(
     }
 }
 
-/// Webhook posts for tests, before there is a port that takes them: a debug
-/// build of the staged service started with `INVID_STAGED_POSTS` reads one
+/// Webhook posts for tests of what comes after the integrations port, which
+/// the staged service doesn't have: a debug build of it started with `INVID_STAGED_POSTS` reads one
 /// from each line of standard input, `{ webhookId, body, name, embeds }`, and
 /// prints what became of it.
 async fn staged_posts(sessions: Arc<Sessions>) {
