@@ -654,6 +654,12 @@ try {
   assert.equal((await good("GET", "/webhooks")).port, outside);
   assert.equal((await good("PUT", "/settings", { integrationsPort: 0 })).settings.integrationsPort, 0);
   await ana.next(r => r.event === "webhooks" && r.integrationsPort === 0);
+  // Pictures in posts are on until turned off.
+  assert.equal((await good("GET", "/settings")).settings.webhookPictures, true);
+  const plain = await good("PUT", "/settings", { webhookPictures: false });
+  assert.deepEqual([plain.settings.webhookPictures, plain.restartNeeded], [false, false]);
+  refused(await api("PUT", "/settings", { webhookPictures: "maybe" }), 400, "invalid", "webhookPictures is on or off.");
+  await good("PUT", "/settings", { webhookPictures: true });
   // A port something else has is a problem the panel shows.
   const holder = createServer().listen(0, "0.0.0.0");
   await once(holder, "listening");
