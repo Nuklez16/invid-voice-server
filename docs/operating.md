@@ -165,20 +165,24 @@ A bot is a program that takes part in the server as a member: it reads and write
 
 - **Nothing to set up on the server.** A bot connects to the app port as the apps do, and needs neither an Invid account nor the server password. It doesn't count towards the user limit. A server can have 50.
 - **What it can read.** Messages stay encrypted, and the server gets no keys because of a bot. The program that runs the bot does: whoever runs it can read every channel the bot can see. Hide a channel from the bot with the channel's permissions.
-- **Names.** A bot can't have the name of someone on the server, nor of what acts by itself in **Logs** ("panel", "anti-spam", "AFK timeout"). What a bot did is marked there with "(bot)".
+- **Names.** A bot can't be given the name of someone who is on the server then, nor of what acts by itself in **Logs** ("panel", "anti-spam", "AFK timeout"). A person can still join under a bot's name later, or take it as a nickname. What a bot did is marked in **Logs** with "(bot)", which tells the two apart.
 - **Roles.** Give a bot only the roles it needs, under **People**, **Roles** or in the app. Not even with **Admin** can it manage bots or webhooks, or use a privilege key.
-- **Who has the token.** Whoever was told a bot's token may have kept it, so the server treats it as theirs. **Settings**, **Bots** shows who that is. Only someone who may do everything the bot may, and see every channel it sees, can ask for a new one. The token stops working by itself, and the bot needs a new one, when
-  - someone else gives the bot a role, a permission or a channel that this person doesn't have, or takes one of theirs away that the bot has, or
+- **Who has the token.** Whoever was told a bot's token may have kept it, so the server treats it as theirs. **Settings**, **Bots** shows who that is. The token stops working by itself, and the bot needs a new one, when
+  - someone else has the bot do more than this person may: with a role, a permission or a channel that this person doesn't have, or by taking one of theirs away that the bot has;
+  - someone else brings the bot's highest role level with this person's or above it, also by moving roles about; or
   - this person is banned, leaves the server or loses **Manage server**.
 
-  The bot stays, with its roles. Whoever made the change is told, and **Logs** says why. An Admin's bots are not affected while they are an Admin. A person who may manage roles can still give their own bot any role that they may give to others.
+  The bot stays, with its roles. Whoever made the change is told, and **Logs** says why. An Admin's bots are not affected while they are an Admin.
+- **Channel permissions end tokens too.** Someone who hides a channel from everyone but a role the bot has, or takes a permission from **@everyone** that the bot has through a role, ends the token of that bot if whoever has it isn't in on it. **Manage channels** is enough to do that. It doesn't happen to the bots of an Admin, and channels make no difference to those of someone with **Manage channels**, who could let themselves in anyway. So have an Admin ask for the token of a bot that works in hidden channels.
+- **Getting a new token.** An Admin always can, or someone with **Manage server** who may do everything the bot may, sees every channel it sees (or has **Manage channels**) and has a role above the bot's.
+- **Before you take someone's rights away,** look at which bots they have the token of. A person who may manage roles can give their own bot any role that they may give to others. And if they give up a role themselves that their bot has too, they keep what it allows through the bot, until someone else asks for a new token. If in doubt, ask for one.
 - **If a token leaks,**
   1. Ask for a new one in the app. The old one stops working at once and whoever used it is disconnected.
   2. Remove the bot's devices that aren't yours: with the new token, in the app, or one by one under **Settings**, **Bots** in the panel, where a device can be removed once it isn't connected. Until then, whoever has one may still open what they got hold of.
   3. Check **Invites** for ones the bot made, and **Roles** and **People** for roles it gave. Both stay as they are, and so do the bot's invites, which keep working after a new token.
 
   If you aren't sure, delete the bot and make another. That also ends its invites, but not what it changed.
-- **Commands.** A bot can offer slash commands, which people use in the chat. **Use commands** under **Roles** decides who may, and a channel's permissions decide where; at first everyone may, everywhere the bot can see. The server can tell who used which command, but not what they wrote with it.
+- **Commands.** A bot can offer slash commands, which people use in the chat. **Use commands** under **Roles** decides who may, and a channel's permissions decide where; at first everyone may, everywhere the bot can see. Invid Desktop 1.19.0 and older don't know this permission: once it is set for a role in a channel, they can't change that role's permissions in that channel, as with **Watch together**. Use the panel or a newer app for that. The server can tell who used which command, but not what they wrote with it.
 - **To remove one,** delete it, in the app or under **Settings**, **Bots** in the panel. A bot can't be kicked, banned or muted. It is disconnected at once, and its messages stay.
 
 **Logs** records who made, renamed and deleted bots or asked for a new token, and when a token stopped working and why, never the token.
