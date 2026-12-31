@@ -43,8 +43,14 @@ pub(super) enum Unsealed {
 }
 
 /// JSON that reads the same however it was built: no spaces, members sorted by
-/// name, and only whole numbers that are exact in every application.
-fn canonical(value: &Value, depth: usize, out: &mut String) -> Result<(), Unsealed> {
+/// name, and only whole numbers that are exact in every application. A picture
+/// it names must be one of `pictures`, by id.
+fn canonical(
+    value: &Value,
+    pictures: &[&str],
+    depth: usize,
+    out: &mut String,
+) -> Result<(), Unsealed> {
     if depth > DEPTH {
         return Err(Unsealed::Shape);
     }
@@ -62,7 +68,7 @@ fn canonical(value: &Value, depth: usize, out: &mut String) -> Result<(), Unseal
                 if at > 0 {
                     out.push(',');
                 }
-                canonical(item, depth + 1, out)?;
+                canonical(item, pictures, depth + 1, out)?;
             }
             out.push(']');
         }
@@ -76,11 +82,15 @@ fn canonical(value: &Value, depth: usize, out: &mut String) -> Result<(), Unseal
                 if name.is_empty() || !name.bytes().all(plain) {
                     return Err(Unsealed::Shape);
                 }
+                let names_one = matches!(name.as_str(), "picture" | "icon_picture");
+                if names_one && !item.is_null() && !listed(pictures, item.as_str()) {
+                    return Err(Unsealed::Shape);
+                }
                 if at > 0 {
                     out.push(',');
                 }
                 out.push_str(&format!("\"{name}\":"));
-                canonical(item, depth + 1, out)?;
+                canonical(item, pictures, depth + 1, out)?;
             }
             out.push('}');
         }
@@ -88,6 +98,11 @@ fn canonical(value: &Value, depth: usize, out: &mut String) -> Result<(), Unseal
         plain => out.push_str(&plain.to_string()),
     }
     Ok(())
+}
+
+/// Whether `id` is that of one of the message's pictures.
+fn listed(pictures: &[&str], id: Option<&str>) -> bool {
+    id.is_some_and(|id| pictures.contains(&id))
 }
 
 /// The embeds and pictures as they are signed.
@@ -98,12 +113,20 @@ struct Parts {
 
 impl Parts {
     fn of(content: &Content<'_>) -> Result<Self, Unsealed> {
+        let ids: Vec<&str> = (content.pictures.iter())
+            .filter_map(|picture| picture["id"].as_str())
+            .collect();
+        if content.avatar.is_some() && !listed(&ids, content.avatar) {
+            return Err(Unsealed::Shape);
+        }
         let mut embeds = String::new();
-        canonical(&content.embeds.into(), 0, &mut embeds)?;
+        canonical(&content.embeds.into(), &ids, 0, &mut embeds)?;
         let mut pictures = Vec::new();
         for picture in content.pictures {
             let text = |field: &str| picture[field].as_str().ok_or(Unsealed::Shape);
-            let size = picture["size"].as_u64().ok_or(Unsealed::Shape)?;
+            let size = (picture["size"].as_u64())
+                .filter(|size| *size < 1 << 53)
+                .ok_or(Unsealed::Shape)?;
             pictures.push(json!([
                 text("id")?,
                 text("key")?,
@@ -328,6 +351,41 @@ pub(crate) mod tests {
             let mut sealed = sealed.clone();
             sealed["ct"] = B64.encode(ct).into();
             assert!(open(&place, &sealed).is_none(), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_named_only_if_it_is_listed() {
+        let made = |avatar: Option<&str>, embed: Value, size: u64| {
+            let pictures = [json!({"id":"one","key":"k","iv":"i","type":"image/png","size":size})];
+            Parts::of(&Content {
+                uid: "AAAAAAAAAAAAAAAAAAAAAA",
+                body: "",
+                sent_at: 1,
+                name: None,
+                avatar,
+                embeds: &[embed],
+                pictures: &pictures,
+            })
+            .map(|_| ())
+        };
+        let (none, last) = (json!({}), (1 << 53) - 1);
+        assert_eq!(made(Some("one"), none.clone(), last), Ok(()));
+        assert_eq!(made(Some("two"), none.clone(), 1), Err(Unsealed::Shape));
+        assert_eq!(made(None, none, last + 1), Err(Unsealed::Shape));
+        for name in ["picture", "icon_picture"] {
+            for (value, wanted) in [
+                (json!("one"), Ok(())),
+                (json!(null), Ok(())),
+                (json!("two"), Err(Unsealed::Shape)),
+                (json!(["one"]), Err(Unsealed::Shape)),
+                (json!(1), Err(Unsealed::Shape)),
+            ] {
+                // At any depth.
+                let inside = json!({"footer":{name:value.clone()}});
+                assert_eq!(made(None, json!({name:value}), 1), wanted, "{name}");
+                assert_eq!(made(None, inside, 1), wanted, "{name}");
+            }
         }
     }
 

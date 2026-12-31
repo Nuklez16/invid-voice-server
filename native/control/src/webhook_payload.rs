@@ -1,6 +1,7 @@
 //! What a program outside posts to a webhook: Discord's Execute Webhook JSON,
-//! held to Discord's limits. Only the members listed here are kept, so what
-//! is sealed never has one that only the server may set (`picture` and
+//! held to Discord's limits. Every embed, and every part of one, is built
+//! anew from the members named here and nothing is copied whole. So what is
+//! sealed never has a member that only the server may set (`picture` and
 //! `icon_picture`), nor one that can't be signed.
 use serde_json::{Map, Value, json};
 
@@ -406,6 +407,53 @@ mod tests {
             ..Payload::default()
         };
         assert_eq!(blank, Ok(plain));
+    }
+
+    #[test]
+    fn only_members_that_are_known_are_kept_at_every_level() {
+        let with = |mut part: Value| {
+            for extra in ["picture", "icon_picture", "10", "9", "proxy_url", "a b"] {
+                part[extra] = "mine".into();
+            }
+            part
+        };
+        let (at, text) = ("https://example.org/a", "x");
+        let payload = given(json!({"embeds":[with(json!({
+            "title":text,"description":text,"url":at,"color":1,"timestamp":"2026-01-02",
+            "author":with(json!({"name":text,"url":at,"icon_url":at})),
+            "footer":with(json!({"text":text,"icon_url":at})),
+            "image":with(json!({"url":at})),
+            "thumbnail":with(json!({"url":at})),
+            "fields":[with(json!({"name":text,"value":text,"inline":true}))],
+        }))]}))
+        .unwrap();
+        let embed = &payload.embeds[0];
+        for (part, wanted) in [
+            (
+                embed,
+                &[
+                    "author",
+                    "color",
+                    "description",
+                    "fields",
+                    "footer",
+                    "image",
+                    "thumbnail",
+                    "timestamp",
+                    "title",
+                    "url",
+                ][..],
+            ),
+            (&embed["author"], &["icon_url", "name", "url"]),
+            (&embed["footer"], &["icon_url", "text"]),
+            (&embed["image"], &["url"]),
+            (&embed["thumbnail"], &["url"]),
+            (&embed["fields"][0], &["inline", "name", "value"]),
+        ] {
+            let mut kept: Vec<&String> = part.as_object().unwrap().keys().collect();
+            kept.sort();
+            assert_eq!(kept, wanted);
+        }
     }
 
     #[test]
