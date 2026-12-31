@@ -1478,6 +1478,10 @@ function SettingsTab({ onSignedOut }: TabProps) {
         <Field label="Webhook port (TCP)" hint="0 is off. Takes effect when you save, without a restart. It can't be the app port or the panel port.">
           <input class="input" type="number" min={0} max={65535} required {...text("integrationsPort")} />
         </Field>
+        <label class="check">
+          <input type="checkbox" checked={form.webhookPictures} onChange={(event) => setForm({ ...form, webhookPictures: event.currentTarget.checked })} /> Show pictures in webhook messages
+        </label>
+        <p class="muted">The server fetches the pictures a post names and stores them encrypted. The sites they come from see this server's address, never your members'. Turn this off if the server should make no such requests.</p>
         {form.tlsMode === "self-signed" && <p class="muted">This server's certificate is self-signed. Outside services that check certificates, such as GitHub, refuse it: for those, choose Let's Encrypt or your own certificate below.</p>}
         <WebhookList channels={channels} onSignedOut={onSignedOut} />
       </Card>

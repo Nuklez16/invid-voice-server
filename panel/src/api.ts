@@ -187,6 +187,8 @@ export interface Settings {
   panelPort: number;
   /** Where other programs post to webhooks; 0 is off. */
   integrationsPort: number;
+  /** Fetch the pictures webhook posts name, so that apps can show them. */
+  webhookPictures: boolean;
   panelHost: string;
   tlsMode: string;
   domain: string;
