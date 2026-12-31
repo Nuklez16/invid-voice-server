@@ -8,12 +8,13 @@ use crate::{
     admin::{Actor, Applied, Request, audit, failed, known, now},
     device::{Refused, snapshot},
     pass::{Identity, RESERVED},
-    permissions::{Permission, read_access},
+    permissions::{Permission, Policy, read_access},
     structure::name_text,
     webhook::{matches, new_token, next_id},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 
 /// The longest name, in UTF-16 units: as long as an account's.
 const LONGEST: usize = 64;
@@ -94,6 +95,112 @@ pub(super) fn identity(found: &Value) -> Option<Identity> {
     })
 }
 
+/// What each bot whose token works may do that whoever was told the token may
+/// not, by the bot's id.
+pub(super) type Standing = HashMap<i64, BTreeMap<String, u32>>;
+
+/// The bots whose tokens work: id, name and who was told the token.
+fn tokens(tx: &Transaction<'_>) -> Result<Vec<(i64, String, i64)>, Refused> {
+    tx.prepare_cached(
+        "SELECT id,name,token_by FROM bots WHERE deleted_at IS NULL AND token_hash!='' ORDER BY id",
+    )
+    .and_then(|mut s| {
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .map_err(failed)
+}
+
+/// Asked before anything that changes who may do what, for `settle` after it.
+pub(super) fn standing(tx: &Transaction<'_>) -> Result<Standing, Refused> {
+    let bots = tokens(tx)?;
+    if bots.is_empty() {
+        return Ok(Standing::new());
+    }
+    let policy = Policy::load(tx).map_err(failed)?;
+    let mut found = Standing::new();
+    for (id, _, by) in bots {
+        let mut holder = policy.access(by).map_err(failed)?;
+        let mut bot = policy.access(id).map_err(failed)?;
+        found.insert(id, bot.beyond(&mut holder));
+    }
+    Ok(found)
+}
+
+/// Whoever was told a bot's token may have kept it, and can act as the bot. So
+/// a token stops working once that person may no longer manage the server, or
+/// once the bot may do something they may not that it could not before,
+/// unless they brought that about themselves (`actor`). The bot stays, and
+/// needs a new token. Gives those whose token ended, by id and name.
+pub(super) fn settle(
+    tx: &Transaction<'_>,
+    before: &Standing,
+    actor: Option<i64>,
+    who: &str,
+) -> Result<Vec<(u64, String)>, Refused> {
+    let mut ended = Vec::new();
+    let bots = tokens(tx)?;
+    if bots.is_empty() {
+        return Ok(ended);
+    }
+    let after = standing(tx)?;
+    let policy = Policy::load(tx).map_err(failed)?;
+    for (id, name, by) in bots {
+        let person: Option<String> = tx
+            .query_row(
+                "SELECT username FROM members WHERE id=?1 AND left_server_at IS NULL
+                AND id NOT IN (SELECT member_id FROM bans)",
+                [by],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(failed)?;
+        let access = policy.access(by).map_err(failed)?;
+        let manages = person.is_some() && access.server().contains(Permission::ManageServer);
+        let had = before.get(&id);
+        let gained = (after.get(&id).into_iter().flatten())
+            .any(|(place, more)| more & !had.and_then(|had| had.get(place)).unwrap_or(&0) != 0);
+        let why = match (manages, gained && actor != Some(by)) {
+            (false, _) => "whoever had it may no longer manage the server",
+            (_, true) => "the bot may now do more than whoever had it",
+            _ => continue,
+        };
+        tx.execute("UPDATE bots SET token_hash='' WHERE id=?1", [id])
+            .map_err(failed)?;
+        tx.execute(
+            "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,'bot.token',?3)",
+            params![now(), who, format!("{name}: stopped working, as {why}")],
+        )
+        .map_err(failed)?;
+        ended.push((u64::try_from(id).map_err(failed)?, name));
+    }
+    Ok(ended)
+}
+
+/// The bots whose tokens ended, as a reply names them.
+pub(super) fn need_tokens(ended: &[(u64, String)]) -> Value {
+    (ended.iter())
+        .map(|(id, name)| json!({"id":id,"name":name}))
+        .collect()
+}
+
+/// Whether someone who asks for a bot's token may do all that the bot may:
+/// as with a role's permissions, one can only pass on what one holds.
+fn holds_all(tx: &Transaction<'_>, actor: i64, id: i64, name: &str) -> Result<(), Refused> {
+    let policy = Policy::load(tx).map_err(failed)?;
+    let mut bot = policy.access(id).map_err(failed)?;
+    let mut person = policy.access(actor).map_err(failed)?;
+    match bot.beyond(&mut person).is_empty() {
+        true => Ok(()),
+        false => Err((
+            "forbidden",
+            format!(
+                "{name} may do things here that you may not, or see channels that you can't, so you can't have its token."
+            ),
+        )),
+    }
+}
+
 /// The name of a bot that is not deleted, for its sign-in.
 pub(super) fn name(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<String>> {
     tx.prepare_cached("SELECT name FROM bots WHERE id=?1 AND deleted_at IS NULL")?
@@ -129,8 +236,9 @@ fn named(
 /// deleted, or `only` one.
 fn list(tx: &Transaction<'_>, only: Option<i64>) -> Result<Vec<Value>, Refused> {
     tx.prepare_cached(
-        "SELECT b.id,b.name,b.avatar,b.creator,COALESCE(m.username,''),b.created_at
-        FROM bots b LEFT JOIN members m ON m.id=b.creator
+        "SELECT b.id,b.name,b.avatar,b.creator,COALESCE(m.username,''),b.created_at,
+            b.token_by,COALESCE(t.username,''),b.token_hash=''
+        FROM bots b LEFT JOIN members m ON m.id=b.creator LEFT JOIN members t ON t.id=b.token_by
         WHERE b.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1) ORDER BY b.id",
     )
     .and_then(|mut s| {
@@ -138,7 +246,9 @@ fn list(tx: &Transaction<'_>, only: Option<i64>) -> Result<Vec<Value>, Refused> 
             Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
                 "avatar":r.get::<_,Option<String>>(2)?,
                 "creator":{"id":r.get::<_,i64>(3)?,"username":r.get::<_,String>(4)?},
-                "createdAt":r.get::<_,i64>(5)?}))
+                "createdAt":r.get::<_,i64>(5)?,
+                "tokenBy":{"id":r.get::<_,i64>(6)?,"username":r.get::<_,String>(7)?},
+                "needsToken":r.get::<_,bool>(8)?}))
         })?
         .collect()
     })
@@ -179,7 +289,7 @@ fn create(
     )
     .map_err(failed)?;
     tx.execute(
-        "INSERT INTO bots (id,name,token_hash,creator,created_at) VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO bots (id,name,token_hash,creator,token_by,created_at) VALUES (?1,?2,?3,?4,?4,?5)",
         params![
             id,
             name,
@@ -225,7 +335,7 @@ fn rename(
             // Its own `me` says so too.
             out.states.insert(user, snapshot(tx, id).map_err(failed)?);
         }
-        out.bot = Some(Change::Renamed(user, name));
+        out.bots.push(Change::Renamed(user, name));
     }
     answer(tx, id, out)
 }
@@ -269,7 +379,7 @@ fn delete(
         // It may have held the key of any channel. Without a device, of none.
         out.rekey = Some(None);
     }
-    out.bot = Some(Change::Ended(
+    out.bots.push(Change::Ended(
         u64::try_from(id).map_err(failed)?,
         End::Deleted,
     ));
@@ -291,14 +401,16 @@ pub(super) fn apply(
         // The bot's devices stay: it goes on with the keys it has.
         Some("bot.token") => {
             let (id, name) = named(tx, actor, request)?;
+            let by = i64::try_from(request.actor).map_err(failed)?;
+            holds_all(tx, by, id, &name)?;
             let (token, hash) = new_token()?;
             tx.execute(
-                "UPDATE bots SET token_hash=?1 WHERE id=?2",
-                params![hash, id],
+                "UPDATE bots SET token_hash=?1,token_by=?2 WHERE id=?3",
+                params![hash, by, id],
             )
             .map_err(failed)?;
             audit(tx, actor, "bot.token", &name)?;
-            out.bot = Some(Change::Ended(
+            out.bots.push(Change::Ended(
                 u64::try_from(id).map_err(failed)?,
                 End::Token,
             ));
@@ -365,7 +477,7 @@ mod tests {
         assert_eq!(
             bot,
             json!({"id":FIRST,"name":"Helper","avatar":null,"creator":{"id":1,"username":"ana"},
-                "createdAt":bot["createdAt"]})
+                "createdAt":bot["createdAt"],"tokenBy":{"id":1,"username":"ana"},"needsToken":false})
         );
         assert_eq!(token.as_str().unwrap().len(), 43);
         assert_eq!(made.everyone[0]["event"], "member.known");
@@ -496,6 +608,157 @@ mod tests {
         assert_eq!(refused.unwrap_err(), ("invalid", BOT.to_owned()));
         let refused = did(&mut db, FIRST, json!({"op":"nickname.set","name":"x"}));
         assert_eq!(refused.unwrap_err().0, "invalid");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Ben is a Chief, who may manage the server and roles, above the Mods,
+    /// who may ban and whom eve is one of.
+    fn chiefs(db: &Connection) {
+        db.execute_batch(
+            "INSERT INTO roles (id,name,permissions,position) VALUES
+            ('chiefs','Chiefs','[\"server.manage\",\"role.manage\"]',2);
+            UPDATE roles SET permissions='[\"member.ban\"]' WHERE id='mods';
+            UPDATE roles SET position=3 WHERE id='admin';
+            DELETE FROM member_roles WHERE member_id=2;
+            INSERT INTO member_roles (member_id,role_id,granted_at,granted_by) VALUES (2,'chiefs',0,'test');",
+        )
+        .unwrap();
+    }
+
+    fn lobby(db: &Connection) -> String {
+        db.query_row("SELECT id FROM channels WHERE name='Lobby'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn permit(db: &mut Connection, target: &str, allow: &[&str], deny: &[&str]) -> Done {
+        let record = json!({"op":"channel.permissions","channelId":lobby(db),"target":target,
+            "allow":allow,"deny":deny});
+        did(db, 1, record).unwrap()
+    }
+
+    fn allow(db: &mut Connection, role: &str, keys: &[&str]) -> Done {
+        did(
+            db,
+            1,
+            json!({"op":"role.update","roleId":role,"permissions":keys}),
+        )
+        .unwrap()
+    }
+
+    fn token(done: &Done) -> Value {
+        done.reply["token"].clone()
+    }
+
+    #[test]
+    fn a_new_token_is_for_someone_who_holds_all_the_bot_does() {
+        let (dir, mut db) = server();
+        chiefs(&db);
+        make(&mut db, 1, "Helper").unwrap();
+        give(&mut db, 1, &["mods"]).unwrap();
+        // Below ben, but it may ban and he may not.
+        assert_eq!(about(&mut db, 2, "bot.token").unwrap_err().0, "forbidden");
+        about(&mut db, 2, "bot.update").unwrap();
+        let all = ["server.manage", "role.manage", "member.ban"];
+        allow(&mut db, "chiefs", &all);
+        about(&mut db, 2, "bot.token").unwrap();
+        // It sees a channel that he doesn't.
+        permit(&mut db, "everyone", &[], &["channel.view"]);
+        permit(&mut db, "mods", &["channel.view"], &[]);
+        assert_eq!(about(&mut db, 2, "bot.token").unwrap_err().0, "forbidden");
+        permit(&mut db, "chiefs", &["channel.view"], &[]);
+        about(&mut db, 2, "bot.token").unwrap();
+        about(&mut db, 2, "bot.delete").unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_ends_when_the_bot_gets_more_than_whoever_had_it_told() {
+        let told = json!([{"id":FIRST,"name":"Helper"}]);
+        type Change = fn(&mut Connection) -> Done;
+        let raised: [(&str, Change); 5] = [
+            ("a role", |db| give(db, 1, &["mods"]).unwrap()),
+            ("Admin", |db| {
+                let record = json!({"op":"member.admin","userId":FIRST,"admin":true});
+                did(db, 1, record).unwrap()
+            }),
+            ("a permission", |db| {
+                allow(db, "mods", &[]);
+                assert!(
+                    !give(db, 1, &["mods"])
+                        .unwrap()
+                        .reply
+                        .contains_key("botsNeedToken")
+                );
+                allow(db, "mods", &["member.kick"])
+            }),
+            ("a channel", |db| {
+                allow(db, "mods", &[]);
+                give(db, 1, &["mods"]).unwrap();
+                permit(db, "mods", &["channel.view"], &[]);
+                permit(db, "everyone", &[], &["channel.view"])
+            }),
+            ("its maker's demotion", |db| {
+                did(
+                    db,
+                    1,
+                    json!({"op":"member.roles","userId":2,"roleIds":["mods"]}),
+                )
+                .unwrap()
+            }),
+        ];
+        for (what, change) in raised {
+            let (dir, mut db) = server();
+            chiefs(&db);
+            let old = token(&make(&mut db, 2, "Helper").unwrap());
+            assert!(found(&mut db, &old).is_some());
+            let done = change(&mut db);
+            assert_eq!(done.reply.get("botsNeedToken"), Some(&told), "{what}");
+            assert!(found(&mut db, &old).is_none(), "{what}");
+            let noted = audited(&db);
+            assert!(
+                noted
+                    .iter()
+                    .any(|l| l.starts_with("ana|bot.token|Helper: ")),
+                "{noted:?}"
+            );
+            // Said once, and an Admin's token stays whatever the bot gets.
+            let new = token(&about(&mut db, 1, "bot.token").unwrap());
+            for roles in [&[][..], &["admin"], &["mods"]] {
+                let done = give(&mut db, 1, roles).unwrap();
+                assert!(!done.reply.contains_key("botsNeedToken"), "{what}");
+            }
+            assert!(found(&mut db, &new).is_some(), "{what}");
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_token_stays_when_nothing_was_gained_or_its_holder_gave_it() {
+        let (dir, mut db) = server();
+        chiefs(&db);
+        let old = token(&make(&mut db, 2, "Helper").unwrap());
+        // Ben gives it a role himself, which he may.
+        give(&mut db, 2, &["mods"]).unwrap();
+        // What else changes gives it nothing more.
+        did(
+            &mut db,
+            1,
+            json!({"op":"channel.create","name":"New","kind":"text"}),
+        )
+        .unwrap();
+        did(&mut db, 1, json!({"op":"role.create","name":"Other"})).unwrap();
+        permit(&mut db, "everyone", &[], &["channel.view"]);
+        give(&mut db, 1, &["mods"]).unwrap();
+        assert!(found(&mut db, &old).is_some());
+        // Leaving the server is losing the right to manage it.
+        let left = did(&mut db, 2, json!({"op":"member.leave"})).unwrap();
+        assert!(left.reply.contains_key("botsNeedToken"));
+        assert!(found(&mut db, &old).is_none());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

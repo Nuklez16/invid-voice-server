@@ -415,6 +415,8 @@ pub(super) struct Moderated {
     pub action: Action,
     pub actor_name: String,
     pub target: u64,
+    /// Bots whose token a ban ended, by id and name.
+    pub bots: Vec<(u64, String)>,
     /// The target's rights after the change; none once banned.
     pub state: Option<Snapshot>,
     /// Every remaining device bundle, after a ban.
@@ -485,6 +487,7 @@ impl Moderation {
                 format!("{name}'s role is as high as yours or higher."),
             ));
         }
+        let before = crate::bot::standing(&tx)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
@@ -571,6 +574,10 @@ impl Moderation {
             .map_err(failed)?;
         }
         let banned = matches!(self.action, Action::Ban(_));
+        let bots = match banned {
+            true => crate::bot::settle(&tx, &before, (!self.panel).then_some(actor), by)?,
+            false => Vec::new(),
+        };
         let state = if banned {
             None
         } else {
@@ -586,6 +593,7 @@ impl Moderation {
             action: self.action,
             actor_name: self.actor_name,
             target: self.target,
+            bots,
             state,
             devices,
             channel,

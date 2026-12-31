@@ -1,7 +1,7 @@
 //! Role and channel resolution for schema 11. These grants alone do not
 //! authorise a session, device, subscription or media packet.
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
@@ -81,6 +81,20 @@ const CHANNEL_MASK: u32 = (1 << Permission::ManageChannels as u32) - 1;
 /// the channel keys come first, up to `channel.manage`.
 pub const PERMISSIONS: usize = Permission::ManageServer as usize + 1;
 pub const CHANNEL_PERMISSIONS: usize = Permission::ManageChannels as usize;
+
+/// What no bot can use, so that having it makes one no stronger.
+const NOT_FOR_BOTS: &[Permission] = &[
+    Permission::Connect,
+    Permission::Speak,
+    Permission::Share,
+    Permission::StartWatch,
+    Permission::Record,
+    Permission::Priority,
+    Permission::Whisper,
+    Permission::ManageWebhooks,
+];
+/// Stands for the Admin role in `Access::beyond`.
+const ADMIN: u32 = 1 << 31;
 
 #[derive(Default, Clone, Copy)]
 struct Changes {
@@ -269,6 +283,35 @@ impl Access {
     }
     pub fn server(&self) -> Grants {
         self.server
+    }
+    /// What a bot with this access may do that `other` may not: permissions by
+    /// channel, and under "" the server's own, which are not listed again for
+    /// each channel. Empty when `other` may do all of it.
+    pub(crate) fn beyond(&mut self, other: &mut Self) -> BTreeMap<String, u32> {
+        let mut found = BTreeMap::new();
+        if other.admin {
+            return found;
+        }
+        let used = ((1 << PERMISSIONS) - 1) & !Grants::from_keys(NOT_FOR_BOTS).0;
+        let server = self.server.0 & !other.server.0 & used;
+        let admin = if self.admin { ADMIN } else { 0 };
+        if server | admin != 0 {
+            found.insert(String::new(), server | admin);
+        }
+        let ids: Vec<String> = self.channels.iter().cloned().collect();
+        for id in ids {
+            // Someone who can't see a channel can do nothing in it.
+            let seen = |access: &mut Self| {
+                (access.channel(&id))
+                    .filter(|grants| grants.contains(Permission::View))
+                    .map_or(0, |grants| grants.0)
+            };
+            let more = seen(self) & !seen(other) & used & !server;
+            if more != 0 {
+                found.insert(id, more);
+            }
+        }
+        found
     }
     pub fn channel(&mut self, id: &str) -> Option<Grants> {
         let base = self.parents.get(id).map_or(id, String::as_str);

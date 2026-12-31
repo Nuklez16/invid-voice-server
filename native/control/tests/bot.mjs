@@ -309,7 +309,7 @@ try {
   // A new token ends the old one, and what it signed in. Its devices and keys stay.
   const renewed = await good(ana, { op: "bot.token", botId: FIRST });
   assert.notEqual(renewed.token, token);
-  assert.deepEqual(await ended(helper), { reason: "This bot has a new token.", kind: "bot_token" });
+  assert.deepEqual(await ended(helper), { reason: "This bot's token no longer works.", kind: "bot_token" });
   assert.equal((await enter({ bot: token }, helper.device)).error, "bad_token");
   const again = await connectBot(renewed.token, FIRST, "Robot", helper.device);
   assert.equal(again.registered.ok, true, JSON.stringify(again.registered));

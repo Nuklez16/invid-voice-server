@@ -60,8 +60,8 @@ pub(super) struct Applied {
     pub rekey: Option<Option<Vec<String>>>,
     /// A webhook changed, which someone signing in meanwhile may not know.
     pub webhooks: bool,
-    /// A bot was changed, and its sessions with it.
-    pub bot: Option<crate::bot::Change>,
+    /// Bots that were changed, and their sessions with them.
+    pub bots: Vec<crate::bot::Change>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.
@@ -216,6 +216,25 @@ pub(super) fn audit(
         params![now(), actor.name, action, detail],
     )
     .map_err(failed)?;
+    Ok(())
+}
+
+/// Stops the tokens of bots that the change just made leaves in the wrong
+/// hands, and has the reply say that those bots need a new one.
+fn tokens_ended(
+    tx: &Transaction<'_>,
+    before: &crate::bot::Standing,
+    by: Option<i64>,
+    actor: &Actor<'_>,
+    out: &mut Applied,
+) -> Result<(), Refused> {
+    use crate::bot::{Change, End};
+    let ended = crate::bot::settle(tx, before, by, actor.name)?;
+    if !ended.is_empty() {
+        let list = crate::bot::need_tokens(&ended);
+        out.reply.insert("botsNeedToken".into(), list);
+        (out.bots).extend((ended.iter()).map(|(id, _)| Change::Ended(*id, End::Token)));
+    }
     Ok(())
 }
 
@@ -665,6 +684,7 @@ pub(super) fn apply(
                 if op == "members.inactive" || idle.is_empty() {
                     return Ok(out);
                 }
+                let bots = crate::bot::standing(tx)?;
                 // As member.leave does for each of them, with one rekey for all.
                 for id in &idle {
                     crate::invite::leaving(tx, *id)?;
@@ -689,6 +709,7 @@ pub(super) fn apply(
                     "members.prune",
                     &format!("{} inactive for {days}+ days", idle.len()),
                 )?;
+                tokens_ended(tx, &bots, None, &actor, &mut out)?;
                 let devices = crate::device::bundles(tx).map_err(failed)?;
                 out.everyone
                     .push(json!({"event":"devices","devices":devices}));
@@ -835,6 +856,7 @@ pub(super) fn apply(
     }
     // Who can read each channel with text keys, to see whose readers change.
     let before = crate::keys::readers(tx)?;
+    let bots = crate::bot::standing(tx)?;
     crate::invite::settle(tx)?;
     match op {
         "member.roles" => {
@@ -1055,6 +1077,7 @@ pub(super) fn apply(
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     crate::invite::settle(tx)?;
+    tokens_ended(tx, &bots, (!request.panel).then_some(id), &actor, &mut out)?;
     if out.rekey.is_none() && !before.is_empty() {
         let after = crate::keys::readers(tx)?;
         let changed: Vec<String> = (after.into_iter())

@@ -630,6 +630,7 @@ export const SCHEMA = [
      avatar TEXT,
      token_hash TEXT NOT NULL,
      creator INTEGER NOT NULL,
+     token_by INTEGER NOT NULL,
      created_at INTEGER NOT NULL,
      deleted_at INTEGER
    ) STRICT;`,

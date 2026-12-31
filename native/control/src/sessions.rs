@@ -2195,7 +2195,10 @@ impl Sessions {
             next.remove(&user);
             *bans = Arc::new(next);
         }
-        if let Some(crate::bot::Change::Renamed(user, name)) = &change.bot {
+        for renamed in &change.bots {
+            let crate::bot::Change::Renamed(user, name) = renamed else {
+                continue;
+            };
             for entry in entries.values_mut().filter(|e| e.user == *user) {
                 entry.name = name.clone();
             }
@@ -2376,19 +2379,25 @@ impl Sessions {
                 });
             }
         }
-        if let Some(crate::bot::Change::Ended(user, end)) = change.bot {
-            self.end_bot(&mut entries, user, end);
+        for ended in change.bots {
+            if let crate::bot::Change::Ended(user, end) = ended {
+                self.end_bot(&mut entries, user, end);
+            }
         }
         self.changed.notify_one();
         self.refresh(&mut entries);
     }
 
-    /// Ends every session of a bot that was deleted or got a new token, one
+    /// Ends every session of a bot that was deleted or whose token ended, one
     /// that is still signing in included, and tells it why.
     fn end_bot(&self, entries: &mut HashMap<String, Entry>, user: u64, end: crate::bot::End) {
         let (kind, reason, gone) = match end {
             crate::bot::End::Deleted => ("bot_deleted", "This bot was deleted.", Gone::Left),
-            crate::bot::End::Token => ("bot_token", "This bot has a new token.", Gone::Closed),
+            crate::bot::End::Token => (
+                "bot_token",
+                "This bot's token no longer works.",
+                Gone::Closed,
+            ),
         };
         let ids: Vec<String> = (entries.iter())
             .filter(|(_, e)| e.user == user)
@@ -2533,11 +2542,15 @@ impl Sessions {
                 Ok(Ok(change)) => {
                     // Text keys are remade without someone kicked or banned.
                     let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+                    let mut reply = json!({"re":re,"ok":true});
+                    if !change.bots.is_empty() {
+                        reply["botsNeedToken"] = crate::bot::need_tokens(&change.bots);
+                    }
                     owner.moderated(change);
                     if out {
                         owner.rekey(Some(None)).await;
                     }
-                    json!({"re":re,"ok":true})
+                    reply
                 }
                 Ok(Err((code, message))) => {
                     json!({"re":re,"ok":false,"error":code,"message":message})
@@ -2570,6 +2583,9 @@ impl Sessions {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
+        for (bot, _) in &change.bots {
+            self.end_bot(&mut entries, *bot, crate::bot::End::Token);
+        }
         // The member's rights as the same transaction left them.
         if let Some(state) = &change.state {
             let leaving = matches!(change.action, Action::Kick(_) | Action::Ban(_));
