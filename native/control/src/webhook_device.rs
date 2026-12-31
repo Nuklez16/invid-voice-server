@@ -307,7 +307,8 @@ enum Verdict {
     Unknown,
 }
 
-/// The newest messages of the people who wrote under an epoch, two of each.
+/// The newest messages of the people who wrote under an epoch, two of each. A
+/// damaged one is passed over.
 fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, Value)>, Refused> {
     let found: Vec<(i64, String)> = tx
         .prepare_cached(
@@ -315,7 +316,8 @@ fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, 
                 SELECT m.author_id,m.sealed,m.id,row_number() OVER (PARTITION BY m.author_id ORDER BY m.id DESC) AS n
                 FROM (SELECT id FROM messages WHERE channel_id=?1 ORDER BY id DESC LIMIT 500) newest
                 JOIN messages m ON m.id=newest.id JOIN members a ON a.id=m.author_id
-                WHERE a.kind='user' AND m.sealed IS NOT NULL AND json_extract(m.sealed,'$.epoch')=?2)
+                WHERE a.kind='user' AND m.sealed IS NOT NULL 
+                    AND CASE WHEN json_valid(m.sealed) THEN json_extract(m.sealed,'$.epoch') END=?2)
             WHERE n<=2 ORDER BY id DESC LIMIT 32",
         )
         .and_then(|mut s| {
@@ -325,9 +327,9 @@ fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, 
             .collect()
         })
         .map_err(failed)?;
-    (found.into_iter())
-        .map(|(author, sealed)| Ok((author, serde_json::from_str(&sealed).map_err(failed)?)))
-        .collect()
+    Ok((found.into_iter())
+        .filter_map(|(author, sealed)| Some((author, serde_json::from_str(&sealed).ok()?)))
+        .collect())
 }
 
 /// What a person's message is bound to, by the version it was sealed in, as
@@ -1556,6 +1558,57 @@ mod tests {
         // With a newer key held, the older ones are gone.
         assert_eq!(wraps(&db, &hook.device), [(lobby.clone(), 2)]);
         assert_eq!(holds(&mut db, &lobby), Some((2, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Ana made epoch 1 of the lobby. `give` has someone share a secret for it
+    /// with the server, and says whether that was stored.
+    fn lobby_with_a_webhook() -> (std::path::PathBuf, Connection, String, [Keys; 4]) {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let who = [1, 2, 3, 4].map(|user| device(&db, user));
+        act(&mut db, 1, &[(&who[0], 1)], make(&lobby)).unwrap();
+        let first = says_key(&who[0], &who[0].bundle, &lobby, 1, &SECRET, false);
+        act(&mut db, 1, &[(&who[0], 1)], first).unwrap();
+        (dir, db, lobby, who)
+    }
+
+    fn give(db: &mut Connection, from: &Keys, lobby: &str, secret: &[u8; 32]) -> bool {
+        let user = from.bundle["userId"].as_u64().unwrap();
+        let hook = ours(db);
+        let record = says_key(from, &hook.bundle, lobby, 1, secret, true);
+        let done = act(db, user, &[(from, user)], record).unwrap();
+        done.reply["stored"] == json!([hook.device])
+    }
+
+    fn look(db: &mut Connection) {
+        act(db, 0, &[], json!({"op":"webhook.keys"})).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_message_keeps_no_key_away() {
+        let (dir, mut db, lobby, who) = lobby_with_a_webhook();
+        writes(&db, &who[0], &lobby, 1, &SECRET);
+        for sealed in [
+            "",
+            "{",
+            "not JSON",
+            "7",
+            "null",
+            r#"{"epoch":1}"#,
+            r#"{"epoch":1,"v":2}"#,
+        ] {
+            db.execute(
+                "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,3,'',?2,1)",
+                params![lobby, sealed],
+            )
+            .unwrap();
+        }
+        assert!(!give(&mut db, &who[1], &lobby, &WRONG));
+        assert!(give(&mut db, &who[1], &lobby, &SECRET));
+        look(&mut db);
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
