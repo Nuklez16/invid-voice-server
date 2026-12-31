@@ -4313,14 +4313,18 @@ mod tests {
         )
         .unwrap();
         // Whoever made the server read it hangs up once it is adopted, and
-        // from then on the database looks unchanged.
+        // from then on the database looks unchanged. Someone writing keeps it
+        // from being read before that, however fast the database's thread is.
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
         {
             let mut read = std::pin::pin!(sessions.resync());
             let begun = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(read.as_mut().poll(cx).is_ready())
+                let _ = read.as_mut().poll(cx);
+                std::task::Poll::Ready(())
             });
-            assert!(!begun.await);
+            begun.await;
         }
+        db.execute_batch("ROLLBACK").unwrap();
         assert!(sessions.security.database.check_policy().await);
         assert_eq!(*port.borrow(), 0);
         let read = tokio::time::timeout(Duration::from_secs(10), async {
