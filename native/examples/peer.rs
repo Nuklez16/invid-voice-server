@@ -2,10 +2,18 @@
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::Value;
-use std::{error::Error, sync::Arc};
+use std::{
+    error::Error,
+    sync::{Arc, Mutex},
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[path = "peer/keys.rs"]
+mod keys;
+use keys::Keeper;
+/// The text keys it keeps, when it is given a device, and where its answers go.
+type Keys = Option<(Mutex<Keeper>, tokio::sync::mpsc::UnboundedSender<Value>)>;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-async fn read(mut stream: quinn::RecvStream) -> Result<()> {
+async fn read(mut stream: quinn::RecvStream, keys: &Keys) -> Result<()> {
     loop {
         // A stream the relay finished (revoked and drained) ends cleanly.
         let n = match stream.read_u32().await {
@@ -18,7 +26,15 @@ async fn read(mut stream: quinn::RecvStream) -> Result<()> {
         }
         let mut buf = vec![0; n];
         stream.read_exact(&mut buf).await?;
-        println!("{}", std::str::from_utf8(&buf)?);
+        let Some((keeper, answers)) = keys else {
+            println!("{}", std::str::from_utf8(&buf)?);
+            continue;
+        };
+        let mut record: Value = serde_json::from_slice(&buf)?;
+        for answer in keeper.lock().unwrap().receive(&mut record) {
+            answers.send(answer)?;
+        }
+        println!("{record}");
     }
 }
 #[tokio::main(flavor = "current_thread")]
@@ -65,9 +81,31 @@ async fn main() -> Result<()> {
     let (mut text, mut b) = conn.open_bi().await?;
     text.write_all(b"T").await?;
     assert_eq!(b.read_u8().await?, 2);
+    // {"device": {bundle, x25519, mlkem, ed25519}, "webhooks": true?}: it keeps
+    // that device's text keys. Without `webhooks` it is an app from before them.
+    let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let keys: Keys = match &init["device"] {
+        Value::Null => None,
+        device => {
+            let keeper = Keeper::new(device, init["webhooks"] == true).ok_or("invalid device")?;
+            Some((Mutex::new(keeper), answer.clone()))
+        }
+    };
     let write = async {
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            let mut line = tokio::select! {
+                line = lines.next_line() => match line? {
+                    Some(line) => line,
+                    None => break,
+                },
+                Some(answer) = answers.recv() => answer.to_string(),
+            };
             let frame: Value = serde_json::from_str(&line)?;
+            // {"start": {...}}: makes a new text epoch (see Keeper::start).
+            if let Some((keeper, _)) = keys.as_ref().filter(|_| frame["start"].is_object()) {
+                let made = keeper.lock().unwrap().start(&frame["start"]);
+                line = made.ok_or("invalid epoch")?.to_string();
+            }
             // A media datagram, as hex. The relay forwards or drops it unread.
             if let Some(hex) = frame["datagram"].as_str() {
                 let bytes = (0..hex.len() / 2)
@@ -114,7 +152,7 @@ async fn main() -> Result<()> {
     };
     let reads = async {
         tokio::select! {
-            r = async { tokio::try_join!(read(a), read(b)).map(|_| ()) } => r,
+            r = async { tokio::try_join!(read(a, &keys), read(b, &keys)).map(|_| ()) } => r,
             r = media => r,
         }
     };
