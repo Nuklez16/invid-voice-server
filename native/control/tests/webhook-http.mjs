@@ -332,6 +332,10 @@ try {
   assert.equal((await before.finish({ content: "had begun" })).status, 204);
   assert.equal((await post(other.path, { content: "from elsewhere" })).status, 204);
   assert.equal((await login(2, "ben", makeDevice(2), from)).status, 200);
+  // The operator can see why, in one line for all of its connections.
+  for (let n = 0; n < 3; n++) await assert.rejects(post(other.path, { content: "x" }, { from }), cut);
+  await until("logged", () => log.some(line => line.includes(`${from} is shut out of the webhook port`)));
+  assert.equal(log.filter(line => line.includes("is shut out of the webhook port")).length, 1);
   console.log("Limits hold, and a broken webhook locks nobody out");
 
   // An address that was replaced, or whose webhook is gone, is no longer good.

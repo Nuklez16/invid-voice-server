@@ -224,6 +224,26 @@ impl Wrong {
 #[derive(Default)]
 struct Wrongs(HashMap<IpAddr, Vec<Wrong>>);
 
+/// The addresses whose shutting out the log has, and until when that lasts.
+#[derive(Default)]
+struct Noted(HashMap<IpAddr, Instant>);
+
+impl Noted {
+    /// Whether to write down that `from` is shut out for `wait` more: once
+    /// each time it is, however many connections it tries.
+    fn first(&mut self, from: IpAddr, wait: Duration, now: Instant) -> bool {
+        if self.0.get(&from).is_some_and(|until| *until > now) {
+            return false;
+        }
+        self.0.retain(|_, until| *until > now);
+        if self.0.len() >= SOURCES {
+            return false;
+        }
+        self.0.insert(from, now + wait);
+        true
+    }
+}
+
 impl Wrongs {
     /// How long an address that is shut out has to wait.
     fn wait(&self, from: IpAddr, now: Instant) -> Option<Duration> {
@@ -513,6 +533,7 @@ struct Desk {
     connections: Mutex<HashMap<IpAddr, usize>>,
     working: Arc<Semaphore>,
     wrongs: Mutex<Wrongs>,
+    noted: Mutex<Noted>,
     buckets: Mutex<Buckets>,
 }
 
@@ -541,16 +562,25 @@ impl Desk {
             connections: Mutex::default(),
             working: Arc::new(Semaphore::new(WORKING)),
             wrongs: Mutex::default(),
+            noted: Mutex::default(),
             buckets: Mutex::default(),
         }
     }
 
     /// Room for a connection from `from`, unless it is shut out or there is none.
     fn place(self: &Arc<Self>, from: IpAddr) -> Option<Place> {
-        if (self.wrongs.lock().expect("wrongs"))
-            .wait(from, Instant::now())
-            .is_some()
-        {
+        let now = Instant::now();
+        let wait = (self.wrongs.lock().expect("wrongs")).wait(from, now);
+        if let Some(wait) = wait {
+            if (self.noted.lock().expect("noted")).first(from, wait, now) {
+                let minutes = wait.as_secs().div_ceil(60);
+                log::warn(
+                    "server",
+                    format!(
+                        "{from} is shut out of the webhook port for up to {minutes} min after {FAILURES} wrong webhook addresses: its connections are closed"
+                    ),
+                );
+            }
             return None;
         }
         let mut open = self.connections.lock().expect("connections");
@@ -820,6 +850,19 @@ mod tests {
         // Over once the oldest is ten minutes old.
         assert_eq!(wrongs.wait(from, start + REMEMBERED), None);
         assert!(!wrongs.has(from, 7, "stale", start + REMEMBERED));
+    }
+
+    #[test]
+    fn shutting_an_address_out_is_written_down_once_each_time() {
+        let (mut noted, start) = (Noted::default(), Instant::now());
+        let (one, two) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let (wait, at) = (Duration::from_secs(60), |s| start + Duration::from_secs(s));
+        assert!(noted.first(one, wait, at(0)) && !noted.first(one, wait, at(59)));
+        assert!(noted.first(two, wait, at(1)));
+        assert!(noted.first(one, wait, at(60)) && !noted.first(one, wait, at(61)));
+        // Nothing is kept of those let in again.
+        assert!(noted.first(two, wait, at(200)));
+        assert_eq!(noted.0.len(), 1);
     }
 
     #[test]
