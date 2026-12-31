@@ -209,7 +209,7 @@ fn named(headers: &HeaderMap) -> Option<IpAddr> {
 
 /// Whom failures and connections are counted for: an IPv4 address, or the network of an IPv6
 /// one (/64), whose every address its owner has.
-fn source(peer: IpAddr) -> IpAddr {
+pub(crate) fn source(peer: IpAddr) -> IpAddr {
     match peer.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
         ip => ip,
