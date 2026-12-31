@@ -174,7 +174,7 @@ try {
   assert.equal(await refused(ana, { op: "command.set", commands: [ping] }, "forbidden"), "Only a bot sets its commands.");
   await refused(dice, { op: "command.set", commands: [{ name: "No", description: "x" }] }, "invalid");
   assert.deepEqual((await good(dice, { op: "command.set", commands: [roll, { name: "ping", description: "Answer" }] })).commands, [roll, ping]);
-  const listed = { id: bot.id, name: "Dice", commands: [roll, ping], connected: true };
+  const listed = { id: bot.id, name: "Dice", commands: [roll, ping] };
   for (const client of [ana, ben, dice]) assert.deepEqual(await told(client, bots => bots.length), [listed]);
   // The same again changes nothing.
   ben.seen.splice(0);
@@ -210,6 +210,17 @@ try {
   assert.equal((await edit("other", sent.message.id, { ...asked, name: "ping" })).error, "invalid");
   assert.equal("command" in (await edit("words", plain.message.id)).message, false);
   assert.deepEqual((await edit("/roll sides:8", sent.message.id)).message.command, asked);
+  // Pinned, it still says so, and in a thread too.
+  await good(ana, { op: "message.pin", messageId: sent.message.id });
+  const pins = await good(ben, { op: "pins.list", channelId: news });
+  assert.deepEqual(pins.messages.map(m => m.command), [asked]);
+  const { thread } = await good(ben, { op: "thread.create", channelId: news, name: "Rolls" });
+  await start(ana, thread.id, 1, [ben, cy, dice]);
+  for (const client of [ben, dice]) await wrapped(client, thread.id);
+  const inside = await gather(thread.id, [ana, ben, cy, dice]);
+  const threaded = await say(ben, inside, "/roll in a thread", { command: asked }, thread.id);
+  assert.deepEqual(threaded.message?.command, asked, JSON.stringify(threaded));
+  assert.deepEqual((await heard(dice, "/roll in a thread")).command, asked);
   console.log("Asking a bot passed");
 
   // What is refused: nothing of it is stored.
@@ -235,20 +246,34 @@ try {
   // Renamed, gone, back and deleted.
   await good(ana, { op: "bot.update", botId: bot.id, name: "Cup" });
   await told(ben, bots => bots[0]?.name === "Cup");
+  // Who is here is in `presence`, for everyone; the lists are not sent again for it.
+  ben.seen.splice(0);
+  cy.seen.splice(0);
   dice.process.stdin.end();
-  assert.deepEqual(await told(ben, bots => bots[0]?.connected === false), [{ ...listed, name: "Cup", connected: false }]);
+  for (const client of [ben, cy]) await client.next(r => r.event === "presence" && !r.members.some(m => m.id === bot.id));
   // An app shows it as away; the server takes a message for it all the same.
   const waiting = await gather(news, [ana, ben, cy]);
   assert.equal((await say(ben, waiting, "/ping", { command: { bot: bot.id, name: "ping" } })).ok, true);
   dice = await connectBot(token, bot.id, "Cup", dice.device);
-  await told(ben, bots => bots[0]?.connected === true);
+  await ben.next(r => r.event === "presence" && r.members.some(m => m.id === bot.id && m.kind === "bot"));
+  assert(await ben.quiet(r => r.event === "commands", 1500));
+  assert.deepEqual(await told(dice, () => true), [{ ...listed, name: "Cup" }]);
+  // Of quick changes, everyone is left with the last.
+  for (let n = 0; n < 6; n++) {
+    const last = `last-${n}`;
+    dice.send({ id: `a${n}`, op: "command.set", commands: [roll] });
+    dice.send({ id: `b${n}`, op: "command.set", commands: [{ ...ping, name: last }] });
+    for (const id of [`a${n}`, `b${n}`]) assert.equal((await dice.next(r => r.re === id)).ok, true);
+    for (const client of [ben, cy]) await told(client, bots => bots[0].commands[0].name === last);
+  }
+  assert(await ben.quiet(r => r.event === "commands", 1500));
   // A deleted message is no command.
   await good(ben, { op: "text.delete", messageId: sent.message.id });
   assert.deepEqual(read("SELECT command FROM messages WHERE id=?", sent.message.id), [{ command: null }]);
   await good(ana, { op: "bot.delete", botId: bot.id });
   assert.deepEqual(await told(ben, bots => !bots.length), []);
   assert.deepEqual(read("SELECT actor,action,detail FROM audit_log WHERE action LIKE 'command.%'").map(e => `${e.actor}|${e.action}|${e.detail}`),
-    ["Dice (bot)|command.set|2 commands"]);
+    ["Dice (bot)|command.set|2 commands", ...Array(12).fill("Cup (bot)|command.set|1 command")]);
   console.log("Command checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

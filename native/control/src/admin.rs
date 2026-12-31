@@ -73,7 +73,7 @@ pub(super) struct Applied {
     /// Bots that were changed, and their sessions with them.
     pub bots: Vec<crate::bot::Change>,
     /// Every bot's commands, when they or a bot's name changed.
-    pub commands: Option<Vec<Value>>,
+    pub commands: Option<crate::command::Listed>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.

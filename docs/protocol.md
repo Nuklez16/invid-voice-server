@@ -120,7 +120,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `devices` | `devices` | Every device bundle of everyone not banned (always the whole list) |
 | `history` | `history` | The server's history device bundle, or null |
 | `webhooks` | `device`, `channels`, `integrationsPort` | Feature `webhook`. The server's webhook device bundle, or null while no webhook was ever made, and the ids of the channels you can view that have a webhook. The server can read those channels (see Webhooks). `integrationsPort` is the port webhooks are posted to, 0 while the operator has it off. Like `history` it comes before the reply to `device.register`, and again whenever one of the three changes for you |
-| `commands` | `bots` | Feature `command`. Every bot that has slash commands, oldest first: `{ id, name, connected, commands }` (see Slash commands), with `connected` false while the bot isn't here. The whole list each time: replace the one you have. It comes before the reply to `device.register`, also when empty, and again when a bot's commands or name change, one with commands connects or disconnects, or is deleted; at most about once a second |
+| `commands` | `bots` | Feature `command`. Every bot that has slash commands, oldest first: `{ id, name, commands }` (see Slash commands). The whole list each time: replace the one you have. It comes before the reply to `device.register`, also when empty, and again when the list has changed: a bot set other commands, or one with commands was renamed or deleted; at most about once a second. It doesn't say who is connected: that is in `presence` |
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
 | `moved` | `channelId`, `reason`, `cause?` | Leave the old media group. A null channel removes you from voice. `cause: "afk"` when the server moved you to the AFK channel for being idle (`reason` "AFK timeout moved you to {channel}."; feature `channel.afk`) |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
@@ -213,7 +213,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `webhook.update` | `webhookId`, and `name?`, `channelId?` or both, as in `webhook.create`; one left out stays as it is | `webhook` | `webhook.manage`. `not_found` for one that is deleted or in a channel you can't view; `invalid` with neither field. A new channel needs `text.send` there, as in `webhook.create`. The token stays the same. Limited as `webhook.create` |
 | `webhook.delete` | `webhookId` | | `webhook.manage`; `not_found` as for `webhook.update`. Limited as `webhook.create` |
 | `webhook.token` | `webhookId` | `webhook`, `token` | `webhook.manage`, and `text.send` in its channel (`forbidden`); `not_found` as for `webhook.update`. Makes a new token; the old one stops working at once. Limited as `webhook.create` |
-| `bot.create` | `name` | `bot`, `token` | `server.manage`. `name` is 1 to 64 characters (UTF-16 units; see Names), and not the name or nickname of a member, another bot, or an actor of the server's own (`panel`, `anti-spam`, `AFK timeout`, `server`, `system`), whatever the case, else `invalid`. At most 50 bots (`limit`). `token` is told only here and by `bot.token`. Changes to bots, refused ones included, are limited to 20 a minute for each person (`slow_down` with `retryAfter`) |
+| `bot.create` | `name` | `bot`, `token` | `server.manage`. `name` is 1 to 64 characters (UTF-16 units; see Names), and not the name or nickname of a member, another bot, or an actor of the server's own (`panel`, `anti-spam`, `AFK timeout`, `server`, `system`), whatever the case, else `invalid`; that is looked at when the bot is named, not when a member comes or changes theirs. At most 50 bots (`limit`). `token` is told only here and by `bot.token`. Changes to bots, refused ones included, are limited to 20 a minute for each person (`slow_down` with `retryAfter`) |
 | `bot.list` | | `bots` (oldest first) | `server.manage` |
 | `bot.update` | `botId`, `name` as in `bot.create` | `bot` | `server.manage` + rank: a bot whose highest role is as high as yours or higher is refused (`forbidden`), one without roles never is. `not_found` for one that is deleted. Limited as `bot.create` |
 | `bot.delete` | `botId` | | As `bot.update` |
@@ -328,12 +328,13 @@ The audit log has `webhook.create`, `webhook.update`, `webhook.delete` and `webh
 
 Feature `bot`. A **bot** is a program that takes part as a member of one server, with a token in place of an Invid account. It is `{ id, name, avatar, creator: { id, username }, createdAt, tokenBy: { id, username }, needsToken, devices }`: `id` is a number, `avatar` is null (a bot can't have a picture yet) and `createdAt` is in ms. `tokenBy` is who was last told its token, `needsToken` is true while no token works for it, and `devices` has each registered device as `{ id, createdAt, lastSeen, connected }`, oldest first. Whoever has `server.manage` makes one with `bot.create` and gives it roles with `member.roles`.
 
-`token` is 43 characters of URL-safe base64. Whoever holds it is the bot, so it is only in the replies to `bot.create` and `bot.token`: the server keeps its SHA-256 hash and can't show it again. That is also why `bot.update`, `bot.delete` and `bot.token` look at rank, and why `bot.token` also needs you to hold every permission the bot has and to view every channel it can (`forbidden`), as with the permissions of a role: with the token someone can act as the bot. What a bot can't use (voice, webhooks) doesn't count.
+`token` is 43 characters of URL-safe base64. Whoever holds it is the bot, so it is only in the replies to `bot.create` and `bot.token`: the server keeps its SHA-256 hash and can't show it again. That is also why `bot.update`, `bot.delete` and `bot.token` look at rank, and why `bot.token` also needs you to hold every permission the bot has and to view every channel it can (`forbidden`), as with the permissions of a role: with the token someone can act as the bot. What a bot can't use (voice, webhooks, commands) doesn't count. Someone with `channel.manage` counts as holding every channel permission in every channel, since they can give themselves any.
 
 **When a token ends by itself.** Whoever is `tokenBy` may have kept the token. So it stops working, and the bot's sessions end with `closing` and `kind: "bot_token"`, in the same transaction as a change after which
 
-- `tokenBy` is banned, has left the server or doesn't have `server.manage`; or
-- the bot may do something, anywhere, that `tokenBy` may not and that it couldn't before the change, unless `tokenBy` made the change. That covers roles given to the bot or taken from `tokenBy`, and changed roles and channel permissions.
+- `tokenBy` is banned, has left the server or doesn't have `server.manage`;
+- the bot may do something, anywhere, that `tokenBy` may not and that it couldn't before the change, unless `tokenBy` made the change. That covers roles given to the bot or taken from `tokenBy`, and changed roles and channel permissions. `channel.manage` counts as above, and a new channel ends no token as it is made; or
+- the bot's highest role is now as high as `tokenBy`'s or higher and wasn't before, unless `tokenBy` made the change: roles given or taken, or `role.reorder`.
 
 The reply to that request then has `botsNeedToken: [{ id, name }]`, on any request (`member.roles`, `member.admin`, `member.ban`, `role.update`, `channel.permissions` and so on). The bot stays as it is, with `needsToken: true`, until `bot.token`.
 
@@ -351,7 +352,7 @@ The reply to that request then has `botsNeedToken: [{ id, name }]`, on any reque
 
 Bot ids come from the same numbers as webhooks' (see Webhooks) and are never used again. `POST /api/session` refuses a voice pass that names one.
 
-The audit log has `bot.create`, `bot.update`, `bot.delete` and `bot.token`, with the bot's name and never its token. A token that ended by itself is `bot.token` with why, by whoever made the change. What a bot did is logged as `<name> (bot)`.
+The audit log has `bot.create`, `bot.update`, `bot.delete` and `bot.token`, with the bot's name and never its token. A token that ended by itself is `bot.token` with why, by whoever made the change. What a bot did is logged as `<name> (bot)`, which tells it from a person of the same name.
 
 ### Slash commands
 
@@ -360,9 +361,9 @@ Feature `command`. A bot says what it can be asked for with `command.set`, which
 - `name`, of a command or an option, is 1 to 32 characters out of `a` to `z`, `0` to `9`, `_` and `-`. No two commands of a bot have the same one, nor two options of a command. Two bots may have a command of the same name.
 - `description` is 1 to 100 characters (UTF-16 units; see Names).
 - `type` is `string`, `integer`, `boolean`, `user`, `channel` or `role`. `required` is false unless given.
-- A bot has up to 50 commands of up to 10 options each, 32 KB together as JSON (`too_large`). Anything else wrong is `invalid`, and other fields are dropped.
+- A bot has up to 50 commands of up to 10 options each, 32 KB together as JSON, and all bots of a server 256 KB (`too_large`). Anything else wrong is `invalid`, and other fields are dropped.
 
-The list stays while the bot is away, through a restart and a new token, and goes when the bot is deleted. Everyone is sent it in `commands`, whichever channels the bot can see. An app shows the commands of a bot with `connected: false` as unavailable.
+The list stays while the bot is away, through a restart and a new token, and goes when the bot is deleted. Everyone is sent it in `commands`, whichever channels the bot can see. A bot is connected while its id is among the `members` of `presence`, which everyone gets with every bot in it, whatever channels either can see. An app shows the commands of a bot that isn't there as unavailable.
 
 **Using one** is sending an ordinary sealed message with `command: { bot, name }` beside it in `text.send`. The server checks, beside all it checks of any message, that
 

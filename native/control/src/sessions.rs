@@ -473,9 +473,8 @@ pub(super) struct Sessions {
     port: u16,
     max_users: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
-    /// Every bot's commands, as last read, and that they or who of the bots is
-    /// connected changed.
-    commands: std::sync::RwLock<Vec<Value>>,
+    /// Every bot's commands, as last read, and that they changed.
+    commands: Mutex<crate::command::Listed>,
     commanded: tokio::sync::Notify,
     invalid: AtomicBool,
     /// Off while the operator has stopped voice from the panel.
@@ -1521,7 +1520,6 @@ impl Sessions {
             let online = |e: &Entry| e.user == entry.user && e.member.is_some();
             if !entries.values().any(online) {
                 self.security.database.left(entry.user);
-                self.bot_moved(entry.user);
                 let others: Vec<String> = (entries.iter())
                     .filter(|(_, e)| e.member.is_some())
                     .map(|(id, _)| id.clone())
@@ -2209,9 +2207,8 @@ impl Sessions {
             *bans = Arc::new(next);
         }
         if let Some(commands) = change.commands {
-            let mut held = self.commands.write().expect("commands");
-            if *held != commands {
-                *held = commands;
+            // Two quick changes may get here the other way round.
+            if self.commands.lock().expect("commands").follow(commands) {
                 self.commanded.notify_one();
             }
         }
@@ -3532,47 +3529,36 @@ impl Sessions {
         }
     }
 
-    /// Every bot's commands and whether it is connected, for the applications.
-    fn command_list(&self, entries: &HashMap<String, Entry>) -> Value {
-        let mut bots = self.commands.read().expect("commands").clone();
-        for bot in &mut bots {
-            let here = |e: &Entry| e.member.is_some() && bot["id"] == e.user;
-            bot["connected"] = entries.values().any(here).into();
-        }
-        json!({"event":"commands","bots":bots})
-    }
-
-    /// Tells everyone the bots' commands after a change. One that comes and
-    /// goes is told of once a second at most.
+    /// Tells everyone the bots' commands after a change, at most about once a
+    /// second. Who of the bots is connected is in `presence`.
     pub(super) async fn follow_commands(&self) {
         loop {
             self.commanded.notified().await;
             tokio::time::sleep(Duration::from_millis(50)).await;
-            {
+            // Up to 256 KB, so not copied while everyone waits for the lock.
+            let listed = self.commands.lock().expect("commands").clone();
+            let record = (*listed.record).clone();
+            let sessions: Vec<String> = {
                 let entries = self.entries.lock().expect("sessions");
-                let record = self.command_list(&entries);
-                let sessions: Vec<String> = (entries.iter())
+                // Newer ones came, and someone may have been told them already.
+                if self.commands.lock().expect("commands").order != listed.order {
+                    self.commanded.notify_one();
+                    continue;
+                }
+                (entries.iter())
                     .filter(|(_, e)| e.member.is_some())
                     .map(|(id, _)| id.clone())
-                    .collect();
-                if !sessions.is_empty() {
-                    let _ = self.relay.apply(Command::Deliver {
-                        session: None,
-                        sessions,
-                        record,
-                        text: false,
-                    });
-                }
+                    .collect()
+            };
+            if !sessions.is_empty() {
+                let _ = self.relay.apply(Command::Deliver {
+                    session: None,
+                    sessions,
+                    record,
+                    text: false,
+                });
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
-    /// Has everyone told if `user` is a bot with commands.
-    fn bot_moved(&self, user: u64) {
-        let commands = self.commands.read().expect("commands");
-        if commands.iter().any(|bot| bot["id"] == user) {
-            self.commanded.notify_one();
         }
     }
 
@@ -3917,7 +3903,14 @@ impl Sessions {
 
     fn complete(&self, id: &str, re: Value, saved: crate::device::Saved) {
         let seen;
+        // Copied before anyone has to wait for it, and again if it changed since.
+        let listed = self.commands.lock().expect("commands").clone();
+        let mut commands = saved.is_ok().then(|| (*listed.record).clone());
         let mut entries = self.entries.lock().expect("sessions");
+        let newest = self.commands.lock().expect("commands").clone();
+        if newest.order != listed.order && commands.is_some() {
+            commands = Some((*newest.record).clone());
+        }
         let Some(entry) = entries.get(id) else { return };
         // Why it was refused is told before the connection ends.
         if let Err(Some((code, message))) = &saved {
@@ -3942,7 +3935,7 @@ impl Sessions {
                 // Everyone's device keys arrive before the reply, so a client
                 // can check a roster as soon as it may join a channel.
                 events.push(json!({"event":"devices","devices":devices}));
-                events.push(self.command_list(&entries));
+                events.extend(commands);
                 true
             }
             && entry.deadline.is_some_and(|end| end > Instant::now())
@@ -4030,7 +4023,6 @@ impl Sessions {
             registered.saving = false;
             registered.deadline = None;
             registered.challenge.clear();
-            self.bot_moved(registered.user);
             let quality = Self::quality(&entries);
             self.tell(id, quality);
             // One more reader for the text groups of the channels it can see.

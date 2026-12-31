@@ -10,7 +10,13 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Commands one bot may have, and options one command may have.
 const MOST: usize = 50;
@@ -19,7 +25,43 @@ const OPTIONS: usize = 10;
 const DESCRIPTION: usize = 100;
 /// The longest list, in bytes as it is stored: every application gets them all.
 const LIST_MAX: usize = 32 * 1024;
+/// The longest lists of all bots together.
+const TOTAL_MAX: usize = 256 * 1024;
 const TYPES: [&str; 6] = ["string", "integer", "boolean", "user", "channel", "role"];
+
+/// Every bot's commands, as the applications are told of them. Each reading is
+/// numbered, since what was read first may arrive last.
+#[derive(Clone)]
+pub(super) struct Listed {
+    pub order: u64,
+    pub record: Arc<Value>,
+}
+
+impl Default for Listed {
+    fn default() -> Self {
+        Self {
+            order: 0,
+            record: Arc::new(record(Vec::new())),
+        }
+    }
+}
+
+impl Listed {
+    /// Takes the place of an older reading. Says whether it tells of anything
+    /// else than that did.
+    pub fn follow(&mut self, newer: Self) -> bool {
+        if newer.order <= self.order {
+            return false;
+        }
+        let changed = newer.record != self.record;
+        *self = newer;
+        changed
+    }
+}
+
+fn record(bots: Vec<Value>) -> Value {
+    json!({"event":"commands","bots":bots})
+}
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, Refused> {
     Err(("invalid", message.into()))
@@ -110,6 +152,19 @@ pub(super) fn set(
             "A bot's commands can be up to 32 KB together.".into(),
         ));
     }
+    let others: i64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(length(CAST(commands AS BLOB))),0) FROM bots WHERE deleted_at IS NULL AND id!=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if stored.len() as i64 + others > TOTAL_MAX as i64 {
+        return Err((
+            "too_large",
+            "The commands of this server's bots can be up to 256 KB together.".into(),
+        ));
+    }
     let changed = tx
         .execute(
             "UPDATE bots SET commands=?1 WHERE id=?2 AND deleted_at IS NULL AND commands!=?1",
@@ -130,8 +185,10 @@ pub(super) fn set(
     Ok(())
 }
 
-/// Every bot that has commands, oldest first.
-pub(super) fn all(tx: &Transaction<'_>) -> Result<Vec<Value>, Refused> {
+/// Every bot that has commands, oldest first. Only the database's own thread
+/// asks, so the numbers go up in the order in which things were changed.
+pub(super) fn all(tx: &Transaction<'_>) -> Result<Listed, Refused> {
+    static ORDER: AtomicU64 = AtomicU64::new(1);
     let rows: Vec<(i64, String, String)> = tx
         .prepare_cached(
             "SELECT id,name,commands FROM bots WHERE deleted_at IS NULL AND commands!='[]' ORDER BY id",
@@ -141,12 +198,16 @@ pub(super) fn all(tx: &Transaction<'_>) -> Result<Vec<Value>, Refused> {
                 .collect()
         })
         .map_err(failed)?;
-    (rows.into_iter())
+    let bots = (rows.into_iter())
         .map(|(id, name, commands)| {
             let commands: Value = serde_json::from_str(&commands).map_err(failed)?;
             Ok(json!({"id":id,"name":name,"commands":commands}))
         })
-        .collect()
+        .collect::<Result<_, Refused>>()?;
+    Ok(Listed {
+        order: ORDER.fetch_add(1, Ordering::Relaxed),
+        record: Arc::new(record(bots)),
+    })
 }
 
 /// The command a message is sent with, as it is stored and told: a bot that is
@@ -251,13 +312,13 @@ mod tests {
         assert_eq!(set(&mut db, large).unwrap_err().0, "too_large");
         let tx = db.transaction().unwrap();
         assert_eq!(
-            all(&tx).unwrap(),
-            [json!({"id":BOT,"name":"Helper","commands":kept})]
+            all(&tx).unwrap().record["bots"],
+            json!([{"id":BOT,"name":"Helper","commands":kept}])
         );
         drop(tx);
         set(&mut db, json!([])).unwrap();
         let tx = db.transaction().unwrap();
-        assert!(all(&tx).unwrap().is_empty());
+        assert_eq!(all(&tx).unwrap().record, Listed::default().record);
         drop(tx);
         assert_eq!(
             audited(&db)[1..],
@@ -266,6 +327,63 @@ mod tests {
                 "Helper (bot)|command.set|0 commands".to_owned()
             ]
         );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A list of about 26 KB, which `mark` tells from another.
+    fn long(mark: &str) -> Value {
+        (0..25)
+            .map(|n| {
+                let options: Vec<Value> = (0..6)
+                    .map(|o| json!({"name":o.to_string(),"description":"d".repeat(100),"type":"string"}))
+                    .collect();
+                json!({"name":format!("{mark}{n}"),"description":"d","options":options})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_bots_together_have_only_so_many_commands() {
+        let (dir, mut db) = server();
+        let mut refused = None;
+        for n in 0..20 {
+            let name = format!("Bot {n}");
+            did(&mut db, 1, json!({"op":"bot.create","name":name})).unwrap();
+            let record = json!({"op":"command.set","commands":long("a")});
+            if let Err((code, _)) = did(&mut db, BOT + n, record) {
+                refused = Some((n, code));
+                break;
+            }
+        }
+        let (at, code) = refused.unwrap();
+        assert_eq!(code, "too_large");
+        assert!((8..12).contains(&at), "{at}");
+        // One that has a list may change it, and one deleted makes room.
+        set(&mut db, long("b")).unwrap();
+        did(&mut db, 1, json!({"op":"bot.delete","botId":BOT})).unwrap();
+        let record = json!({"op":"command.set","commands":long("a")});
+        did(&mut db, BOT + at, record).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_was_read_before_another_does_not_replace_it() {
+        let (dir, mut db) = server();
+        did(&mut db, 1, json!({"op":"bot.create","name":"Helper"})).unwrap();
+        let mut read = |name: &str| {
+            set(&mut db, json!([{"name":name,"description":"d"}])).unwrap();
+            all(&db.transaction().unwrap()).unwrap()
+        };
+        let (first, second) = (read("one"), read("two"));
+        let mut kept = Listed::default();
+        assert!(kept.follow(second.clone()));
+        assert!(!kept.follow(first));
+        assert_eq!(kept.record, second.record);
+        // The same again is no news.
+        assert!(!kept.follow(read("two")));
+        assert!(kept.follow(read("three")));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
