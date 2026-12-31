@@ -139,6 +139,28 @@ try {
     if (reply.headers["x-ratelimit-remaining"] === "0") await sleep(Number(reply.headers["x-ratelimit-reset-after"]) * 1000 + 50);
     return reply;
   };
+  /** A post whose token was taken and whose body is still to come: the server says so (`Expect`). */
+  const begun = (port, path, from = "127.0.0.1") => new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, localAddress: from, path, method: "POST", ca, agent: false, servername: "localhost",
+      headers: { ...json, "Transfer-Encoding": "chunked", Expect: "100-continue" }, signal: AbortSignal.timeout(20000) });
+    const reply = new Promise((answered, failed) => req.on("error", failed).on("response", res => {
+      let text = "";
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => answered({ status: res.statusCode, headers: res.headers, text, json: text.startsWith("{") ? JSON.parse(text) : null }));
+    }));
+    reply.then(early => reject(new Error(`answered ${early.status} at once`)), reject);
+    req.on("continue", () => resolve({ finish: body => { req.end(typeof body === "string" ? body : JSON.stringify(body)); return reply; } }));
+    req.flushHeaders();
+  });
+  /** What a connection still says before it is closed. */
+  const rest = async socket => {
+    const chunks = [];
+    socket.on("data", chunk => chunks.push(chunk)).on("error", () => {});
+    if (!socket.closed) await once(socket, "close");
+    return Buffer.concat(chunks).toString();
+  };
+  /** How a request fails when its connection is closed before the handshake. */
+  const cut = /ECONNRESET|socket hang up|disconnected|EPIPE/;
   /** A refusal's status, and that it says why as Discord does. */
   const refused = (reply, status, about) => {
     assert.equal(reply.status, status, reply.text);
@@ -227,9 +249,40 @@ try {
   refused(await post(other.path, large), 413, /64 KB/);
   refused(await post(other.path, large, { headers: { ...json, "Transfer-Encoding": "chunked" } }), 413, /64 KB/);
   refused(await post(other.path, JSON.stringify({ more: "x".repeat(900_000) })), 413, /64 KB/);
-  assert.equal((await post(other.path, { content: "still fine" })).status, 204);
+  refused(await (await begun(hookPort, other.path)).finish(JSON.stringify({ more: "x".repeat(900_000) })), 413, /64 KB/);
+  refused(await post(`${other.path}?wait=true&thread_id=123`, { content: "x" }), 400, /threads.*thread_id/);
+  refused(await post(other.path, { embeds: [{ title: "x", url: "https://good.example@evil.example" }] }), 400, /embeds\[0\]\.url/);
+  assert.equal((await post(other.path, { content: "still\0 fine" })).status, 204);
   assert.equal((await ana.next(r => r.event === "message")).message.opened.body, "still fine");
   console.log("What can't be posted is refused with a reason");
+
+  // Whoever is slow is cut off, by the times that really hold.
+  const lazy = "127.0.3.1";
+  const raw = () => tcp({ port: hookPort, host: "127.0.0.1", localAddress: lazy });
+  const shaken = async () => { const socket = tls({ host: "127.0.0.1", port: hookPort, ca, servername: "localhost", localAddress: lazy }); await once(socket, "secureConnect"); return socket; };
+  const drip = (socket, bytes) => { const timer = setInterval(() => socket.write(bytes), 400); socket.on("close", () => clearInterval(timer)); };
+  const [silent, heading, sending] = [raw(), await shaken(), await shaken()];
+  const began = Date.now();
+  heading.write(`POST ${other.path} HTTP/1.1\r\nX-Slow: `);
+  drip(heading, "x");
+  sending.write(`POST ${other.path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 60000\r\n\r\n{`);
+  drip(sending, " ");
+  const [handshake, trickle, body] = await Promise.all([silent, heading, sending].map(async socket => ({ said: await rest(socket), took: Date.now() - began })));
+  assert.equal(handshake.said, "");
+  assert(!/^HTTP\/1\.1 2/.test(trickle.said), trickle.said);
+  for (const { took } of [handshake, trickle]) assert(took > 4000 && took < 9000, `${took} ms`);
+  assert.match(body.said, /^HTTP\/1\.1 408 [^]*took too long/);
+  assert(body.took > 9500 && body.took < 16000, `${body.took} ms`);
+
+  // One address has eight connections, whatever it does with them; another isn't kept waiting.
+  const many = Array.from({ length: 8 }, raw);
+  await Promise.all(many.map(socket => once(socket, "connect")));
+  await assert.rejects(post(other.path, { content: "x" }, { from: lazy }), cut);
+  assert.equal((await post(other.path, { content: "x" })).status, 204);
+  assert(many.every(socket => !socket.closed));
+  for (const socket of many) socket.destroy();
+  await until("let in again", () => post(other.path, { content: "x" }, { from: lazy }).then(r => r.status === 204, () => false));
+  console.log("Slow and greedy connections are cut off");
 
   // Five in two seconds for each webhook, and no matter for another.
   const fast = await made("Fast", news);
@@ -245,20 +298,37 @@ try {
   await sleep(slow.json.retry_after * 1000 + 50);
   assert.equal((await post(fast.path, { content: "again" })).status, 204);
 
-  // An unknown id and a wrong token look the same; twenty shut the address out here, and nowhere else.
+  // An unknown id and a wrong token look the same; twenty different ones shut the address out here, and nowhere else.
   const from = "127.0.1.1";
-  const wrong = [`/api/webhooks/${hook.id}/${"x".repeat(43)}`, `/api/webhooks/${2 ** 52 + 400}/${"x".repeat(43)}`, `/api/webhooks/${hook.id}/${fast.path.split("/").at(-1)}`, "/api/webhooks/none/x", `/api/webhooks/1/${"x".repeat(43)}`];
+  const guess = n => `${String(n).padStart(3, "0")}${"x".repeat(40)}`;
+  const good = other.path.split("/").at(-1);
+  const wrong = [`/api/webhooks/${hook.id}/${guess(0)}`, `/api/webhooks/${2 ** 52 + 400}/${guess(1)}`, `/api/webhooks/${hook.id}/${good}`, "/api/webhooks/none/x", `/api/webhooks/1/${guess(2)}`,
+    // A right token, but the id not as this server writes it, or none it could have.
+    ...[`+${other.id}`, `0${other.id}`, `00${other.id}`, `${2n ** 64n + BigInt(other.id)}`].map(id => `/api/webhooks/${id}/${good}`)];
+  const bare = ({ status, headers, text }) => { const { date, ...others } = headers; return { status, others, text }; };
   const answers = [];
-  for (let n = 0; n < 25; n++) answers.push(await post(wrong[n % wrong.length], { content: "x" }, { from }));
-  const bare = ({ status, headers, text }) => { const { date, ...rest } = headers; return { status, rest, text }; };
+  for (const path of wrong) answers.push(await post(path, { content: "x" }, { from }));
   refused(answers[0], 401, /^Invalid Webhook Token$/);
-  for (const answer of answers.slice(0, 20)) assert.deepEqual(bare(answer), bare(answers[0]));
-  for (const answer of answers.slice(20)) {
-    assert.equal(answer.status, 429, answer.text);
-    assert(answer.json.retry_after > 500 && answer.json.retry_after <= 600, answer.text);
-    assert.equal(answer.headers["retry-after"], String(answer.json.retry_after));
-  }
-  assert.equal((await post(other.path, { content: "x" }, { from })).status, 429);
+  for (const answer of answers) assert.deepEqual(bare(answer), bare(answers[0]));
+  // The same one again counts for nothing: whoever else is at that address goes on posting.
+  for (let n = 0; n < 25; n++) assert.deepEqual(bare(await post(wrong[0], { content: "x" }, { from })), bare(answers[0]));
+  assert.equal((await post(other.path, { content: "same address" }, { from })).status, 204);
+  // A connection opened before the last one was wrong is told; later ones are closed unheard.
+  const before = await begun(hookPort, other.path, from);
+  // The four odd ids are one: no webhook has id 0.
+  const counted = wrong.length - 3;
+  for (let n = counted; n < 19; n++) assert.equal((await post(`/api/webhooks/${hook.id}/${guess(n + 10)}`, { content: "x" }, { from })).status, 401);
+  const waiting = tls({ host: "127.0.0.1", port: hookPort, ca, servername: "localhost", localAddress: from });
+  await once(waiting, "secureConnect");
+  assert.equal((await post(`/api/webhooks/${hook.id}/${guess(99)}`, { content: "x" }, { from })).status, 401);
+  await assert.rejects(post(other.path, { content: "x" }, { from }), cut);
+  waiting.write(`POST ${other.path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}`);
+  const told = await rest(waiting);
+  assert.match(told, /^HTTP\/1\.1 429 /);
+  const retry = JSON.parse(told.split("\r\n\r\n")[1]).retry_after;
+  assert(retry > 500 && retry <= 600, told);
+  assert.match(told, new RegExp(`\r\nretry-after: ${retry}\r\n`, "i"));
+  assert.equal((await before.finish({ content: "had begun" })).status, 204);
   assert.equal((await post(other.path, { content: "from elsewhere" })).status, 204);
   assert.equal((await login(2, "ben", makeDevice(2), from)).status, 200);
   console.log("Limits hold, and a broken webhook locks nobody out");
@@ -268,7 +338,9 @@ try {
   refused(await post(other.path, { content: "old" }), 401, /Invalid Webhook Token/);
   assert.equal((await post(`/api/webhooks/${other.id}/${token}`, { content: "new" })).status, 204);
   await ana.good({ op: "webhook.delete", webhookId: fast.id });
-  refused(await post(fast.path, { content: "gone" }), 401, /Invalid Webhook Token/);
+  const gone = await post(fast.path, { content: "gone" });
+  refused(gone, 401, /Invalid Webhook Token/);
+  assert.deepEqual(bare(gone), bare(answers[0]));
 
   // Nothing is taken while the operator has stopped the server; the port closes when it is turned off.
   let cookie;
@@ -278,15 +350,19 @@ try {
     assert.equal(reply.status, 200, await reply.text());
   };
   await panel("POST", "/setup", { code, password: "correct horse battery" });
+  const late = await begun(hookPort, hook.path);
   await panel("POST", "/voice", { action: "stop" });
+  refused(await late.finish({ content: "too late" }), 503, /stopped/);
   const stopped = await post(hook.path, { content: "x" });
   refused(stopped, 503, /stopped/);
   assert.equal(stopped.headers["retry-after"], "30");
   await panel("POST", "/voice", { action: "start" });
   assert.equal((await post(hook.path, { content: "x" })).status, 204);
-  const moved = await freePort();
+  const moved = await freePort(), left = await begun(hookPort, hook.path);
   await panel("PUT", "/settings", { integrationsPort: moved });
   await until("moved", async () => await open(moved) && !(await open(hookPort)));
+  refused(await left.finish({ content: "too late" }), 503, /no longer takes webhooks on this port/);
+  assert.equal((await post(hook.path, { content: "x" }, { port: moved })).status, 204);
   await panel("PUT", "/settings", { integrationsPort: 0 });
   await until("closed", async () => !(await open(moved)));
   // No address or token of a webhook is ever logged.
