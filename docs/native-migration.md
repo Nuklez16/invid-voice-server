@@ -59,6 +59,7 @@ Hub operations — activity, stats.report, member.info, member.list, files.list,
 | panelPassword | (empty) |
 | clientPort | 9987 |
 | panelPort | 9988 |
+| integrationsPort | 0 (off) |
 | panelHost | 127.0.0.1 |
 | tlsMode | self-signed |
 | domain | (empty) |

@@ -117,7 +117,7 @@ Everything about a channel someone can't view (`channel.view`) is left out for t
 | `message.updated` | `message`, `edited?` | An edit requires `edited: true` and fresh MLS content. Metadata changes preserve content. A message can also be deleted (`deleted: true`, empty `body`, `sealed: null`) |
 | `devices` | `devices` | Every device bundle of everyone not banned (always the whole list) |
 | `history` | `history` | The server's history device bundle, or null |
-| `webhooks` | `device`, `channels` | Feature `webhook`. The server's webhook device bundle, or null while no webhook was ever made, and the ids of the channels you can view that have a webhook. The server can read those channels (see Webhooks). Like `history` it comes before the reply to `device.register`, and again whenever either changes for you |
+| `webhooks` | `device`, `channels`, `integrationsPort` | Feature `webhook`. The server's webhook device bundle, or null while no webhook was ever made, and the ids of the channels you can view that have a webhook. The server can read those channels (see Webhooks). `integrationsPort` is the port webhooks are posted to, 0 while the operator has it off. Like `history` it comes before the reply to `device.register`, and again whenever one of the three changes for you |
 | `e2ee.commit`, `e2ee.need`, `e2ee.rekey` | | See End-to-end encryption |
 | `moved` | `channelId`, `reason`, `cause?` | Leave the old media group. A null channel removes you from voice. `cause: "afk"` when the server moved you to the AFK channel for being idle (`reason` "AFK timeout moved you to {channel}."; feature `channel.afk`) |
 | `voice` | `voice` | The voice service is `running`, `starting`, `stopped` or `failed`. When it is not running everyone is out of their channel |
@@ -206,7 +206,7 @@ A **role** is `{ id, name, colour, position, permissions, mentionable, hoist }`:
 | `invite.revoke` | `token` | | Your own, or with `server.manage` anyone's (`forbidden`); `not_found` when there is none. Revoking it again changes nothing. Those it let in stay |
 | `invite.open` | `token` | `channelId` (the channel it leads to, or null) | Anyone, connected already. `invite_invalid` for an invite that would not let them sign in, exactly as at `POST /api/session`, and for a `token` that is missing or not one. Spends no use and changes nothing. At most 10 of these requests a minute for each person, refused ones included (`slow_down` with `retryAfter` in ms). See Invite links. Feature `invite.open` |
 | `webhook.create` | `name`, `channelId` | `webhook`, `token` | `webhook.manage`. `name` is 1 to 80 characters (UTF-16 units; see Names), else `invalid`. `channelId` must be one you can view (`not_found`) and have `text.send` in (`forbidden`), and a text or voice channel, not a thread (`invalid`). At most 15 webhooks a channel and 500 a server (`limit`). At most 20 of these four kinds of change a minute for each person, refused ones included (`slow_down` with `retryAfter` in ms). See Webhooks. Feature `webhook` |
-| `webhook.list` | | `webhooks` (oldest first) | `webhook.manage`. Everyone's, in the channels you can view |
+| `webhook.list` | | `webhooks` (oldest first), `integrationsPort` (as in the `webhooks` event) | `webhook.manage`. Everyone's, in the channels you can view |
 | `webhook.update` | `webhookId`, and `name?`, `channelId?` or both, as in `webhook.create`; one left out stays as it is | `webhook` | `webhook.manage`. `not_found` for one that is deleted or in a channel you can't view; `invalid` with neither field. A new channel needs `text.send` there, as in `webhook.create`. The token stays the same. Limited as `webhook.create` |
 | `webhook.delete` | `webhookId` | | `webhook.manage`; `not_found` as for `webhook.update`. Limited as `webhook.create` |
 | `webhook.token` | `webhookId` | `webhook`, `token` | `webhook.manage`, and `text.send` in its channel (`forbidden`); `not_found` as for `webhook.update`. Makes a new token; the old one stops working at once. Limited as `webhook.create` |
@@ -255,7 +255,7 @@ An app that is connected already when an invite link to this server is opened as
 
 ### Webhooks
 
-Feature `webhook`. A **webhook** is a name that a program outside can post under in one channel. Managing them, and what becomes of a post, is described here; the port that takes posts is still to come. It is `{ id, name, avatar, channelId, creator: { id, username }, createdAt, lastUsed, ready }`: `id` is a number, `avatar` is null (pictures are not supported yet), times are in ms, `lastUsed` is null until the first post, and `ready` says whether the server holds a text key for the channel, without which it can't seal a post.
+Feature `webhook`. A **webhook** is a name that a program outside can post under in one channel. It is `{ id, name, avatar, channelId, creator: { id, username }, createdAt, lastUsed, ready }`: `id` is a number, `avatar` is null (pictures are not supported yet), times are in ms, `lastUsed` is null until the first post, and `ready` says whether the server holds a text key for the channel, without which it can't seal a post.
 
 `token` is 43 characters of URL-safe base64. Whoever holds it can post, so it is only in the replies to `webhook.create` and `webhook.token`: the server keeps its SHA-256 hash and can't show it again.
 
@@ -268,9 +268,39 @@ Feature `webhook`. A **webhook** is a name that a program outside can post under
 - `reaction.add`, `reaction.remove`, `read.mark`, `thread.create` from it and `replyTo` it work as for any message. The thread's keys never go to the webhook device.
 - `text.send` and `text.edit` refuse a `sealed` with `v: 3` (`invalid`): only the server seals like that.
 
-A webhook belongs to a text channel, or to a voice channel for its chat. A thread can't have one. Making one, moving one into a channel and asking for a new token need `text.send` in that channel as well as `webhook.manage`, because whoever holds the token can write there. After that it is nobody's: it goes on working when the person who made it loses either permission, leaves, or is kicked or banned, so delete it, or make it a new token, if they should no longer be able to post. Deleting a channel deletes its webhooks. The web panel's routes for webhooks are still to come: they will only list and delete them, and are not held to the limit of changes a minute.
+A webhook belongs to a text channel, or to a voice channel for its chat. A thread can't have one. Making one, moving one into a channel and asking for a new token need `text.send` in that channel as well as `webhook.manage`, because whoever holds the token can write there. After that it is nobody's: it goes on working when the person who made it loses either permission, leaves, or is kicked or banned, so delete it, or make it a new token, if they should no longer be able to post. Deleting a channel deletes its webhooks. The web panel only lists and deletes them (`GET /api/webhooks`, `DELETE /api/webhooks/<id>` on the panel's port), and is not held to the limit of changes a minute.
 
 Webhook ids start at 2^52 (4503599627370496) and are never used again. Ids from there up to 2^53-1 are the server's own: `POST /api/session` refuses a voice pass that names one, as it does any other bad pass. A webhook is the author of its messages, also once it is deleted, but it is not a member. It is not in `member.list`, `presence` or any count of members, sends no `member.known`, is not one of a channel's readers and can't be mentioned. `member.roles`, `member.admin`, `member.kick`, `member.ban`, `member.mute`, `member.timeout`, `member.move`, `member.poke` and `nickname.set` with its id are refused with `invalid` ("That is a webhook, not a person.").
+
+#### Posting to a webhook
+
+`POST https://<server>:<integrationsPort>/api/webhooks/<id>/<token>`, with Discord's [Execute Webhook](https://discord.com/developers/docs/resources/webhook#execute-webhook) JSON. `<server>` is the address apps connect to. The port is apart from the app port and off by default (setting `integrationsPort`). It has the same certificate and takes TLS 1.3 only, but with the ordinary key exchanges (X25519, P-256, P-384) as well as X25519MLKEM768. HTTP/1.1, one request for each connection. Nothing else is served there, and the app port doesn't serve this.
+
+- `content`: up to 2000 characters (code points).
+- `username`: the name this message goes under, 1 to 80 characters, cleaned as names are.
+- `avatar_url`: http or https. Accepted, but the picture is not shown yet.
+- `embeds`: up to 10. Kept of each are `title` (256), `description` (4096), `url`, `color` (0 to 16777215), `timestamp`, `author` (`name` 256, `url`, `icon_url`), `footer` (`text` 2048, `icon_url`), `image.url`, `thumbnail.url` and up to 25 `fields` (`name` 256, `value` 1024, `inline`). `author.name`, `footer.text`, and the `name` and `value` of a field are required where their object is there. All that text together is at most 6000 characters. Addresses are http or https and at most 2048 characters. A `timestamp` is ISO 8601, UTC if it names no offset, and reaches apps as `2026-12-31T23:59:59.000Z`. An embed with nothing to show is refused. Pictures are not shown yet: their addresses reach apps, which never load them.
+- Null, and empty text, count as left out. `content` or `embeds` must be there.
+- Every other member, in the message or an embed, is passed over: `allowed_mentions` (a webhook never notifies as a mention), `tts`, `flags`, `thread_name`, `components`, `attachments`, `poll`. So is `thread_id` in the query: the message goes to the channel.
+
+The reply is 204, or with `?wait=true` 200 and `{ id, type: 0, channel_id, webhook_id, timestamp }`, ids as strings. A refusal is `{ "message": "...", "code": 0 }`, with Discord's code where it has one:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | 50109, 50006, 50035 | Not a JSON object; nothing to post; a member is wrong, or the message is too long. Within the limits above it can still be more than the 12 KB one sealed message holds |
+| 400 | 0 | `multipart/form-data`: files are not taken. Also a body that was cut short |
+| 401 | 50027 | "Invalid Webhook Token": a wrong token, or an id that is nobody's or was deleted, all answered alike |
+| 404 | 0, 10015 | Any other path; the webhook was deleted while its post was on the way |
+| 405 | 0 | Any method but `POST` |
+| 408 | 0 | The body took more than 10 seconds |
+| 413 | 40005 | The body is over 64 KB (65,536 bytes) |
+| 415 | 0 | Not `application/json` |
+| 429 | none | `{ "message": "You are being rate limited.", "retry_after": <seconds>, "global": false }`, with `Retry-After` in whole seconds |
+| 503 | 0 | With `Retry-After`. The channel's key hasn't reached the server yet (30), the server is stopped (30), or it is busy (5) |
+
+A webhook takes 5 posts in 2 seconds, counted from the first. Every answer to a right token has `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` (seconds), and a post that is refused for what is in it counts too. After 20 wrong ids or tokens in 10 minutes an address (for IPv6, its /64 network) gets 429 for everything it posts, until the oldest is 10 minutes old. That is counted apart from failed sign-ins, and neither affects the other. At most 64 connections are open at once.
+
+The token is checked before the body is read, and again as the message is stored, so a post never goes through on a token that was replaced meanwhile.
 
 The audit log has `webhook.create`, `webhook.update`, `webhook.delete` and `webhook.token`, with the webhook's name and channel and never its token. A change that changes nothing is not written down, and webhooks that went with their channel are covered by its `channel.delete`.
 

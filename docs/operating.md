@@ -80,11 +80,54 @@ Everyone who connects to the server can see it, so don't use a picture you would
 - **By domain with Let's Encrypt**: point the domain at the server, open port 80, choose **Let's Encrypt** under Settings, enter the domain and restart. The certificate renews itself 30 days before it expires.
 - **Your own certificate**: choose **My own certificate files** and give the full-chain and key paths. The service account needs to read them.
 
-If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to the app's port, the QUIC relay and the panel (when it is on HTTPS) without a restart and without disconnecting anyone.
+If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to the app's port, the QUIC relay, the webhook port and the panel (when it is on HTTPS) without a restart and without disconnecting anyone.
 
 The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au, updates) use TLS 1.2 or 1.3 and trust the certificate authorities built into the program, not the operating system's.
 
 Forward TCP and UDP on the same app port (default 9987). HTTPS handles bootstrap and files. Control, text and media require UDP. A successful HTTPS probe alone does not prove UDP connectivity.
+
+## Webhooks
+
+A webhook lets another program, such as a build server or a monitor, post in one channel. People with **Manage webhooks** make them in the app, which shows the webhook's address once. The address works like a Discord webhook's: anything that can post Discord's JSON can post here. Whoever has it can post, so treat it as a password.
+
+**The server can read a channel that has a webhook**, including what people write there (see [What runs](#what-runs)), and apps say so in the channel.
+
+### Turning them on
+
+The port programs post to is off until you choose one:
+
+1. Under **Settings**, **Webhooks**, set **Webhook port (TCP)** to a free port, such as 9989, and save. On the command line: `invid-voice set integrationsPort 9989`. It takes effect within a second or so, without a restart; 0 turns it off again. It can't be the app port or the panel port, nor 80 while Let's Encrypt is in use. If something else has the port, the Overview and the log say so, and the server tries again every 30 seconds.
+2. Open that port for TCP in your firewall, and forward it on your router. The installers don't: they open or name the app port only. On Linux for example `sudo ufw allow 9989/tcp`, or `sudo firewall-cmd --permanent --add-port=9989/tcp` and `sudo firewall-cmd --reload`. On Windows the rule the installer makes for `invid-voice.exe` already lets it listen on any port, so Windows Firewall needs nothing more; without that rule, in an elevated PowerShell: `New-NetFirewallRule -DisplayName 'Invid Voice Server (webhooks, TCP 9989)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9989` (the uninstaller removes rules with names like this).
+3. Programs reach it at the address your apps connect to: `https://voice.example.org:9989/api/webhooks/...`.
+
+The port listens on every address of the machine, as the app port does, and answers posts to webhooks only: not the app, the panel or files. The service may also use a port below 1024, such as 443.
+
+**Certificate.** The port has the server's own certificate. Services such as GitHub Actions or a hosted Grafana check it and refuse a self-signed one, so for those use Let's Encrypt or your own certificate (above). A program you run yourself can be told to trust the self-signed one, `tls/self-signed.crt` in the data folder. Unlike the app port, this one takes ordinary TLS 1.3. A program that knows only TLS 1.2 can't connect.
+
+### Trying one
+
+```sh
+curl -H "Content-Type: application/json" \
+  -d '{"username": "CI", "content": "Build 42 passed", "embeds": [{"title": "Build 42", "url": "https://ci.example.org/42", "color": 3066993}]}' \
+  "https://voice.example.org:9989/api/webhooks/4503599627370496/<token>"
+```
+
+No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate. The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. Files can't be sent, and pictures (`avatar_url`, and those in embeds) are not shown yet.
+
+A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the message itself may be about 12 KB. Twenty wrong addresses from one network address in 10 minutes shut it out of the webhook port, but not out of signing in, for up to 10 minutes. When a post is refused the answer says why:
+
+| Answer | Meaning |
+| --- | --- |
+| 400 | Something in the message is wrong, missing or too long, or it was sent as a form with files |
+| 401 | The address is wrong, or was replaced, or the webhook was deleted |
+| 413 | The post is over 64 KB |
+| 415 | It was not sent as `application/json` |
+| 429 | Too many posts, or too many wrong addresses. `Retry-After` says how many seconds to wait |
+| 503 | Try again after `Retry-After` seconds: the server is stopped or busy, or doesn't have the channel's key yet. The key comes from an app of someone who can see the channel, so it needs one of them to connect with a version that knows webhooks. **Ready** in the panel's list says whether it has arrived |
+
+[protocol.md](protocol.md#posting-to-a-webhook) has every limit and code.
+
+**Settings**, **Webhooks** in the panel lists every webhook, with its channel, who made it and when it was last used, and can delete one. Deleting stops it at once and keeps its messages. **Logs** records who made, changed and deleted them, never their addresses.
 
 ## Admins
 
