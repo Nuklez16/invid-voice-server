@@ -319,6 +319,53 @@ struct Pending {
     tried: HashSet<String>,
     since: Option<Instant>,
 }
+
+/// Channels a new text epoch was asked for that the database has not yet
+/// looked at. They stay here until it has, so that a full queue, a failed read
+/// or a caller who went away loses none of them.
+#[derive(Default)]
+struct Wanted {
+    asked: u64,
+    /// Every channel with text keys, and which request that was.
+    all: Option<u64>,
+    named: HashMap<String, u64>,
+}
+
+impl Wanted {
+    fn add(&mut self, requested: Option<Option<Vec<String>>>) {
+        let Some(channels) = requested else { return };
+        self.asked += 1;
+        match channels {
+            None => self.all = Some(self.asked),
+            Some(named) => (self.named).extend(named.into_iter().map(|id| (id, self.asked))),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.all.is_none() && self.named.is_empty()
+    }
+
+    /// Everything wanted now, as `keys::rekeys` takes it.
+    fn requested(&self) -> Option<Option<Vec<String>>> {
+        match (self.all, self.named.is_empty()) {
+            (Some(_), _) => Some(None),
+            (None, false) => Some(Some(self.named.keys().cloned().collect())),
+            (None, true) => None,
+        }
+    }
+
+    /// The database has looked at all that was asked up to `upto` and found
+    /// `found` to be owed an epoch. Gives those that another look had not
+    /// already dealt with.
+    fn settle(&mut self, upto: u64, found: Vec<String>) -> Vec<String> {
+        let all = self.all.take_if(|asked| *asked <= upto).is_some();
+        let found = (found.into_iter())
+            .filter(|id| all || self.named.get(id).is_some_and(|asked| *asked <= upto))
+            .collect();
+        self.named.retain(|_, asked| *asked > upto);
+        found
+    }
+}
 const STRIKE: Duration = Duration::from_secs(30);
 const STRIKE_MAX: Duration = Duration::from_secs(600);
 const REJECTS_PER_LEADER: usize = 3;
@@ -359,6 +406,7 @@ struct Voice {
     recordings: HashMap<u64, Vec<Instant>>,
     /// Channels owed a new text epoch, and which device was asked for it.
     rekeys: HashMap<String, Pending>,
+    wanted: Wanted,
     /// Set when who is connected changed while an epoch is owed.
     redispatch: bool,
     /// When holders were last asked to share a channel's epochs with a device.
@@ -1813,13 +1861,16 @@ impl Sessions {
     /// committed within TEXT_ASK is passed over for the next, and after
     /// every one has been tried the first is asked again.
     async fn rekey(&self, requested: Option<Option<Vec<String>>>) {
+        let upto;
         let request = {
             let entries = self.entries.lock().expect("sessions");
             let mut voice = self.voice.lock().expect("voice");
             voice.redispatch = false;
-            if requested.is_none() && voice.rekeys.is_empty() {
+            voice.wanted.add(requested);
+            if voice.wanted.is_empty() && voice.rekeys.is_empty() {
                 return;
             }
+            upto = voice.wanted.asked;
             let mut online: Vec<u64> = Self::devices(&entries)
                 .into_iter()
                 .map(|(_, user)| user)
@@ -1827,7 +1878,7 @@ impl Sessions {
             online.sort_unstable();
             online.dedup();
             crate::device::RekeyRequest {
-                requested,
+                requested: voice.wanted.requested(),
                 pending: voice.rekeys.keys().cloned().collect(),
                 online,
                 kicked: voice.kicked.iter().copied().collect(),
@@ -1839,11 +1890,12 @@ impl Sessions {
             return;
         };
         let Ok(Some(state)) = done.await else {
+            self.voice.lock().expect("voice").redispatch = true;
             return;
         };
         let entries = self.entries.lock().expect("sessions");
         let mut voice = self.voice.lock().expect("voice");
-        for channel in &state.requested {
+        for channel in &voice.wanted.settle(upto, state.requested) {
             if let Some(found) = state.channels.get(channel) {
                 let pending = Pending {
                     epoch: found.latest + 1,
@@ -3054,7 +3106,7 @@ impl Sessions {
             let due = {
                 let mut voice = self.voice.lock().expect("voice");
                 let now = Instant::now();
-                let mut due = voice.redispatch;
+                let mut due = voice.redispatch || !voice.wanted.is_empty();
                 for pending in voice.rekeys.values_mut() {
                     let late = |at: Instant| now.saturating_duration_since(at) >= TEXT_ASK;
                     if pending.since.is_some_and(late) {
@@ -4054,6 +4106,31 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_epoch_wanted_is_kept_until_the_database_has_looked() {
+        let some = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut wanted = Wanted::default();
+        wanted.add(None);
+        assert!(wanted.is_empty() && wanted.requested().is_none());
+        // A look that comes to nothing settles nothing.
+        wanted.add(Some(Some(some(&["a"]))));
+        let first = wanted.asked;
+        assert_eq!(wanted.requested(), Some(Some(some(&["a"]))));
+        assert_eq!(wanted.requested(), Some(Some(some(&["a"]))));
+        // Asked for while the database looks: still wanted afterwards.
+        wanted.add(Some(Some(some(&["b"]))));
+        assert_eq!(wanted.settle(first, some(&["a"])), ["a"]);
+        assert_eq!(wanted.requested(), Some(Some(some(&["b"]))));
+        // A second look at the same finds nothing left to do.
+        assert!(wanted.settle(first, some(&["a"])).is_empty());
+        // Every channel, after a ban, takes the named ones along.
+        wanted.add(Some(None));
+        assert_eq!(wanted.requested(), Some(None));
+        let all = wanted.asked;
+        assert_eq!(wanted.settle(all, some(&["a", "b", "c"])).len(), 3);
+        assert!(wanted.is_empty());
+    }
 
     #[test]
     fn the_address_for_invites_is_told_only_when_there_is_one() {
