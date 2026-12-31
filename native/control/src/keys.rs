@@ -1,7 +1,8 @@
 //! Text archive keys (docs/e2ee.md). The server is only a delivery service:
 //! it checks that commits are well formed and signed by a device of the
-//! person sending them, stores the wraps and passes them on. It never holds
-//! a key that opens one, unless the operator turned the history device on.
+//! person sending them, stores the wraps and passes them on. It holds a key
+//! that opens one only for its own devices: the history device, when the
+//! operator turned it on, and the webhook device, for channels with a webhook.
 use crate::{
     admin::{Actor, Applied, Request, audit, failed},
     device::Refused,
@@ -25,6 +26,8 @@ pub(super) struct Need {
     pub device: String,
     /// The holder's device and the epochs it holds.
     pub tells: Vec<(String, Vec<u64>)>,
+    /// Asked even if the same device was asked for a moment ago.
+    pub fresh: bool,
 }
 
 pub(super) fn handles(op: &str) -> bool {
@@ -208,40 +211,59 @@ fn visible(tx: &Transaction<'_>, user: i64, id: &Value) -> Result<String, Refuse
     }
 }
 
-/// The history device's id and public bundle, while the operator has it on.
-pub(super) fn history(
+/// Where the server's own devices are kept, in `settings`.
+pub(super) const HISTORY: &str = "secret.historyDevice";
+pub(super) const WEBHOOK: &str = "secret.webhookDevice";
+
+fn stored(tx: &Transaction<'_>, which: &str) -> rusqlite::Result<Option<String>> {
+    tx.prepare_cached("SELECT value FROM settings WHERE key=?1")?
+        .query_row([which], |r| r.get(0))
+        .optional()
+}
+
+/// One of the server's own devices, by id and public bundle, if there is one.
+pub(super) fn own(
     tx: &Transaction<'_>,
+    which: &str,
 ) -> Result<Option<(String, Value)>, Box<dyn std::error::Error>> {
-    let stored: Option<String> = tx
-        .query_row(
-            "SELECT value FROM settings WHERE key='secret.historyDevice'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(stored) = stored else {
+    let Some(stored) = stored(tx, which)? else {
         return Ok(None);
     };
     let mut keys: Value = serde_json::from_str(&stored)?;
     let bundle = keys["bundle"].take();
     let id = bundle["deviceId"]
         .as_str()
-        .ok_or("history device without an id")?
+        .ok_or("a server device without an id")?
         .to_owned();
     Ok(Some((id, bundle)))
 }
 
-/// The history device's keys, while the operator has it on.
-fn history_keys(tx: &Transaction<'_>) -> Result<Option<crate::history::Keys>, Refused> {
-    let stored: Option<String> = tx
-        .query_row(
-            "SELECT value FROM settings WHERE key='secret.historyDevice'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(failed)?;
-    let Some(stored) = stored else {
+/// The history device's id and public bundle, while the operator has it on.
+pub(super) fn history(
+    tx: &Transaction<'_>,
+) -> Result<Option<(String, Value)>, Box<dyn std::error::Error>> {
+    own(tx, HISTORY)
+}
+
+/// Whether `device` is one of the server's own, whose id nobody else may use.
+pub(super) fn is_own(
+    tx: &Transaction<'_>,
+    device: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    for which in [HISTORY, WEBHOOK] {
+        if own(tx, which)?.is_some_and(|(id, _)| id == device) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The keys of one of the server's own devices, if there is one.
+pub(super) fn own_keys(
+    tx: &Transaction<'_>,
+    which: &str,
+) -> Result<Option<crate::history::Keys>, Refused> {
+    let Some(stored) = stored(tx, which).map_err(failed)? else {
         return Ok(None);
     };
     match crate::history::Keys::parse(&stored) {
@@ -249,7 +271,7 @@ fn history_keys(tx: &Transaction<'_>) -> Result<Option<crate::history::Keys>, Re
         Err(problem) => {
             crate::log::warn(
                 "e2ee",
-                format!("The history device's keys cannot be read: {problem}"),
+                format!("The keys in {which} cannot be read: {problem}"),
             );
             Ok(None)
         }
@@ -269,7 +291,7 @@ fn share_from_history(
     if lacking.is_empty() {
         return Ok(shared);
     }
-    let Some(keys) = history_keys(tx)? else {
+    let Some(keys) = own_keys(tx, HISTORY)? else {
         return Ok(shared);
     };
     let recipient: Option<String> = tx
@@ -430,7 +452,8 @@ fn devices(tx: &Transaction<'_>) -> Result<Vec<(String, i64)>, Refused> {
 }
 
 /// Devices a channel's text epoch may be wrapped for: those of everyone not
-/// banned who can view it, and the history device.
+/// banned who can view it, the history device, and the webhook device where a
+/// webhook posts.
 fn eligible(
     tx: &Transaction<'_>,
     viewers: &mut Viewers,
@@ -443,6 +466,9 @@ fn eligible(
         }
     }
     found.extend(history(tx).map_err(failed)?.map(|(id, _)| id));
+    if crate::webhook_device::posts_in(tx, channel)? {
+        found.extend(own(tx, WEBHOOK).map_err(failed)?.map(|(id, _)| id));
+    }
     Ok(found)
 }
 
@@ -462,7 +488,7 @@ fn withheld(tx: &Transaction<'_>, users: &[u64]) -> Result<HashSet<String>, Refu
     Ok(found)
 }
 
-fn latest(tx: &Transaction<'_>, channel: &str) -> Result<u64, Refused> {
+pub(super) fn latest(tx: &Transaction<'_>, channel: &str) -> Result<u64, Refused> {
     tx.query_row(
         "SELECT COALESCE(MAX(epoch),0) FROM text_epochs WHERE channel_id=?1",
         [channel],
@@ -485,7 +511,7 @@ fn missing(tx: &Transaction<'_>, channel: &str, device: &str) -> Result<Vec<u64>
 
 /// Connected holders of the epochs `device` lacks, who can still see the
 /// channel; `except` is the device asking.
-fn ask(
+pub(super) fn ask(
     tx: &Transaction<'_>,
     viewers: &mut Viewers,
     request: &Request,
@@ -523,6 +549,7 @@ fn ask(
         channel: channel.to_owned(),
         device: device.to_owned(),
         tells,
+        fresh: false,
     }))
 }
 
@@ -565,6 +592,8 @@ pub(super) struct Rekey {
     pub devices: Vec<String>,
     /// Connected people who can see the channel.
     pub viewers: HashSet<u64>,
+    /// Whether the webhook device is one of `devices`.
+    pub webhook: bool,
 }
 
 pub(super) struct Rekeys {
@@ -617,6 +646,7 @@ pub(super) fn rekeys(
                 exists,
                 devices,
                 viewers: seeing,
+                webhook: crate::webhook_device::posts_in(tx, channel)?,
             },
         );
     }
@@ -667,6 +697,14 @@ pub(super) fn apply(
                     "",
                 )?);
             }
+            // So does the webhook device, where one posts, but only the latest.
+            out.needs.extend(crate::webhook_device::need(
+                tx,
+                &mut viewers,
+                request,
+                &channel,
+                false,
+            )?);
             let rows = tx
                 .prepare_cached("SELECT epoch,sender,created_at,pairs,sig,wrap FROM epoch_wraps WHERE channel_id=?1 AND device_id=?2 ORDER BY epoch")
                 .and_then(|mut s| {
@@ -747,9 +785,14 @@ pub(super) fn apply(
                 // wraps are left out until they reconnect.
                 let held = withheld(tx, &request.kicked)?;
                 let pairs = json!(commit.pairs).to_string();
+                let webhook = own(tx, WEBHOOK).map_err(failed)?.map(|(id, _)| id);
                 for wrap in &commit.wraps {
                     let device = wrap["device"].as_str().unwrap_or("");
                     if held.contains(device) {
+                        continue;
+                    }
+                    let ours = webhook.as_deref() == Some(device);
+                    if ours && !crate::webhook_device::takes(tx, &commit, wrap)? {
                         continue;
                     }
                     let added = tx
@@ -761,14 +804,27 @@ pub(super) fn apply(
                         )
                         .map_err(failed)?;
                     if added > 0 {
+                        stored.push(device.to_owned());
+                    }
+                    if added > 0 && !ours {
                         let mut delivered = header.clone();
                         delivered["wraps"] = json!([wrap]);
                         out.deliveries.push((
                             device.to_owned(),
                             json!({"event":"e2ee.commit","commit":delivered}),
                         ));
-                        stored.push(device.to_owned());
                     }
+                }
+                // Made by an app that left the webhook device out: ask at once
+                // for what it lacks, or posts would stay on the older key.
+                if create {
+                    out.needs.extend(crate::webhook_device::need(
+                        tx,
+                        &mut viewers,
+                        request,
+                        &channel,
+                        true,
+                    )?);
                 }
             }
             out.reply.insert("created".into(), create.into());

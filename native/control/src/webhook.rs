@@ -1,6 +1,6 @@
 //! Webhooks (feature `webhook`): names a program outside can post under, each
 //! in one channel, with a token that is told once and kept only as a hash.
-//! This is their upkeep, not posting. A webhook has a row in `members` under
+//! This is their upkeep; webhook_device.rs posts. A webhook has a row in `members` under
 //! its own id, because a message's author is a member. That row stays when the
 //! webhook is deleted, so its messages keep their author.
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 use aws_lc_rs::digest::{SHA256, digest};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// The longest name, in UTF-16 units.
 const LONGEST: usize = 80;
@@ -42,13 +43,6 @@ fn new_token() -> Result<(String, String), Refused> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     Ok((token, hash))
-}
-
-/// Whether a post to a webhook in this channel can be sealed now.
-// Slice 2 (the webhook device) answers this: does the server hold a text key
-// for the channel? Until it does, no webhook is ready.
-fn ready(_tx: &Transaction<'_>, _channel: &str) -> Result<bool, Refused> {
-    Ok(false)
 }
 
 /// Which channels the person asking can see: all of them for the panel.
@@ -182,9 +176,19 @@ fn list(tx: &Transaction<'_>, sight: &mut Sight, only: Option<i64>) -> Result<Ve
         })
         .map_err(failed)?;
     let mut webhooks = Vec::new();
+    // Whether a post in each channel can be sealed now.
+    let device = crate::webhook_device::keys(tx)?;
+    let mut ready: HashMap<String, bool> = HashMap::new();
     for (channel, mut webhook) in found {
         if sight.sees(&channel) {
-            webhook["ready"] = ready(tx, &channel)?.into();
+            if !ready.contains_key(&channel) {
+                let key = match &device {
+                    Some(device) => crate::webhook_device::newest(tx, device, &channel)?,
+                    None => None,
+                };
+                ready.insert(channel.clone(), key.is_some());
+            }
+            webhook["ready"] = ready[&channel].into();
             webhooks.push(webhook);
         }
     }
@@ -261,6 +265,7 @@ fn create(
     .map_err(failed)?;
     // The token itself stays out of the audit log: whoever holds it can post.
     audit(tx, actor, "webhook.create", &format!("{name} in {place}"))?;
+    crate::webhook_device::arrived(tx, request, &channel, out)?;
     out.reply.insert("token".into(), token.into());
     answer(tx, sight, id, out)
 }
@@ -269,10 +274,11 @@ fn create(
 fn update(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
-    record: &Value,
+    request: &Request,
     sight: &mut Sight,
     out: &mut Applied,
 ) -> Result<(), Refused> {
+    let record = &request.record;
     let webhook = named(tx, sight, &record["webhookId"])?;
     let name = (record.get("name"))
         .map(|name| name_text(name, LONGEST, "A webhook's name"))
@@ -299,6 +305,8 @@ fn update(
             params![channel, webhook.id],
         )
         .map_err(failed)?;
+        crate::webhook_device::departed(tx, &webhook.channel, out)?;
+        crate::webhook_device::arrived(tx, request, &channel, out)?;
         changed.push(format!("moved to {place}"));
     }
     if !changed.is_empty() {
@@ -319,7 +327,7 @@ pub(super) fn apply(
     let mut sight = Sight::of(tx, request)?;
     match record["op"].as_str() {
         Some("webhook.create") => create(tx, actor, request, &mut sight, out),
-        Some("webhook.update") => update(tx, actor, record, &mut sight, out),
+        Some("webhook.update") => update(tx, actor, request, &mut sight, out),
         Some("webhook.delete") => {
             let webhook = named(tx, &mut sight, &record["webhookId"])?;
             tx.execute(
@@ -327,6 +335,7 @@ pub(super) fn apply(
                 params![now(), webhook.id],
             )
             .map_err(failed)?;
+            crate::webhook_device::departed(tx, &webhook.channel, out)?;
             let detail = format!("{} in {}", webhook.name, webhook.place);
             audit(tx, actor, "webhook.delete", &detail)
         }
@@ -353,7 +362,8 @@ pub(super) fn apply(
     }
 }
 
-/// A channel is being deleted, and its webhooks with it.
+/// A channel is being deleted, and its webhooks with it. Its text epochs, and
+/// every wrap of them, went with the channel, so there is nothing to rekey.
 pub(super) fn channel_deleted(tx: &Transaction<'_>, channel: &str) -> Result<(), Refused> {
     tx.execute(
         "UPDATE webhooks SET deleted_at=?1,token_hash='' WHERE channel_id=?2 AND deleted_at IS NULL",
@@ -369,7 +379,6 @@ mod tests {
     use crate::admin::tests::{Done, ask, audited, server};
     use crate::messages::State;
     use rusqlite::Connection;
-    use std::collections::HashMap;
 
     const FIRST: i64 = 1 << 52;
 

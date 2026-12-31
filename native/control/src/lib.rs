@@ -80,6 +80,7 @@ pub mod update;
 pub mod updater;
 pub mod upgrade;
 mod webhook;
+mod webhook_device;
 mod webhook_seal;
 mod whisper;
 pub mod windows;

@@ -303,6 +303,42 @@ pub(super) async fn serve(
     }
 }
 
+/// Webhook posts for tests, before there is a port that takes them: a debug
+/// build of the staged service started with `INVID_STAGED_POSTS` reads one
+/// from each line of standard input, `{ webhookId, body, name, embeds }`, and
+/// prints what became of it.
+async fn staged_posts(sessions: Arc<Sessions>) {
+    if !cfg!(debug_assertions) || std::env::var_os("INVID_STAGED_POSTS").is_none() {
+        return std::future::pending().await;
+    }
+    let (lines, mut posts) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            let _ = lines.send(serde_json::from_str(&line).unwrap_or_default());
+        }
+    });
+    while let Some(line) = posts.recv().await {
+        let text = |field: &str| line[field].as_str().map(str::to_owned);
+        let done = sessions
+            .webhook_post(crate::webhook_device::Post {
+                webhook: line["webhookId"].as_u64().unwrap_or(0),
+                body: text("body").unwrap_or_default(),
+                name: text("name"),
+                embeds: line["embeds"].as_array().cloned().unwrap_or_default(),
+                ..Default::default()
+            })
+            .await;
+        println!(
+            "{}",
+            match done {
+                Ok(message) => serde_json::json!({"message": message}),
+                Err(why) => serde_json::json!({"refused": format!("{why:?}")}),
+            }
+        );
+    }
+    std::future::pending().await
+}
+
 /// Validate all input before opening a socket. The printed address is for the
 /// local compatibility harness. Database operations never run on the listener.
 pub fn run(db: &Path, cert: &Path, key: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -376,6 +412,7 @@ pub fn run_with_keys(
                 _=sessions.presence()=>Err(io::Error::other("presence stopped")),
                 _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),
                 _=sessions.pulse()=>Err(io::Error::other("feedback stopped")),
+                _=staged_posts(sessions.clone())=>Err(io::Error::other("test posts stopped")),
                 _=pump=>Err(io::Error::other("session owner stopped")),
             }
         })?;

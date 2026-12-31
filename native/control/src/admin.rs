@@ -565,6 +565,16 @@ pub(super) fn apply(
         crate::messages::expire_polls(tx, &mut out)?;
         return Ok(out);
     }
+    // A post from outside, whose token was already checked, and the webhook
+    // device's missing keys.
+    if op == "webhook.post" {
+        crate::webhook_device::post(tx, record, &mut out)?;
+        return Ok(out);
+    }
+    if op == "webhook.keys" {
+        crate::webhook_device::keep(tx, request, &mut out)?;
+        return Ok(out);
+    }
     let id = i64::try_from(request.actor).map_err(failed)?;
     let actor = if request.panel {
         Actor {
@@ -747,6 +757,13 @@ pub(super) fn apply(
     }
     if crate::webhook::handles(op) {
         crate::webhook::apply(tx, &actor, request, &mut out)?;
+        // Who can see a channel is told that a webhook posts there, or no longer.
+        if crate::webhook::changes(op) {
+            for &user in &request.online {
+                let id = i64::try_from(user).map_err(failed)?;
+                out.states.insert(user, snapshot(tx, id).map_err(failed)?);
+            }
+        }
         return Ok(out);
     }
     if crate::messages::handles(op) {

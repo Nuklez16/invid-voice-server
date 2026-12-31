@@ -96,6 +96,13 @@ struct Entry {
     whispers: crate::whisper::Whispers,
 }
 
+impl Entry {
+    /// Whether its app wraps text keys for the webhook device.
+    fn knows_webhooks(&self) -> bool {
+        (self.caps.iter()).any(|cap| cap == crate::webhook_device::CAPABILITY)
+    }
+}
+
 /// What a device's app says it is (`client.info`), as `member.info` shows it.
 #[derive(Clone, Debug, PartialEq)]
 struct Client {
@@ -284,6 +291,8 @@ const WRONG_WINDOW: Duration = Duration::from_secs(60);
 /// How long a device has to answer a request for a text epoch, and how
 /// often holders are asked to share one.
 const TEXT_ASK: Duration = Duration::from_secs(30);
+/// The least time between looking for apps to give the webhook device its keys.
+const WEBHOOK_ASK: Duration = Duration::from_secs(3);
 
 /// Who is watching one person's screen share.
 struct Watch {
@@ -404,6 +413,8 @@ pub(super) struct Sessions {
     invalid: AtomicBool,
     /// Off while the operator has stopped voice from the panel.
     enabled: AtomicBool,
+    /// Set when an app that can give the webhook device its keys connected.
+    webhooks_owed: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
     voice: Mutex<Voice>,
     /// Bytes of uploads still arriving, which count against the storage limit.
@@ -510,6 +521,7 @@ impl Sessions {
             changed: Default::default(),
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            webhooks_owed: AtomicBool::new(false),
             security,
             relay,
         }
@@ -1701,6 +1713,28 @@ impl Sessions {
         }
     }
 
+    /// Posts what a program outside sent to a webhook, whose token the caller
+    /// has checked. Answers the message as `message` events carry it.
+    pub(super) async fn webhook_post(
+        &self,
+        post: crate::webhook_device::Post,
+    ) -> Result<Value, crate::webhook_device::Unposted> {
+        let record = post.record();
+        let done = match self.internal(None, record.clone()).await {
+            // Something else wrote to the database since it was last read.
+            // Nothing of the post was kept, so it can be made again.
+            Err(("unavailable", ..)) => {
+                self.resync().await;
+                self.internal(None, record).await
+            }
+            done => done,
+        };
+        match done {
+            Ok(mut reply) => Ok(reply.remove("message").unwrap_or_default()),
+            Err((code, message, _)) => Err(crate::webhook_device::Unposted::from((code, message))),
+        }
+    }
+
     pub(super) async fn internal(
         &self,
         session: Option<&str>,
@@ -1819,6 +1853,10 @@ impl Sessions {
             }
         }
         let online = Self::devices(&entries);
+        let knowing: HashSet<String> = (entries.values())
+            .filter(|e| e.member.is_some() && e.knows_webhooks())
+            .map(|e| e.device.clone())
+            .collect();
         let now = Instant::now();
         let mut ask = Vec::new();
         voice.rekeys.retain(|channel, pending| {
@@ -1834,10 +1872,14 @@ impl Sessions {
             if pending.asked.as_deref().is_some_and(seeing) {
                 return true;
             }
-            let candidates: Vec<&String> = (online.iter())
+            let mut candidates: Vec<&String> = (online.iter())
                 .filter(|(_, user)| found.viewers.contains(user))
                 .map(|(device, _)| device)
                 .collect();
+            if found.webhook {
+                // An older app leaves out a device it doesn't know.
+                candidates.sort_by_key(|device| !knowing.contains(*device));
+            }
             let fresh = candidates.iter().find(|id| !pending.tried.contains(**id));
             let chosen = match (fresh, candidates.first()) {
                 (Some(fresh), _) => Some((*fresh).clone()),
@@ -1991,6 +2033,7 @@ impl Sessions {
             *bans = Arc::new(next);
         }
         let mut out = Vec::new();
+        let mut asks = Vec::new();
         let mut left = Vec::new();
         {
             let mut voice = self.voice.lock().expect("voice");
@@ -2007,7 +2050,7 @@ impl Sessions {
             for need in &change.needs {
                 let key = format!("{}\0{}", need.channel, need.device);
                 let recent = |at: &Instant| now.saturating_duration_since(*at) < TEXT_ASK;
-                if voice.needs.get(&key).is_some_and(recent) {
+                if !need.fresh && voice.needs.get(&key).is_some_and(recent) {
                     continue;
                 }
                 voice.needs.retain(|_, at| recent(at));
@@ -2016,7 +2059,7 @@ impl Sessions {
                     let found =
                         (entries.iter()).find(|(_, e)| e.device == *holder && e.member.is_some());
                     if let Some((id, _)) = found {
-                        out.push((
+                        asks.push((
                             id.clone(),
                             json!({"event":"e2ee.need","channelId":need.channel,
                             "device":need.device,"epochs":epochs}),
@@ -2134,7 +2177,8 @@ impl Sessions {
             let record = json!({"event":"typing","channelId":channel,"userId":typist});
             groups.push((others, record));
         }
-        for (session, record) in out {
+        // An app is told of a device before it is asked for that device's keys.
+        for (session, record) in out.into_iter().chain(asks) {
             self.tell(&session, record);
         }
         for (sessions, record) in groups {
@@ -2799,7 +2843,11 @@ impl Sessions {
             let entry = entries.get_mut(id).expect("current session");
             let red = caps.iter().any(|c| c == "voice.red");
             if entry.caps != caps {
+                let before = entry.knows_webhooks();
                 entry.caps = caps;
+                if !before && entry.knows_webhooks() {
+                    self.webhooks_owed.store(true, Ordering::Release);
+                }
                 self.changed.notify_one();
                 // Someone watching together may have taken back what it needs.
                 let mut voice = self.voice.lock().expect("voice");
@@ -2953,6 +3001,7 @@ impl Sessions {
         let mut polls_checked = Instant::now();
         let mut afk_checked = Instant::now();
         let mut statuses_checked = Instant::now();
+        let mut webhooks_checked = Instant::now();
         while !self.invalid.load(Ordering::Acquire) {
             tick.tick().await;
             if self.entries.lock().expect("sessions").is_empty() && !self.security.adopt {
@@ -2990,6 +3039,16 @@ impl Sessions {
             } else if polls_checked.elapsed() >= POLL_CHECK {
                 polls_checked = Instant::now();
                 let _ = self.internal(None, json!({"op":"poll.expire"})).await;
+            }
+            // The webhook device still lacks a key if nobody answered, or
+            // nobody who could was connected: now someone may be.
+            let since = webhooks_checked.elapsed();
+            if since >= TEXT_ASK
+                || (since >= WEBHOOK_ASK && self.webhooks_owed.load(Ordering::Acquire))
+            {
+                webhooks_checked = Instant::now();
+                self.webhooks_owed.store(false, Ordering::Release);
+                let _ = self.internal(None, json!({"op":"webhook.keys"})).await;
             }
             // A device asked for a text epoch that stayed silent is passed over.
             let due = {

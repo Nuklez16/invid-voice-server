@@ -168,6 +168,10 @@ impl Registration {
         {
             return Err("banned".into());
         }
+        // The server's own devices are in no list that this could replace.
+        if crate::keys::is_own(&tx, &self.device)? {
+            return Err("the server's own device".into());
+        }
         let existing = tx
             .prepare_cached("SELECT user_id,bundle FROM devices WHERE device_id=?1")?
             .query_row([&self.device], |row| {
@@ -312,6 +316,8 @@ pub(super) fn snapshot(
     let history = crate::keys::history(tx)?.map(|(_, bundle)| bundle);
     events.push(json!({"event":"history","history":history}));
     let mut seeing = crate::permissions::read_access(tx, user)?;
+    // The webhook device's, and in which of their channels it takes part.
+    events.push(crate::webhook_device::event(tx, &mut seeing)?);
     let visible = tx
         .prepare_cached("SELECT id FROM channels")?
         .query_map([], |row| row.get::<_, String>(0))?

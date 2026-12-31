@@ -220,6 +220,8 @@ struct Row {
     author: i64,
     username: String,
     avatar: Option<String>,
+    /// Posted by a webhook, not by a person.
+    webhook: bool,
     body: String,
     sealed: Option<String>,
     created_at: i64,
@@ -233,7 +235,7 @@ struct Row {
 
 const SELECT: &str =
     "SELECT g.id,g.channel_id,g.author_id,m.username,m.avatar,g.body,g.sealed,g.created_at,
-    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by
+    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind='webhook'
     FROM messages g JOIN members m ON m.id=g.author_id";
 
 fn rows(
@@ -259,6 +261,7 @@ fn rows(
                     mentions: r.get(11)?,
                     pinned_at: r.get(12)?,
                     pinned_by: r.get(13)?,
+                    webhook: r.get(14)?,
                 })
             })?
             .collect()
@@ -271,6 +274,15 @@ fn row(tx: &Transaction<'_>, id: &Value) -> Result<Option<Row>, Refused> {
         return Ok(None);
     };
     Ok(rows(tx, "WHERE g.id=?1", &[&id])?.into_iter().next())
+}
+
+/// `kind` is there only for a webhook, so people read as they always have.
+fn author(message: &Row) -> Value {
+    let mut author = json!({"id":message.author,"username":message.username});
+    if message.webhook {
+        author["kind"] = "webhook".into();
+    }
+    author
 }
 
 fn stored(text: Option<&str>) -> Result<Value, Refused> {
@@ -410,11 +422,13 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
                         let preview: String = text.chars().take(REPLY_PREVIEW).collect();
                         (preview, stored(original.sealed.as_deref())?, count)
                     };
-                    json!({"id":id,"author":{"id":original.author,"username":original.username},
+                    json!({"id":id,"author":author(&original),
                         "body":body,"sealed":sealed,"deleted":original.deleted,"attachments":count})
                 }
             },
         };
+        let mut author = author(&message);
+        author["avatar"] = message.avatar.into();
         let (body, sealed, mentions) = if message.deleted {
             (String::new(), Value::Null, Value::Null)
         } else {
@@ -428,7 +442,7 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
             .map(|(emoji, users)| json!({"emoji":emoji,"userIds":users}))
             .collect();
         let mut json = json!({"id":message.id,"channelId":message.channel,
-            "author":{"id":message.author,"username":message.username,"avatar":message.avatar},
+            "author":author,
             "body":body,"sealed":sealed,"createdAt":message.created_at,"editedAt":message.edited_at,
             "deleted":message.deleted,"attachments":attachments,"replyTo":reply,"reactions":reactions,
             "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary});
