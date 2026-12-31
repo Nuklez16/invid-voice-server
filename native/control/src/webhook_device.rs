@@ -330,8 +330,30 @@ fn written(tx: &Transaction<'_>, channel: &str, epoch: u64) -> Result<Vec<(i64, 
         .collect()
 }
 
+/// What a person's message is bound to, by the version it was sealed in, as
+/// apps do (docs/e2ee.md, "Messages", and docs/native-communications.md, "Text
+/// and history"). None for a version this server doesn't know.
+fn bound(sealed: &Value, channel: &str, epoch: u64, author: i64) -> Option<Vec<u8>> {
+    let field = |name: &str| sealed[name].as_str();
+    let device = field("device")?;
+    match &sealed["v"] {
+        Value::Null => {
+            let text = format!("invid-e2ee-msg-v1\0{channel}\0{epoch}\0{author}\0{device}");
+            Some(text.into_bytes())
+        }
+        v if *v == 2 => {
+            let (generation, mls) = (field("generation")?, field("mls")?);
+            let label = "invid-archive-v2";
+            let all = json!([label, channel, epoch, author, device, generation, mls]);
+            Some(all.to_string().into_bytes())
+        }
+        _ => None,
+    }
+}
+
 /// Tries a secret from `giver` on what others wrote. Their own messages prove
-/// nothing: they could be sealed with the same made-up secret.
+/// nothing: they could be sealed with the same made-up secret. Nor does one
+/// that this server can't tell how to open.
 fn judge(
     written: &[(i64, Value)],
     channel: &str,
@@ -344,6 +366,9 @@ fn judge(
         if Some(*author) == giver {
             continue;
         }
+        let Some(aad) = bound(sealed, channel, epoch, *author) else {
+            continue;
+        };
         let place = Place {
             channel,
             epoch,
@@ -351,10 +376,8 @@ fn judge(
         };
         let bytes = |field: &str| B64.decode(sealed[field].as_str()?).ok();
         let opens = || {
-            let device = sealed["device"].as_str()?;
-            let aad = format!("invid-e2ee-msg-v1\0{channel}\0{epoch}\0{author}\0{device}");
             let iv = bytes("iv")?.try_into().ok()?;
-            open(&text_key(&place, secret), iv, aad.as_bytes(), &bytes("ct")?).ok()
+            open(&text_key(&place, secret), iv, &aad, &bytes("ct")?).ok()
         };
         if opens().is_some() {
             return Verdict::Right;
@@ -910,20 +933,98 @@ mod tests {
         .unwrap();
     }
 
+    /// Sealed as apps do it now (`Sealed::seal` in the desktop's e2ee.rs).
+    /// Written out here, so that it is not what is tested that says how.
     fn by_person(author: &Keys, channel: &str, epoch: u64, secret: &[u8; 32]) -> Value {
         let user = author.bundle["userId"].as_i64().unwrap();
+        let (device, mls) = (&author.device, B64.encode([1; 32]));
+        let aad = format!(
+            r#"["invid-archive-v2","{channel}",{epoch},{user},"{device}","{GENERATION}","{mls}"]"#
+        );
+        let ct = by(user, channel, epoch, secret, aad.as_bytes());
+        json!({"v":2,"epoch":epoch,"device":device,"iv":B64.encode([3; 12]),
+            "ct":ct,"generation":GENERATION,"mls":mls})
+    }
+
+    /// Sealed as apps before protocol 2 did, which history still has.
+    fn by_person_before(author: &Keys, channel: &str, epoch: u64, secret: &[u8; 32]) -> Value {
+        let user = author.bundle["userId"].as_i64().unwrap();
+        let device = &author.device;
+        let aad = format!("invid-e2ee-msg-v1\0{channel}\0{epoch}\0{user}\0{device}");
+        let ct = by(user, channel, epoch, secret, aad.as_bytes());
+        json!({"epoch":epoch,"device":device,"iv":B64.encode([3; 12]),"ct":ct})
+    }
+
+    fn by(author: i64, channel: &str, epoch: u64, secret: &[u8; 32], aad: &[u8]) -> String {
         let place = Place {
             channel,
             epoch,
-            author: user,
+            author,
         };
-        let aad = format!(
-            "invid-e2ee-msg-v1\0{channel}\0{epoch}\0{user}\0{}",
-            author.device
-        );
-        let ct = seal(&text_key(&place, secret), [3; 12], aad.as_bytes(), b"hello").unwrap();
-        json!({"v":2,"epoch":epoch,"device":author.device,"iv":B64.encode([3; 12]),
-            "ct":B64.encode(ct),"generation":GENERATION,"mls":B64.encode([1; 32])})
+        B64.encode(seal(&text_key(&place, secret), [3; 12], aad, b"hello").unwrap())
+    }
+
+    #[test]
+    fn a_key_is_judged_by_each_message_as_its_version_was_sealed() {
+        let (dir, db) = server();
+        let (ana, ben, cy) = (device(&db, 1), device(&db, 2), device(&db, 3));
+        let now = |who: &Keys, secret| by_person(who, "c", 4, secret);
+        let before = |who: &Keys, secret| by_person_before(who, "c", 4, secret);
+        let judged = |written: &[(i64, Value)]| judge(written, "c", 4, &SECRET, Some(1));
+        let mut newer = now(&ben, &SECRET);
+        newer["v"] = 9.into();
+        // The same record by another version's rules opens nothing.
+        let mut taken = now(&ben, &SECRET);
+        taken["generation"] = "another".into();
+        for (written, wanted) in [
+            (vec![], Verdict::Unknown),
+            (vec![(1, now(&ana, &SECRET))], Verdict::Unknown),
+            (
+                vec![(1, now(&ana, &SECRET)), (2, now(&ben, &SECRET))],
+                Verdict::Right,
+            ),
+            (vec![(2, before(&ben, &SECRET))], Verdict::Right),
+            (
+                vec![(3, now(&cy, &WRONG)), (2, before(&ben, &SECRET))],
+                Verdict::Right,
+            ),
+            (
+                vec![(3, before(&cy, &WRONG)), (2, now(&ben, &SECRET))],
+                Verdict::Right,
+            ),
+            (
+                vec![(2, now(&ben, &WRONG)), (3, before(&cy, &WRONG))],
+                Verdict::Wrong,
+            ),
+            (vec![(2, taken)], Verdict::Wrong),
+            // One from a later app says nothing either way.
+            (vec![(2, newer.clone())], Verdict::Unknown),
+            (vec![(2, newer), (3, now(&cy, &WRONG))], Verdict::Wrong),
+        ] {
+            assert!(judged(&written) == wanted, "{written:?}");
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_webhook_is_ready_in_a_channel_where_two_people_have_talked() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let (ana, ben) = (device(&db, 1), device(&db, 2));
+        let on = [(&ana, 1), (&ben, 2)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        writes(&db, &ana, &lobby, 1, &SECRET);
+        writes(&db, &ben, &lobby, 1, &SECRET);
+        act(&mut db, 1, &on, gives(&ana, &hook.bundle, &lobby, 1, false)).unwrap();
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        // Nor is it dropped when the keys are looked through again.
+        writes(&db, &ben, &lobby, 1, &SECRET);
+        act(&mut db, 0, &on, json!({"op":"webhook.keys"})).unwrap();
+        assert_eq!(holds(&mut db, &lobby), Some((1, SECRET)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn holds(db: &mut Connection, channel: &str) -> Option<(u64, [u8; 32])> {
