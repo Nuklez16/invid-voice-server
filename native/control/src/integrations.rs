@@ -289,6 +289,7 @@ fn unposted(why: Unposted) -> Reply {
             50035,
             "That message is too long: with its embeds it must fit in 12 KB.",
         ),
+        Unposted::WrongToken => wrong_token(),
         Unposted::Gone => refuse(Is::NOT_FOUND, 10015, "Unknown Webhook"),
         Unposted::Invalid(message) => refuse(Is::BAD_REQUEST, 50035, &message),
         Unposted::Unavailable(message) => later(refuse(Is::SERVICE_UNAVAILABLE, 0, &message), 5),
@@ -431,20 +432,29 @@ impl Desk {
             let message = "This server is stopped.";
             return later(refuse(StatusCode::SERVICE_UNAVAILABLE, 0, message), 30);
         }
-        if let Err(refused) = self.admit(id, token, peer).await {
-            return refused;
-        }
+        let hash = match self.admit(id, token, peer).await {
+            Ok(hash) => hash,
+            Err(refused) => return refused,
+        };
         let pace = (self.buckets.lock().expect("buckets")).take(id, Instant::now());
         let mut reply = match pace.fits {
-            true => self.take(id, parts, body).await,
+            true => self.take((id, hash), parts, body).await,
             false => limited(pace.seconds()),
         };
+        if reply.status() == StatusCode::UNAUTHORIZED {
+            // Replaced after it was checked: as if it had been wrong at once.
+            if let Ok(mut attempt) = Attempt::begin(&self.failures, peer) {
+                attempt.failed = true;
+            }
+            return reply;
+        }
         pace.note(&mut reply);
         reply
     }
 
-    /// Checks the token. Wrong ones count against the address they come from.
-    async fn admit(&self, id: u64, token: &str, peer: IpAddr) -> Result<(), Reply> {
+    /// Checks the token, and answers its hash for the post to come with. Wrong
+    /// ones count against the address they come from.
+    async fn admit(&self, id: u64, token: &str, peer: IpAddr) -> Result<String, Reply> {
         let mut attempt = Attempt::begin(&self.failures, peer).map_err(|why| match why {
             Error::SlowDown => {
                 let wait = (self.failures.lock().expect("limits")).wait(peer, Instant::now());
@@ -463,14 +473,14 @@ impl Desk {
         };
         attempt.failed = known == Ok(false);
         match known {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(hash),
             Ok(false) => Err(wrong_token()),
             Err(why) => Err(unposted(why)),
         }
     }
 
     /// Reads a post whose token was right, and makes it.
-    async fn take(&self, webhook: u64, parts: &Parts, body: &mut Incoming) -> Reply {
+    async fn take(&self, webhook: (u64, String), parts: &Parts, body: &mut Incoming) -> Reply {
         match kind(&parts.headers).as_str() {
             "application/json" => {}
             "multipart/form-data" => {
@@ -507,13 +517,18 @@ impl Desk {
 
     /// Makes the post. Once begun it runs to its end even if the program hangs
     /// up, or a message already stored would never be sent to anyone.
-    async fn post(&self, webhook: u64, mut payload: Payload) -> Result<Value, Unposted> {
+    async fn post(
+        &self,
+        (webhook, hash): (u64, String),
+        mut payload: Payload,
+    ) -> Result<Value, Unposted> {
         let (sessions, working) = (self.sessions.clone(), self.working.clone());
         let work = async move {
             let (avatar, pictures) = pictures(&mut payload).await;
             let _turn = working.acquire_owned().await;
             let post = Post {
                 webhook,
+                hash,
                 body: payload.body,
                 name: payload.name,
                 avatar,

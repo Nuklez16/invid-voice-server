@@ -567,7 +567,8 @@ pub(super) fn apply(
         crate::messages::expire_polls(tx, &mut out)?;
         return Ok(out);
     }
-    // A token someone outside posts with, then the post itself, and the
+    // A token someone outside posts with, then the post itself, which has it
+    // checked again as it is stored, and the
     // webhook device's missing keys.
     if op == "webhook.check" {
         let known = crate::webhook::check(tx, record)?;

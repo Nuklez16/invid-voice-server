@@ -215,8 +215,10 @@ pub(super) fn newest(
 /// What a program outside posted, already checked by whoever took it in.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Post {
-    /// The webhook's id. Its token must have been checked.
+    /// The webhook's id.
     pub webhook: u64,
+    /// The hash of the token it came with, compared again as it is stored.
+    pub hash: String,
     pub body: String,
     /// The name this one message goes under (Discord's `username`).
     pub name: Option<String>,
@@ -231,7 +233,7 @@ pub(super) struct Post {
 
 impl Post {
     pub fn record(self) -> Value {
-        json!({"op":"webhook.post","webhookId":self.webhook,"body":self.body,"name":self.name,
+        json!({"op":"webhook.post","webhookId":self.webhook,"hash":self.hash,"body":self.body,"name":self.name,
             "avatar":self.avatar,"embeds":self.embeds,"pictures":self.pictures})
     }
 }
@@ -245,6 +247,8 @@ pub(super) enum Unposted {
     TooLarge,
     /// The webhook was deleted.
     Gone,
+    /// The token is not the webhook's, or no longer.
+    WrongToken,
     /// The post is empty, or has something in it that can't be signed.
     Invalid(String),
     /// The server is busy or could not save it: try again.
@@ -257,6 +261,7 @@ impl From<Refused> for Unposted {
             "no_key" => Self::NoKey,
             "too_large" => Self::TooLarge,
             "not_found" => Self::Gone,
+            "wrong_token" => Self::WrongToken,
             "invalid" => Self::Invalid(message),
             _ => Self::Unavailable(message),
         }
@@ -270,16 +275,20 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
     let id = (record["webhookId"].as_u64())
         .and_then(|id| i64::try_from(id).ok())
         .ok_or_else(gone)?;
-    let channel: String = tx
+    let (channel, kept): (String, String) = tx
         .query_row(
-            "SELECT w.channel_id FROM webhooks w JOIN channels c ON c.id=w.channel_id
+            "SELECT w.channel_id,w.token_hash FROM webhooks w JOIN channels c ON c.id=w.channel_id
             WHERE w.id=?1 AND w.deleted_at IS NULL",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(failed)?
         .ok_or_else(gone)?;
+    // Again, and with what is stored here: it may have been replaced since.
+    if !crate::webhook::matches(Some(&kept), &record["hash"]) {
+        return Err(("wrong_token", "That token is not the webhook's.".into()));
+    }
     let body = record["body"].as_str().unwrap_or("");
     let list = |field: &str| record[field].as_array().map_or(&[][..], Vec::as_slice);
     if body.is_empty() && list("embeds").is_empty() {
@@ -349,8 +358,14 @@ mod tests {
         db: &mut Connection,
         actor: u64,
         devices: &[(&Keys, u64)],
-        record: Value,
+        mut record: Value,
     ) -> Result<Applied, Refused> {
+        // A post with no hash comes with the right one.
+        if record["op"] == "webhook.post" && record["hash"].as_str().unwrap_or("").is_empty() {
+            let hash = "SELECT token_hash FROM webhooks WHERE id=?1";
+            let hash = db.query_row(hash, [record["webhookId"].as_i64()], |r| r.get(0));
+            record["hash"] = hash.unwrap_or_else(|_| "0".repeat(64)).into();
+        }
         let device = devices.iter().find(|(_, user)| *user == actor);
         let request = Request {
             actor,
@@ -543,6 +558,24 @@ mod tests {
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        // A token replaced after it was checked is no longer good.
+        let mut checked = says("late");
+        let hash: String = db
+            .query_row("SELECT token_hash FROM webhooks", [], |r| r.get(0))
+            .unwrap();
+        checked["hash"] = hash.into();
+        let known = json!({"op":"webhook.check","webhookId":HOOK,"hash":checked["hash"]});
+        assert_eq!(act(&mut db, 0, &on, known).unwrap().reply["known"], true);
+        let renew = json!({"op":"webhook.token","webhookId":HOOK});
+        act(&mut db, 1, &on, renew).unwrap();
+        assert_eq!(
+            act(&mut db, 0, &on, checked).err().map(Unposted::from),
+            Some(Unposted::WrongToken)
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)),
+            Ok(1)
+        );
         // A token's hash left in place would still be no way in once deleted.
         db.execute("UPDATE webhooks SET deleted_at=1", []).unwrap();
         assert_eq!(

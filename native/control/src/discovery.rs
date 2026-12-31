@@ -336,7 +336,7 @@ pub(super) async fn serve(
 
 /// Webhook posts for tests of what comes after the integrations port, which
 /// the staged service doesn't have: a debug build of it started with `INVID_STAGED_POSTS` reads one
-/// from each line of standard input, `{ webhookId, body, name, embeds }`, and
+/// from each line of standard input, `{ webhookId, token, body, name, embeds }`, and
 /// prints what became of it.
 async fn staged_posts(sessions: Arc<Sessions>) {
     if !cfg!(debug_assertions) || std::env::var_os("INVID_STAGED_POSTS").is_none() {
@@ -353,6 +353,7 @@ async fn staged_posts(sessions: Arc<Sessions>) {
         let done = sessions
             .webhook_post(crate::webhook_device::Post {
                 webhook: line["webhookId"].as_u64().unwrap_or(0),
+                hash: crate::webhook::hashed(line["token"].as_str().unwrap_or("")),
                 body: text("body").unwrap_or_default(),
                 name: text("name"),
                 embeds: line["embeds"].as_array().cloned().unwrap_or_default(),

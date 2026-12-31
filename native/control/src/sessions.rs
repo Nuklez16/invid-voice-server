@@ -1728,8 +1728,8 @@ impl Sessions {
         Ok(self.outside(record).await?["known"] == true)
     }
 
-    /// Posts what a program outside sent to a webhook, whose token the caller
-    /// has checked. Answers the message as `message` events carry it.
+    /// Posts what a program outside sent to a webhook, if the hash that comes
+    /// with it is still that of the webhook's token. Answers the message as `message` events carry it.
     pub(super) async fn webhook_post(
         &self,
         post: crate::webhook_device::Post,

@@ -50,8 +50,10 @@ try {
     return result.value;
   };
   const port = Number((await line()).split(":")[1]);
+  /** Each webhook's token, as the reply that made it told it. */
+  const tokens = new Map();
   const post = async record => {
-    child.stdin.write(JSON.stringify(record) + "\n");
+    child.stdin.write(JSON.stringify({ token: tokens.get(record.webhookId), ...record }) + "\n");
     // Its log comes the same way.
     for (;;) {
       const text = await line();
@@ -121,6 +123,7 @@ try {
   const good = async (client, record) => {
     const { re, ok, ...reply } = await client.ask(record);
     assert.equal(ok, true, JSON.stringify([record, reply]));
+    if (reply.token) tokens.set(reply.webhook.id, reply.token);
     return reply;
   };
   const refused = async (client, record, error) => {
@@ -190,6 +193,11 @@ try {
     assert.deepEqual([opened.v, opened.body, opened.webhook, opened.embeds, opened.pictures, opened.sentAt], [3, "Deployed \u{1f680}", { name: "CI", avatar: null }, embeds, [], message.createdAt]);
   }
   await cy.next(r => r.event === "message");
+  // With another's token, or one that was replaced, nothing is posted.
+  assert.deepEqual(await post({ webhookId: webhook.id, token: tokens.get(later.id), body: "x" }), { refused: "WrongToken" });
+  const token = tokens.get(webhook.id);
+  await good(ana, { op: "webhook.token", webhookId: webhook.id });
+  assert.deepEqual(await post({ webhookId: webhook.id, token, body: "x" }), { refused: "WrongToken" });
   const page = await good(ben, { op: "text.history", channelId: news });
   assert.equal(page.messages[0].opened.body, "Deployed \u{1f680}");
   assert.equal((await good(ana, { op: "webhook.list" })).webhooks[0].lastUsed, message.createdAt);
