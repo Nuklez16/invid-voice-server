@@ -1,0 +1,30 @@
+{
+  "members": [
+    ["id","INTEGER",0,1],
+    ["username","TEXT",1,0],
+    ["avatar","TEXT",0,0],
+    ["first_seen","INTEGER",1,0],
+    ["last_seen","INTEGER",1,0],
+    ["server_muted","INTEGER",1,0],
+    ["timeout_until","INTEGER",0,0],
+    ["left_at","INTEGER",0,0],
+    ["left_server_at","INTEGER",0,0],
+    ["kind","TEXT",1,0]
+  ],
+  "webhooks": [
+    ["id","INTEGER",0,1],
+    ["channel_id","TEXT",1,0],
+    ["name","TEXT",1,0],
+    ["avatar","TEXT",0,0],
+    ["token_hash","TEXT",1,0],
+    ["creator","INTEGER",1,0],
+    ["created_at","INTEGER",1,0],
+    ["last_used","INTEGER",0,0],
+    ["deleted_at","INTEGER",0,0]
+  ],
+  "text_rekeys": [
+    ["channel_id","TEXT",1,1],
+    ["owed","INTEGER",1,0],
+    ["asked_at","INTEGER",1,0]
+  ]
+}

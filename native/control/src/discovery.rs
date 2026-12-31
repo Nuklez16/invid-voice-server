@@ -60,6 +60,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "server.icon",
     "server.update",
     "voice.device",
+    "webhook",
 ];
 
 #[derive(Serialize, Clone)]
@@ -89,7 +90,7 @@ pub(super) struct Info {
 
 // Use the same snapshot for integrity checks and settings. Do not fetch
 // the password hash into the HTTP process's response state.
-fn snapshot(
+pub(super) fn snapshot(
     path: &Path,
     keys: Option<Keys>,
 ) -> Result<(Info, Option<Security>), Box<dyn std::error::Error>> {
@@ -174,12 +175,43 @@ pub(super) fn acceptor(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
-    let mut provider = aws::default_provider();
-    provider.cipher_suites = vec![
+    let suites = vec![
         aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
         aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ];
-    provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
+    accepting(certs, key, suites, vec![aws::kx_group::X25519MLKEM768])
+}
+
+/// TLS 1.3 only too, for the integrations port: with the ordinary key
+/// exchanges as well, and the one cipher every TLS 1.3 client has, because
+/// programs that post to webhooks rarely know the hybrid one.
+pub(super) fn ordinary_acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let suites = vec![
+        aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let groups = vec![
+        aws::kx_group::X25519MLKEM768,
+        aws::kx_group::X25519,
+        aws::kx_group::SECP256R1,
+        aws::kx_group::SECP384R1,
+    ];
+    accepting(certs, key, suites, groups)
+}
+
+fn accepting(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    suites: Vec<rustls::SupportedCipherSuite>,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let mut provider = aws::default_provider();
+    provider.cipher_suites = suites;
+    provider.kx_groups = groups;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -302,6 +334,43 @@ pub(super) async fn serve(
     }
 }
 
+/// Webhook posts for tests of what comes after the integrations port, which
+/// the staged service doesn't have: a debug build of it started with `INVID_STAGED_POSTS` reads one
+/// from each line of standard input, `{ webhookId, token, body, name, embeds }`, and
+/// prints what became of it.
+async fn staged_posts(sessions: Arc<Sessions>) {
+    if !cfg!(debug_assertions) || std::env::var_os("INVID_STAGED_POSTS").is_none() {
+        return std::future::pending().await;
+    }
+    let (lines, mut posts) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            let _ = lines.send(serde_json::from_str(&line).unwrap_or_default());
+        }
+    });
+    while let Some(line) = posts.recv().await {
+        let text = |field: &str| line[field].as_str().map(str::to_owned);
+        let done = sessions
+            .webhook_post(crate::webhook_device::Post {
+                webhook: line["webhookId"].as_u64().unwrap_or(0),
+                hash: crate::webhook::hashed(line["token"].as_str().unwrap_or("")),
+                body: text("body").unwrap_or_default(),
+                name: text("name"),
+                embeds: line["embeds"].as_array().cloned().unwrap_or_default(),
+                ..Default::default()
+            })
+            .await;
+        println!(
+            "{}",
+            match done {
+                Ok(message) => serde_json::json!({"message": message}),
+                Err(why) => serde_json::json!({"refused": format!("{why:?}")}),
+            }
+        );
+    }
+    std::future::pending().await
+}
+
 /// Validate all input before opening a socket. The printed address is for the
 /// local compatibility harness. Database operations never run on the listener.
 pub fn run(db: &Path, cert: &Path, key: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -375,6 +444,7 @@ pub fn run_with_keys(
                 _=sessions.presence()=>Err(io::Error::other("presence stopped")),
                 _=sessions.monitor()=>Err(io::Error::other("policy monitor stopped")),
                 _=sessions.pulse()=>Err(io::Error::other("feedback stopped")),
+                _=staged_posts(sessions.clone())=>Err(io::Error::other("test posts stopped")),
                 _=pump=>Err(io::Error::other("session owner stopped")),
             }
         })?;

@@ -220,6 +220,8 @@ struct Row {
     author: i64,
     username: String,
     avatar: Option<String>,
+    /// Posted by a webhook, not by a person.
+    webhook: bool,
     body: String,
     sealed: Option<String>,
     created_at: i64,
@@ -233,7 +235,7 @@ struct Row {
 
 const SELECT: &str =
     "SELECT g.id,g.channel_id,g.author_id,m.username,m.avatar,g.body,g.sealed,g.created_at,
-    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by
+    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind='webhook'
     FROM messages g JOIN members m ON m.id=g.author_id";
 
 fn rows(
@@ -259,6 +261,7 @@ fn rows(
                     mentions: r.get(11)?,
                     pinned_at: r.get(12)?,
                     pinned_by: r.get(13)?,
+                    webhook: r.get(14)?,
                 })
             })?
             .collect()
@@ -271,6 +274,15 @@ fn row(tx: &Transaction<'_>, id: &Value) -> Result<Option<Row>, Refused> {
         return Ok(None);
     };
     Ok(rows(tx, "WHERE g.id=?1", &[&id])?.into_iter().next())
+}
+
+/// `kind` is there only for a webhook, so people read as they always have.
+fn author(message: &Row) -> Value {
+    let mut author = json!({"id":message.author,"username":message.username});
+    if message.webhook {
+        author["kind"] = "webhook".into();
+    }
+    author
 }
 
 fn stored(text: Option<&str>) -> Result<Value, Refused> {
@@ -410,11 +422,13 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
                         let preview: String = text.chars().take(REPLY_PREVIEW).collect();
                         (preview, stored(original.sealed.as_deref())?, count)
                     };
-                    json!({"id":id,"author":{"id":original.author,"username":original.username},
+                    json!({"id":id,"author":author(&original),
                         "body":body,"sealed":sealed,"deleted":original.deleted,"attachments":count})
                 }
             },
         };
+        let mut author = author(&message);
+        author["avatar"] = message.avatar.into();
         let (body, sealed, mentions) = if message.deleted {
             (String::new(), Value::Null, Value::Null)
         } else {
@@ -428,15 +442,21 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
             .map(|(emoji, users)| json!({"emoji":emoji,"userIds":users}))
             .collect();
         let mut json = json!({"id":message.id,"channelId":message.channel,
-            "author":{"id":message.author,"username":message.username,"avatar":message.avatar},
+            "author":author,
             "body":body,"sealed":sealed,"createdAt":message.created_at,"editedAt":message.edited_at,
             "deleted":message.deleted,"attachments":attachments,"replyTo":reply,"reactions":reactions,
             "mentions":mentions,"pinnedAt":message.pinned_at,"pinnedBy":message.pinned_by,"thread":summary});
         if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
             fields.insert("poll".into(), poll);
         }
+        // A webhook has no link previews, and people no fetched pictures.
+        let beside = if message.webhook {
+            "pictures"
+        } else {
+            "previews"
+        };
         if let (false, Some(fields)) = (previews.is_empty(), json.as_object_mut()) {
-            fields.insert("previews".into(), previews.into());
+            fields.insert(beside.into(), previews.into());
         }
         out.push(json);
     }
@@ -800,7 +820,7 @@ impl Work<'_, '_> {
         };
         let mut who: Vec<i64> = Vec::new();
         if mentions.everyone {
-            who.extend(list("SELECT id FROM members")?);
+            who.extend(list("SELECT id FROM members WHERE kind!='webhook'")?);
         }
         if mentions.here {
             who.extend(self.request.online.iter().map(|id| *id as i64));
@@ -815,7 +835,9 @@ impl Work<'_, '_> {
         }
         who.sort_unstable();
         who.dedup();
-        let known = list("SELECT id FROM members WHERE id NOT IN (SELECT member_id FROM bans)")?;
+        let known = list(
+            "SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans)",
+        )?;
         let mut viewers = Viewers::load(tx)?;
         for member in who {
             if member == self.me.id || !known.contains(&member) || !viewers.can(member, channel)? {
@@ -2785,6 +2807,71 @@ mod tests {
         ] {
             assert!(!standard_emoji(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_webhook_is_an_author_and_never_mentioned() {
+        let (dir, mut db, lobby) = server();
+        let id = 1i64 << 52;
+        db.execute(
+            "INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES (?1,'GitHub',0,0,'webhook')",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id,channel_id,author_id,body,created_at) VALUES (500,?1,?2,'',1)",
+            params![lobby, id],
+        )
+        .unwrap();
+        let mut state = State::default();
+        let history = json!({"op":"text.history","channelId":lobby});
+        let read = ask(&mut db, &mut state, 1, history).unwrap();
+        let author = &read.reply["messages"][0]["author"];
+        assert_eq!(
+            (&author["id"], &author["username"]),
+            (&json!(id), &json!("GitHub"))
+        );
+        // Named outright or with everyone, only people are told.
+        let tx = db.transaction().unwrap();
+        let request = Request {
+            actor: 1,
+            actor_name: "ana".into(),
+            panel: false,
+            record: json!({}),
+            online: vec![1, 2, 3],
+            device: "device1".into(),
+            devices: Vec::new(),
+            kicked: Vec::new(),
+            storage: false,
+            generations: HashMap::new(),
+        };
+        let mut out = Applied::default();
+        let mentions = parse_mentions(&json!({"everyone":true,"users":[2, id]}));
+        let mentions = mentions.unwrap_or_else(|_| panic!("mentions")).unwrap();
+        let mut work = Work {
+            tx: &tx,
+            state: &mut state,
+            request: &request,
+            out: &mut out,
+            me: Me {
+                id: 1,
+                name: "ana",
+                access: read_access(&tx, 1).unwrap(),
+            },
+            at: 1,
+        };
+        work.notify(500, &lobby, Some(&mentions)).unwrap();
+        let told: Vec<i64> = tx
+            .prepare("SELECT member_id FROM message_mentions ORDER BY member_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(told, [2, 3]);
+        drop(tx);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

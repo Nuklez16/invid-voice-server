@@ -598,6 +598,29 @@ export const SCHEMA = [
      asked_at INTEGER NOT NULL,
      PRIMARY KEY (token, site, address, fingerprint)
    ) STRICT;`,
+  // Webhooks (native server only). Each is also a member of kind `webhook`
+  // with the same id, from 2^52 up, which stays as the author of its messages
+  // once it is deleted. `kind` is `user`, `webhook` or `bot`. `text_rekeys`
+  // are channels owed a text epoch because of webhooks (`owed`), and when one
+  // was last asked for because the newest had grown old (`asked_at`).
+  `CREATE TABLE webhooks (
+     id INTEGER PRIMARY KEY REFERENCES members(id),
+     channel_id TEXT NOT NULL,
+     name TEXT NOT NULL,
+     avatar TEXT,
+     token_hash TEXT NOT NULL,
+     creator INTEGER NOT NULL,
+     created_at INTEGER NOT NULL,
+     last_used INTEGER,
+     deleted_at INTEGER
+   ) STRICT;
+   CREATE INDEX webhooks_channel ON webhooks (channel_id) WHERE deleted_at IS NULL;
+   ALTER TABLE members ADD COLUMN kind TEXT NOT NULL DEFAULT 'user';
+   CREATE TABLE text_rekeys (
+     channel_id TEXT NOT NULL PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+     owed INTEGER NOT NULL,
+     asked_at INTEGER NOT NULL
+   ) STRICT;`,
 ];
 
 /** How much of a replied-to message's text travels with the reply. */

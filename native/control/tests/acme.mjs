@@ -34,6 +34,7 @@ async function freePort() {
 }
 const checkPort = await freePort();
 const clientPort = await freePort();
+const hookPort = await freePort();
 
 // The authority: one root, and the least of RFC 8555 an order needs.
 const rootKeys = await webcrypto.subtle.generateKey(algorithm, true, ["sign", "verify"]);
@@ -157,19 +158,22 @@ async function stop() {
   if (child.exitCode === null) await once(child, "exit");
 }
 /** The certificate the service presents to a new connection. */
-const presented = (ca = root.toString("pem")) => new Promise((resolve, reject) => {
-  const socket = connect({ host: "127.0.0.1", port: clientPort, servername: "voice.test", ca, minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768",
+const presented = (ca = root.toString("pem"), port = clientPort, ecdhCurve = "X25519MLKEM768") => new Promise((resolve, reject) => {
+  const socket = connect({ host: "127.0.0.1", port, servername: "voice.test", ca, minVersion: "TLSv1.3", ecdhCurve,
     rejectUnauthorized: Boolean(ca) }, () => {
     const certificate = socket.getPeerX509Certificate();
     socket.destroy();
     resolve(certificate);
   }).on("error", reject);
 });
+/** The one it presents on the port webhooks are posted to, to an ordinary client. */
+const outside = () => presented(root.toString("pem"), hookPort, "X25519");
 const stored = () => new X509Certificate(readFileSync(join(data, "tls/voice.test.crt")));
 const forget = () => { for (const name of ["voice.test.crt", "voice.test.key"]) rmSync(join(data, "tls", name)); };
 
 try {
   cli("set", "clientPort", String(clientPort));
+  cli("set", "integrationsPort", String(hookPort));
   cli("set", "domain", "voice.test");
   cli("set", "acmeEmail", "ops@voice.test");
   cli("set", "tlsMode", "acme");
@@ -185,6 +189,7 @@ try {
   let serving = await presented();
   assert.equal(serving.subjectAltName, "DNS:voice.test");
   assert.equal(serving.fingerprint256, stored().fingerprint256);
+  assert.equal((await outside()).fingerprint256, serving.fingerprint256);
   assert.equal(statSync(join(data, "tls/voice.test.key")).mode & 0o777, 0o600);
   assert.equal(statSync(join(data, "tls/acme-account-p256.key")).mode & 0o777, 0o600);
   // The check is answered only while an order is open.
@@ -202,6 +207,7 @@ try {
   authority.plan = [30 * DAY + 4000, 90 * DAY];
   log = await start();
   const short = await presented();
+  assert.equal((await outside()).fingerprint256, short.fingerprint256);
   await logged(log, "Now serving the certificate that ends");
   assert.equal(authority.orders.length, 3);
   assert.equal(authority.accounts.size, 1);
@@ -209,6 +215,7 @@ try {
   assert.notEqual(serving.fingerprint256, short.fingerprint256);
   assert.equal(serving.fingerprint256, stored().fingerprint256);
   assert(serving.validToDate - Date.now() > 80 * DAY);
+  assert.equal((await outside()).fingerprint256, serving.fingerprint256);
   await stop();
 
   // A renewal that fails keeps the certificate that still works.
@@ -220,6 +227,7 @@ try {
   assert.match(failed, /ERROR \[tls\] CERTIFICATE RENEWAL FAILED: Let's Encrypt did not issue the certificate: .* Keeping the current certificate \(valid until \d{4}-.*Z\); trying again in an hour\.$/);
   assert.equal(authority.orders.at(-1).answered, true);
   assert.equal((await presented()).fingerprint256, kept.fingerprint256);
+  assert.equal((await outside()).fingerprint256, kept.fingerprint256);
   assert.equal(stored().fingerprint256, kept.fingerprint256);
   await stop();
 

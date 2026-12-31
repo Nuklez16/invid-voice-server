@@ -13,7 +13,7 @@ One program, `invid-voice`, with the relay built in. It serves the app on one TL
 
 Back up the entire data folder including voice.db, files, configuration and certificates. The folder also holds `invid-voice-keys.json`, the Invid.au sign-in keys last fetched, so people can still sign in after a restart while Invid.au can't be reached; the server writes it again by itself, so losing it does no harm. Server 0.5.0 speaks protocol 2 only and needs Invid Desktop 0.6.0 or later.
 
-Messages, attachments and channel files are encrypted end to end by the apps, so `voice.db` and `files/` hold ciphertext, public keys and wrapped keys, not anything readable (messages from before encryption excepted). The database runs with `secure_delete`, so deleted messages, keys and secrets are overwritten rather than left in free space in the file. The panel's setup code and the first privilege key are removed from it once setup is done (the key is shown on the Overview until it is used or the server restarts) or once any privilege key is redeemed. The panel password is an scrypt hash (N=2^17); older hashes keep working.
+Messages, attachments and channel files are encrypted end to end by the apps, so `voice.db` and `files/` hold ciphertext, public keys and wrapped keys, not anything readable (messages from before encryption excepted). There is one exception to know about: a channel that has a webhook. The server seals what webhooks post, so it holds that channel's text keys, in `voice.db`, from when it got its first webhook until its last is deleted or moved to another channel. It keeps only the newest key of each channel. Whoever has the database can read what was written there under the keys in it. The audit log says whose app gave the server each key (`webhook.key`), and when one was refused or dropped because it opens nothing that others wrote. The database runs with `secure_delete`, so deleted messages, keys and secrets are overwritten rather than left in free space in the file. The panel's setup code and the first privilege key are removed from it once setup is done (the key is shown on the Overview until it is used or the server restarts) or once any privilege key is redeemed. The panel password is an scrypt hash (N=2^17); older hashes keep working.
 
 **Encryption** under Settings has one switch, **Let newcomers read history straight away**, off by default. Normally someone new to a channel gets the keys to its history from another member who is online. With the switch on, the server keeps a history device of its own whose keys can read text history (not voice), so newcomers read it at once; you, or anyone who gets the data folder, could read it too, and apps say so in the channel header. Turning it off deletes that key.
 
@@ -80,11 +80,84 @@ Everyone who connects to the server can see it, so don't use a picture you would
 - **By domain with Let's Encrypt**: point the domain at the server, open port 80, choose **Let's Encrypt** under Settings, enter the domain and restart. The certificate renews itself 30 days before it expires.
 - **Your own certificate**: choose **My own certificate files** and give the full-chain and key paths. The service account needs to read them.
 
-If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to the app's port, the QUIC relay and the panel (when it is on HTTPS) without a restart and without disconnecting anyone.
+If a certificate cannot be loaded the server falls back to the self-signed one, logs it at error level (`CERTIFICATE PROBLEM`), and the Overview shows a warning saying why (`warnings` in the overview data). If a Let's Encrypt renewal fails while the current certificate is still valid, that certificate stays in use, the failure is logged (`CERTIFICATE RENEWAL FAILED`) and shown on the Overview, and renewal is tried again every hour. A renewed certificate is applied to the app's port, the QUIC relay, the webhook port and the panel (when it is on HTTPS) without a restart and without disconnecting anyone.
 
 The app's port (and the panel, when it is on HTTPS) accepts only TLS 1.3 with the post-quantum hybrid key exchange X25519MLKEM768. Invid Desktop and current Chrome, Edge and Firefox support it; older browsers, `curl` built against older OpenSSL, and TLS-inspecting proxies or load balancers that cannot do it will fail the handshake. Put nothing that terminates TLS in front of the server. The server's own outbound connections (Let's Encrypt, fetching keys from invid.au, updates) use TLS 1.2 or 1.3 and trust the certificate authorities built into the program, not the operating system's.
 
 Forward TCP and UDP on the same app port (default 9987). HTTPS handles bootstrap and files. Control, text and media require UDP. A successful HTTPS probe alone does not prove UDP connectivity.
+
+## Webhooks
+
+A webhook lets another program, such as a build server or a monitor, post in one channel. People with **Manage webhooks** make them in the app, which shows the webhook's address once. The address works like a Discord webhook's: anything that can post Discord's JSON can post here. Whoever has it can post, so treat it as a password.
+
+**The server can read a channel that has a webhook**, including what people write there (see [What runs](#what-runs)), and apps say so in the channel.
+
+### Turning them on
+
+The port programs post to is off until you choose one:
+
+1. Under **Settings**, **Webhooks**, set **Webhook port (TCP)** to a free port, such as 9989, and save. On the command line: `invid-voice set integrationsPort 9989`. It takes effect within a second or so, without a restart; 0 turns it off again. It can't be the app port or the panel port, nor 80 while Let's Encrypt is in use. If something else has the port, the Overview and the log say so, and the server tries again every 30 seconds.
+2. Open that port for TCP in your firewall, and forward it on your router. The installers don't: they open or name the app port only. On Linux for example `sudo ufw allow 9989/tcp`, or `sudo firewall-cmd --permanent --add-port=9989/tcp` and `sudo firewall-cmd --reload`. On Windows the rule the installer makes for `invid-voice.exe` already lets it listen on any port, so Windows Firewall needs nothing more; without that rule, in an elevated PowerShell: `New-NetFirewallRule -DisplayName 'Invid Voice Server (webhooks, TCP 9989)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9989` (the uninstaller removes rules with names like this).
+3. Programs reach it at the address your apps connect to: `https://voice.example.org:9989/api/webhooks/...`.
+
+The port listens on every address of the machine, as the app port does, and answers posts to webhooks only: not the app, the panel or files. The service may also use a port below 1024, such as 443.
+
+**Certificate.** The port has the server's own certificate. Services such as GitHub Actions or a hosted Grafana check it and refuse a self-signed one, so for webhooks use Let's Encrypt or your own certificate (above). Unlike the app port, this one takes ordinary TLS 1.3. A program that knows only TLS 1.2 can't connect.
+
+A program you run yourself can be told to trust the self-signed certificate, `tls/self-signed.crt` in the data folder, but it must also reach the server by a name in it. The certificate is made once, on the first start, for `localhost`, the machine's own addresses, and the **Public address** and domain if they were set by then, which they rarely are. So on the same machine or network it works, and by a public address or domain set later the program reports that the name doesn't match. To make the certificate again, set **Public address**, stop the service, delete `self-signed.crt` and `self-signed.key` from `tls` in the data folder, and start it. **This changes the fingerprint that apps trust**: everyone who connected before is warned that the server's certificate changed and has to accept the new one. A real certificate avoids all of this.
+
+### Trying one
+
+```sh
+curl -H "Content-Type: application/json" \
+  -d '{"username": "CI", "content": "Build 42 passed", "embeds": [{"title": "Build 42", "url": "https://ci.example.org/42", "color": 3066993}]}' \
+  "https://voice.example.org:9989/api/webhooks/4503599627370496/<token>"
+```
+
+No output means it was posted. Add `?wait=true` to the address to get the message's id back, and `--cacert self-signed.crt` for a self-signed certificate, with an address that is in it, such as `https://localhost:9989` on the server itself (see **Certificate** above). The message is in Discord's format; GitHub's own webhook payloads and Slack's are not understood, so from GitHub post with a workflow step that sends Discord's JSON. It can't be posted in a thread (`thread_id`, `thread_name`). Files can't be sent. Pictures are named by address (`avatar_url`, and those in embeds); see **Pictures** below.
+
+A webhook takes 5 posts in 2 seconds, and a post up to 64 KB, of which the message itself may be about 12 KB. Twenty different wrong webhook addresses from one network address in 10 minutes shut it out of the webhook port, but not out of signing in, for up to 10 minutes. **A sender that is shut out sees its connections closed**, before TLS and without an answer or a status code, which programs report as a connection reset or a failed handshake. **Logs** then has a line with its network address (`is shut out of the webhook port`), once each time it is shut out and not for each connection. The same wrong one again doesn't count, so one program left with an old address does no harm. A network address can have 8 connections open at once, and more are closed in the same way.
+
+**Behind a proxy or NAT, all senders share these limits**, because the server sees one address for all of them.
+
+When a post is refused the answer says why:
+
+| Answer | Meaning |
+| --- | --- |
+| 400 | Something in the message is wrong, missing or too long, or it was sent as a form with files |
+| 401 | The address is wrong, or was replaced, or the webhook was deleted |
+| 413 | The post is over 64 KB |
+| 415 | It was not sent as `application/json` |
+| 429 | Too many posts, or this network address was just shut out. `Retry-After` says how many seconds to wait |
+| 503 | Try again after `Retry-After` seconds: the server is stopped or busy, no longer takes webhooks on this port, or doesn't have the channel's key yet. The key comes from an app of someone who can see the channel, so it needs one of them to connect with a version that knows webhooks. **Ready** in the panel's list says whether it has arrived |
+
+[protocol.md](protocol.md#posting-to-a-webhook) has every limit and code.
+
+### Pictures
+
+A post can name pictures by their address. **The server then makes HTTP and HTTPS requests to addresses that whoever has the webhook's address chooses**, so that your members' apps never have to: the picture's host sees the server's address, not theirs. It stores each picture encrypted, in `files/`, where it counts towards the storage limit and is deleted with its message.
+
+The server only asks on ports 80 and 443, follows no redirects, uses no proxy, and refuses anything that isn't on the public internet: private and local networks, loopback, cloud metadata services, reserved ranges, every network the machine itself is on, its own domain and **Public address**, and the address the post was sent to. Names that belong to a local network (without a dot, or ending in `.local`, `.lan`, `.home`, `.internal` and the like) are not even looked up, and the machine's search domains are never tried.
+
+**Set this server's public address (or a domain) to let webhooks show pictures.** Behind a router the server can't tell what its public address is, and a post could have it fetch from that address, which on many routers leads back inside, to the router's own admin page. So it fetches only over the kinds of address, IPv4 and IPv6, of which it knows a public one of its own: from the machine's network, or from its domain or **Public address**. A domain that leads only to private addresses, as it may inside your network, doesn't count.
+
+- **It knows neither:** it fetches nothing. The log says so once, and the panel says so above the list of webhooks.
+- **It knows only its IPv6 address,** as on a machine with IPv6 whose IPv4 address is the router's: it uses only the IPv6 addresses of sites, and pictures from the many sites that have only IPv4 are left out. The panel says so. Set **Public address** to the public IPv4 address.
+- **It knows only its IPv4 address:** it uses only the IPv4 addresses of sites. Only the few sites that have nothing but IPv6 are left out, so the panel doesn't warn of this. A domain that leads to both of the server's addresses makes both known.
+
+It also fetches nothing for as long as its domain or **Public address** is a name that has never been found; after that the addresses last found are used.
+
+In a container the server sees only the container's own network, not the host's or the networks the host is on. Private ranges are refused all the same, but set **Public address**, and if the host or its neighbours have public addresses that should not be reached, block them in your firewall.
+
+A name on the internet can still have another answer inside your network, if your DNS server gives one (split-horizon DNS). It is refused if that is a private address, but whoever posts may be able to tell from the time it takes that the name exists. If you use a NAT64 gateway with a prefix other than `64:ff9b::/96`, or have machines with public addresses on other networks that trust this server, block it from reaching them in your firewall, or turn pictures off. The same goes for your router: with IPv6, the server refuses the /56 around its own address, but a router usually has another IPv6 address outside it, towards the provider. A post could name that address, and the server would then send it a plain GET. If your router answers on it from inside, for its admin page say, block it.
+
+A picture that is refused, is over 2 MB, takes over 5 seconds or isn't a PNG, JPEG, GIF or WebP is left out, and the message is posted without it. The log says so once an hour for each webhook, with the reason of the first and never the address. What keeps the pictures of every webhook away is said once, until the settings change. [protocol.md](protocol.md#posting-to-a-webhook) has the other limits.
+
+To turn this off, clear **Show pictures in webhook messages** under **Settings**, **Webhooks**, or run `invid-voice set webhookPictures 0`. It takes effect within a second or so. The server then starts no new fetches and forgets the pictures it held in memory; fetches already under way may go on for up to 5 seconds. Messages then come without pictures; those already stored stay.
+
+### The list
+
+**Settings**, **Webhooks** in the panel lists every webhook, with its channel, who made it and when it was last used, and can delete one. Deleting stops it at once and keeps its messages. **Logs** records who made, changed and deleted them, never their addresses.
 
 ## Admins
 

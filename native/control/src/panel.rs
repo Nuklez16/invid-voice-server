@@ -266,6 +266,7 @@ impl Panel {
         let enabled = self.sessions.enabled();
         let (started, version) = (self.started, crate::runtime::VERSION);
         let address = self.sessions.address();
+        let integrations = self.sessions.integrations.problem();
         self.with(move |db| {
             let setting = |key: &str| store::setting(db, key).map_err(broken);
             let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).map_err(broken);
@@ -282,6 +283,7 @@ impl Panel {
             let warnings: Vec<String> = (!certificate.problem.is_empty())
                 .then(|| format!("Certificate problem: {}", certificate.problem))
                 .into_iter()
+                .chain((!integrations.is_empty()).then_some(integrations))
                 .collect();
             Ok(json!({
                 "server": {"id": setting("serverId")?, "name": setting("serverName")?, "version": version},
@@ -292,7 +294,7 @@ impl Panel {
                 "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "address": address, "addresses": addresses()},
                 "online": online,
                 "counts": {
-                    "members": count("SELECT count(*) FROM members")?,
+                    "members": count("SELECT count(*) FROM members WHERE kind!='webhook'")?,
                     "admins": count("SELECT count(DISTINCT member_id) FROM member_roles WHERE role_id='admin'")?,
                     "channels": count("SELECT count(*) FROM channels WHERE kind!='thread'")?,
                     "bans": count("SELECT count(*) FROM bans")?,
@@ -1168,6 +1170,23 @@ impl Panel {
                 let revoked = self.change("invite.revoke", body).await?;
                 self.links.changed.notify_one();
                 done(revoked)
+            }
+            (&Method::GET, ["webhooks"]) => {
+                let mut found = self.change("webhook.list", body).await?;
+                let (webhooks, port) = (
+                    found.remove("webhooks").unwrap_or_default(),
+                    found.remove("integrationsPort").unwrap_or_default(),
+                );
+                let problem = self.sessions.integrations.problem();
+                let lacks = self.sessions.pictures.lacks().await;
+                Ok(send(
+                    StatusCode::OK,
+                    &json!({"webhooks": webhooks, "port": port, "problem": problem, "needsAddress": lacks}),
+                ))
+            }
+            (&Method::DELETE, ["webhooks", id]) if number(id).is_some() => {
+                body.insert("webhookId".into(), number(id).into());
+                done(self.change("webhook.delete", body).await?)
             }
             (&Method::GET, ["roles"]) => {
                 let roles = self

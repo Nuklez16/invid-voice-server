@@ -8,6 +8,7 @@ struct Fixture {
     valid: String,
     another: String,
     later: String,
+    last: String,
     invalid: Vec<String>,
 }
 
@@ -26,6 +27,9 @@ fn protocol_two_pass_lifecycle() {
             .consume(&"x".repeat(4097), &keys, 1_000_000)
             .is_err()
     );
+    // From 2^52 up are the server's own ids; the one below is still an account.
+    let last = Passes::new("srv_test".to_owned(), 1).consume(&f.last, &keys, 1_000_000);
+    assert_eq!(last.unwrap().id, (1 << 52) - 1);
     let user = verifier.consume(&f.valid, &keys, 1_000_000).unwrap();
     assert_eq!(user.id, 7);
     assert_eq!(user.username, "Ana");

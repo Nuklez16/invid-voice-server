@@ -1081,7 +1081,8 @@ mod tests {
         let grant = Grant::initial("s".into(), "d".into(), 7, 8);
         for room in [None, Some(String::new()), Some("g".to_owned())] {
             let epoch = grant.clone().media(room, true, true, 64000, 10).epoch;
-            assert!(epoch <= 1 && epoch < WHISPER_EPOCHS);
+            assert!(epoch <= 1);
+            assert!(epoch < WHISPER_EPOCHS);
         }
         let mut rooms = Rooms::default();
         let mut whisper = |media_epoch| {

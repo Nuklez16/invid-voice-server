@@ -137,17 +137,19 @@ fn tls_settings(db: &rusqlite::Connection) -> rusqlite::Result<certificate::Sett
 /// How soon a failed certificate request is tried again, in milliseconds.
 const RENEW_RETRY: i64 = 3_600_000;
 
-fn acceptor_for(certificate: &Certificate) -> Result<tokio_rustls::TlsAcceptor, String> {
-    acceptor(certificate).map_err(|e| e.to_string())
+fn acceptors_for(certificate: &Certificate) -> Result<[tokio_rustls::TlsAcceptor; 2], String> {
+    acceptors(certificate).map_err(|e| e.to_string())
 }
 
-fn acceptor(certificate: &Certificate) -> Result<tokio_rustls::TlsAcceptor, Failure> {
+/// What the app port and the integrations port accept, with one certificate.
+fn acceptors(certificate: &Certificate) -> Result<[tokio_rustls::TlsAcceptor; 2], Failure> {
     let certs = CertificateDer::pem_slice_iter(certificate.cert.as_bytes())
         .collect::<Result<Vec<_>, _>>()?;
-    discovery::acceptor(
-        certs,
-        PrivateKeyDer::from_pem_slice(certificate.key.as_bytes())?,
-    )
+    let key = PrivateKeyDer::from_pem_slice(certificate.key.as_bytes())?;
+    Ok([
+        discovery::acceptor(certs.clone(), key.clone_key())?,
+        discovery::ordinary_acceptor(certs, key)?,
+    ])
 }
 
 /// When to ask for a certificate again: before a Let's Encrypt one ends, or
@@ -233,9 +235,12 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         banned: std::sync::RwLock::new(Arc::new(banned)),
         files: Some(files),
     };
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let ended = runtime.block_on(async move {
         let certificate = certificate::load(&data, &tls).await.map_err(|e| e.to_string())?;
-        let acceptor = Arc::new(std::sync::RwLock::new(acceptor(&certificate)?));
+        let [acceptor, outside] = acceptors(&certificate)?.map(|made| Arc::new(std::sync::RwLock::new(made)));
         let shown = Arc::new(std::sync::RwLock::new(certificate.clone()));
         let listener = listen(port).map_err(|e| format!("Port {port} could not be opened: {e}"))?;
         let (relay, mut events) = Relay::bind(Setup {
@@ -285,7 +290,8 @@ pub fn run(options: Options) -> Result<bool, Failure> {
         };
         // The privileged side reads the setting from the data folder.
         crate::updater::sync_auto(&data, auto_update);
-        // The history device is made or removed to match its setting.
+        // The history device is made or removed to match its setting, and the
+        // integrations port is read.
         sessions.reread().await;
         ready(&certificate);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -312,8 +318,8 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             // Long enough for the last records to leave.
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
-        // A Let's Encrypt certificate is replaced before it ends, on both
-        // listeners, without anyone being disconnected.
+        // A Let's Encrypt certificate is replaced before it ends, on every
+        // listener, without anyone being disconnected.
         let renewal = async {
             let mut current = certificate.clone();
             let mut wait = renewal_wait(&current, &tls);
@@ -332,10 +338,11 @@ pub fn run(options: Options) -> Result<bool, Failure> {
                     Err(problem) => Certificate { problem: problem.to_string(), ..current.clone() },
                 };
                 let applied = match next.problem.is_empty() {
-                    true => acceptor_for(&next).and_then(|made| {
+                    true => acceptors_for(&next).and_then(|[made, ordinary]| {
                         relay.apply(Command::Renew { cert: next.cert.clone(), key: next.key.clone() })
                             .map_err(|e| e.to_string())?;
                         *acceptor.write().expect("tls") = made;
+                        *outside.write().expect("tls") = ordinary;
                         Ok(())
                     }),
                     false => Err(next.problem.clone()),
@@ -381,6 +388,7 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             () = serve_panel => Ok(false),
             () = restart => Ok(true),
             () = panel.links.follow() => Ok(false),
+            () = crate::integrations::run(sessions.clone(), outside.clone(), listen) => Ok(false),
             result = discovery::serve(acceptor.clone(), listener, info, Some(sessions.clone()), stop) => result.map(|()| false),
             _ = relay.run() => Err(io::Error::other("relay stopped")),
             _ = sessions.presence() => Err(io::Error::other("presence stopped")),
@@ -389,5 +397,11 @@ pub fn run(options: Options) -> Result<bool, Failure> {
             _ = pump => Err(io::Error::other("session owner stopped")),
         };
         result.map_err(Failure::from)
-    })
+    });
+    // Files being written or deleted end well within this. A name server that
+    // doesn't answer can hold a lookup for half a minute, which would be
+    // waited for if the runtime were only dropped. The database is on a
+    // thread of its own.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    ended
 }

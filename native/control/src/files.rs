@@ -23,6 +23,17 @@ const MB: f64 = 1024.0 * 1024.0;
 /// The largest emoji, category icon or server icon, in bytes.
 pub(super) const IMAGE_MAX: usize = 256 * 1024;
 
+/// The type a picture's first bytes prove, if it is one apps show.
+pub(super) fn picture_type(data: &[u8]) -> Option<&'static str> {
+    match data {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        _ if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => Some("image/webp"),
+        _ => None,
+    }
+}
+
 /// Checks an uploaded picture (an emoji, a category icon or the server's
 /// icon) and keeps it in `dir` under a new name: the name, the type its
 /// bytes prove, whatever it was called, and its size. `what` begins the
@@ -41,18 +52,10 @@ pub(super) fn keep_image(
             format!("{what} can be up to {} KB.", IMAGE_MAX / 1024),
         ));
     }
-    let kind = match data {
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
-        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
-        _ if data.starts_with(b"RIFF") && data[4..].get(4..8) == Some(b"WEBP") => "image/webp",
-        _ => {
-            return Err((
-                "invalid",
-                format!("{what} is a PNG, GIF, WebP or JPEG image."),
-            ));
-        }
-    };
+    let kind = picture_type(data).ok_or_else(|| {
+        let message = format!("{what} is a PNG, GIF, WebP or JPEG image.");
+        ("invalid", message)
+    })?;
     let file = random_id("", 16)?;
     crate::certificate::write_private(&dir.join(&file), data).map_err(|problem| {
         crate::log::error("files", format!("An image could not be kept: {problem}"));
@@ -83,6 +86,28 @@ fn megabytes(tx: &Transaction<'_>, key: &str, default: f64) -> Result<f64, Refus
         text => text.parse::<f64>().unwrap_or(f64::NAN),
     });
     Ok(value * MB)
+}
+
+/// How many bytes still fit in the server's file storage; less than none when
+/// the operator has lowered the limit since.
+pub(super) fn spare(tx: &Transaction<'_>) -> Result<f64, Refused> {
+    let held: i64 = tx
+        .query_row(
+            "SELECT (SELECT COALESCE(SUM(size),0) FROM files)+(SELECT COALESCE(SUM(size),0) FROM attachments)
+            +(SELECT COALESCE(SUM(size),0) FROM emojis)+(SELECT COALESCE(SUM(image_size),0) FROM categories)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    let icon = crate::icon::stored(tx).map_err(failed)?;
+    let held = held + icon.map_or(0, |(_, size, _)| size);
+    Ok(megabytes(tx, "filesQuotaMb", 2048.0)? - held as f64)
+}
+
+/// The largest picture people may attach, in bytes; 0 when they may not.
+pub(super) fn largest_picture(tx: &Transaction<'_>) -> Result<f64, Refused> {
+    let most = megabytes(tx, "maxImageMb", 10.0)?;
+    Ok(if most.is_finite() { most } else { 0.0 })
 }
 
 /// A file's name as stored: no path, control characters or characters a
@@ -311,19 +336,8 @@ fn begin(
     }
     reply.remove("plural");
     // What is arriving now counts too, this upload included.
-    let held: i64 = tx
-        .query_row(
-            "SELECT (SELECT COALESCE(SUM(size),0) FROM files)+(SELECT COALESCE(SUM(size),0) FROM attachments)
-            +(SELECT COALESCE(SUM(size),0) FROM emojis)+(SELECT COALESCE(SUM(image_size),0) FROM categories)",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(failed)?;
-    let icon = crate::icon::stored(tx).map_err(failed)?;
-    let held = held + icon.map_or(0, |(_, size, _)| size);
-    let quota = megabytes(tx, "filesQuotaMb", 2048.0)?;
     let incoming = record["incoming"].as_f64().unwrap_or(size);
-    if held as f64 + incoming > quota {
+    if incoming > spare(tx)? {
         let message = "This server's file storage is full. Ask an admin to remove some files.";
         return Err(("full", message.into()));
     }

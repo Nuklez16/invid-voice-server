@@ -1,0 +1,85 @@
+{
+  "about": "One webhook message, version 3 (docs/e2ee.md, Webhook messages). Binary values are base64url without padding. Sealing content with these keys and this iv gives sealed exactly; textKey, aad, signedFields, signed and plaintext are the steps between. The keys are for this file only.",
+  "device": {
+    "bundle": {
+      "v": 1,
+      "userId": 9007199254740991,
+      "deviceId": "8PHy8_T19vf4-fr7_P3-_w",
+      "x25519": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+      "mlkem": "_XVnLnGbYRDMtcp4vWKpATySW5lIjVS4FGy7KhRXTly9fnNhkcZNsKNfKFEghCMyEYBZD0ai8uqK2NldyloojAoCThFIcEQFTaBfZDdfC2BjuhtmJmhaH1NYvdYLP6RY2hofUFY1noODMNpZfKgk73G6d9B18FhLEHI3W7t9ZsRs85zMquKV7VKBDRaKx_Gb5SA3xReGvDSYZrospzSFTGu_wvQkIEhR5JZUd0MUDUwFDFgzbGOgH7kl5hxUH3e2KWyd8MHMpcwNSdgRqNZ1IeFnaPE4uKpVeAu-5dsXxDSf5PJ03qazeiMiu3MG1ht-bfHIyqyht7l3gpJ0PQIpVhqv7Zq-n-q8AMmC5dylrCxYO0IbxPGz2WG_qzgEvmUTcql_IjsfwFzGI5E539ZhixqC4sy7ywxFWYKL_SAQfECSr4C31Jdf5kZXpSG8naau2uunpnxlybUgwOk8AmuvKcpKhddswZRMZCMvlZJagEFQHua6ojYag_SdZOgAcDBNHOBaU4HCrzqZlOGuQGQkzQuHGWEzmkF8KFbJLaeRs3WTzxFh1NNxwux61cdfzTCNn3UvZ0VfOLVurOBr_aZnw8h_lMtbqVyk8rtrz9l8uqt0bIqV5EMSPIDBeNaV6UqaPAd9oYMA48m77aFUZmxx5QrDGDFaGoAqY0rJuBeCLziMk6dU4sKtqmWosTeY8URT45up3FXDcOZAhHNe89eYDQGS6exSXqQlCSSHV1h4mgta1ZYE-lkmpkrDWatoMWwzu9tnEhoXYXyiBHesCNqRinCdmRwX3YkpBjjJLJsbuOm7hvCO_FFj_DU2xwt7d5mV8eXBgjweHZwnWgafoWZ9pZx76ywEPeO_NOyjpAkWJGqHQZZRsWcVnStvy9t4ivYOMGgh0ZZ3fJtS7VqwXcPI3NUVjcG1qEgrhRKWsIMlTVRkerq5cAeA_DsOurw2Glc29mdkIUO2TNdamDcBeotwLrAUM2QmEBLGXTVOesqrELWA0tOB-zRRclY5bfjAhpRQoWIBMOFDWXpeeLBMBaA7dqdXsNMfUxhcnGAE3JhLlrZZ2FZ87UnFhXklYTYIJUZPUqYQydsXISCoAcS_qwgwQpEX9qFZh4NqqeQ_z5MeI5lt95dIsPpXfaipchG_hIkmYXBAVFnAmyIhS6BNf6QobyQQ2NR7iLmrqLhvpCNT7oeMzkiR3EnGUjE48viq3cklp3Q7PDUzBLIckOlrWOFPSBUC6LdipIYx28V14FlkoHjHDDdPEYSHDonNhLnIsiW_70urbvp549NxbmAeDCarvghPcuEngRk1FzchGHImTHegRqNk65pMWtY0VwUjRru1TlW1tHhexvUB5wtDSkWsvrAPlscV3tYmyTJFwRadYnyqxGNJVOg6ZgGkRHyAcmMPbWZh8lF-HlwICwKZtsoMrUqcDwPHmhlYh4sBeoMXceavPZG9WMYg7xlsO6YhRwTA-KgyfUqlH0wB5NhvZiUnCeJUU-Mh-bFVf0iOyForCnRmTziv8lSsSMcm74IpILlrpptxSU1O4IP_FSvd-LxlMUp7jNHeTsHM0viPRbh6Yc8",
+      "ed25519": "rcFAEfgtHFbZVqpPnXPYhYNhpgYEhSXg0Ixjjcdd2Mc",
+      "createdAt": 1798700000000,
+      "sig": "kJ7RZ2EBUvlATqOc8kFligwT3ujGQOKbIPxSEj9wTPao6M4qAvsCHvQoDM8qwC7LXL6OfX-8z5urgLIeyTxBAg"
+    },
+    "x25519": "MC4CAQAwBQYDK2VuBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+    "mlkem": "MFQCAQAwCwYJYIZIAWUDBAQCBEKAQIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8A",
+    "ed25519": "MC4CAQAwBQYDK2VwBCIEIEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g"
+  },
+  "ed25519Seed": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+  "epochSecret": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+  "channelId": "ch_Webhook_01",
+  "epoch": 7,
+  "authorId": 4503599627370499,
+  "iv": "YWJjZGVmZ2hpamts",
+  "content": {
+    "uid": "ERITFBUWFxgZGhscHR4fIA",
+    "body": "Deployed 🚀\n\ttab \\ back \u0001  </done>",
+    "sentAt": 1798700123456,
+    "webhook": {
+      "name": "CI – café",
+      "avatar": "att_Picture_01"
+    },
+    "embeds": [
+      {
+        "title": "Build #42 passed",
+        "url": "https://ci.example/42?a=1&b=2",
+        "color": 3066993,
+        "timestamp": "2026-12-31T09:00:00.000Z",
+        "description": "All \"green\"\n✅ café 🚀",
+        "footer": {
+          "text": "CI   end",
+          "icon_url": "https://ci.example/i.png",
+          "icon_picture": null
+        },
+        "fields": [
+          {
+            "value": "develop",
+            "name": "Branch",
+            "inline": true
+          },
+          {
+            "name": "Took",
+            "value": "3 min",
+            "inline": false
+          }
+        ],
+        "thumbnail": {
+          "url": "https://ci.example/t.png",
+          "picture": "att_Picture_01"
+        }
+      }
+    ],
+    "pictures": [
+      {
+        "id": "att_Picture_01",
+        "key": "AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI",
+        "iv": "CQoLDA0ODxAREhMU",
+        "type": "image/png",
+        "size": 5120
+      }
+    ]
+  },
+  "textKey": "BsPwxkRu57lONPMZBWZjZjrFNPGwJ-5kDM6lBNLp8Yc",
+  "aad": "[\"invid-webhook-v1\",\"ch_Webhook_01\",7,4503599627370499,\"8PHy8_T19vf4-fr7_P3-_w\"]",
+  "signedFields": "[3,\"Deployed 🚀\\n\\ttab \\\\ back \\u0001  </done>\",1798700123456,[\"CI – café\",\"att_Picture_01\"],[{\"color\":3066993,\"description\":\"All \\\"green\\\"\\n✅ café 🚀\",\"fields\":[{\"inline\":true,\"name\":\"Branch\",\"value\":\"develop\"},{\"inline\":false,\"name\":\"Took\",\"value\":\"3 min\"}],\"footer\":{\"icon_picture\":null,\"icon_url\":\"https://ci.example/i.png\",\"text\":\"CI   end\"},\"thumbnail\":{\"picture\":\"att_Picture_01\",\"url\":\"https://ci.example/t.png\"},\"timestamp\":\"2026-12-31T09:00:00.000Z\",\"title\":\"Build #42 passed\",\"url\":\"https://ci.example/42?a=1&b=2\"}],[[\"att_Picture_01\",\"AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI\",\"CQoLDA0ODxAREhMU\",\"image/png\",5120]]]",
+  "signed": "aW52aWQtd2ViaG9vay1zaWctdjEAY2hfV2ViaG9va18wMQA3ADQ1MDM1OTk2MjczNzA0OTkARVJJVEZCVVdGeGdaR2hzY0hSNGZJQQAnQI1oRKHICCjKqBuYdhomhNxNTOn_iaX1S9uJiHNtSQ",
+  "sig": "UuoWUKOVee3ArzF0aciXMuz8wgI3365T6CWDrwezjYK0vIRjRnXekPo3_8posxiEu7FgXKpDb7CiP4Wt5Q9PCg",
+  "plaintext": "{\"v\":3,\"uid\":\"ERITFBUWFxgZGhscHR4fIA\",\"body\":\"Deployed 🚀\\n\\ttab \\\\ back \\u0001  </done>\",\"sentAt\":1798700123456,\"webhook\":{\"name\":\"CI – café\",\"avatar\":\"att_Picture_01\"},\"embeds\":[{\"color\":3066993,\"description\":\"All \\\"green\\\"\\n✅ café 🚀\",\"fields\":[{\"inline\":true,\"name\":\"Branch\",\"value\":\"develop\"},{\"inline\":false,\"name\":\"Took\",\"value\":\"3 min\"}],\"footer\":{\"icon_picture\":null,\"icon_url\":\"https://ci.example/i.png\",\"text\":\"CI   end\"},\"thumbnail\":{\"picture\":\"att_Picture_01\",\"url\":\"https://ci.example/t.png\"},\"timestamp\":\"2026-12-31T09:00:00.000Z\",\"title\":\"Build #42 passed\",\"url\":\"https://ci.example/42?a=1&b=2\"}],\"pictures\":[{\"id\":\"att_Picture_01\",\"key\":\"AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI\",\"iv\":\"CQoLDA0ODxAREhMU\",\"type\":\"image/png\",\"size\":5120}],\"sig\":\"UuoWUKOVee3ArzF0aciXMuz8wgI3365T6CWDrwezjYK0vIRjRnXekPo3_8posxiEu7FgXKpDb7CiP4Wt5Q9PCg\"}",
+  "sealed": {
+    "v": 3,
+    "epoch": 7,
+    "device": "8PHy8_T19vf4-fr7_P3-_w",
+    "iv": "YWJjZGVmZ2hpamts",
+    "ct": "yUzTKQguZaV1IKhSau3OXMuzzS3fIzDLlV7SlsBlDj_5Nu7q4pKpD0EyvQwsJw2LjotPkNu1jHekQbqM6ROe7-K8VeJhznbsx4YvYhAXajOQe7R_-4UgjSFaQtVkJDbxWn4u8jXrMDq4P7a8Ml11w2EnlFGPNQOgTkJRxeFbzvwKAzBLb-88xsZnLybiVjafUoC7WOnlQrW0DoUH0oVLSJehRQLoYtuASACQXfYR3ADOb96bntl6dRBuweSP4Qq3NoVECwhdyRRcZEcxLzMq82jDZH4hkMDZTN0vb3mJl_RQd9kO1EC_66bZZOifmXW3OnSPoiK7D6Lu6jJ-bmJAKikx5fdr9dx7zINRdJQpIpzET1xzYFoXnZ-l_NuVYApQVvgwt-MpZCU9zolCEhrfZE3GCquzUY4ELdP0aiZTopwQG8QgPw8st5oykfIVVqHgQ3h3B1-zTDJz8Awe1FYQpCr1lmCzL_QOEjy0ZPOH8nhKQUtDi-xPyDeOXSf7zaqO6__8ms-TjkaYFHyaiFmG9euOIHj3i9M8mcf5wFMGr8maS4cFpzVGUGp2hGWeYGV5Qrcm6W_cRoTaV0D-Jn3gB9yHEm8jYAc74C4qBiTNdibc1i4ErvmqrsBgd3ue4zbdWiww09xH-W64LBAxe3cWsQ4WrUlmpeXiK9ccSooeEda48aarGe9YW7W_sfl8lReve6VOIvPpzYYaQGUpr6eYCAgTxCSJfhnHAyIGUaU6Ir2HniFc4prU8NiXTRpi4A1L1FMuQZlgcov5U9m9e_nPhXvEw-1ISLXZlVQT2zmmWc0FmOcEawz6zkrDPISoJOxSfZuHxabwF6sVZxn0MDPQzlBST9QBuQI7wD9ncmNdgZRsSua99YcVMOmffml6kmUW5f5dldPyOXneYK10ck029-F5b9dSBSZ-6ZYUTcCA54lXj72av6Fa7HIpSR9hmtDjIaFnHv2xn-pDjp_qagSpR4IGxw3mDrYRe0sr-F87HlQZyrZHEWexk2sdChWcdzF5GkfJQ3pziUTASJx-tPMEwOYRJAxgpcPWYI5q7zDjoYqKmrS5NCsMVkE-9I5IEBff2ipcCsCdiGshB_ph3nZPMBnl_ri8W3hxN8rmFd-ib8YI-DJCRjwQc-69lQxyhlGq66X6e-EG-g0SxGiMlsS4Ijc"
+  }
+}

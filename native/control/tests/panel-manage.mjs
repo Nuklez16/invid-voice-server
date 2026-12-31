@@ -8,17 +8,17 @@ import { sign, X509Certificate } from "node:crypto";
 import { createServer as createHttp } from "node:http";
 import { request } from "node:https";
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { createServer, isIP } from "node:net";
 import { createInterface } from "node:readline";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Store } from "../../../src/store.ts";
 import { CHANNEL_KEYS, SERVER_KEYS } from "../../../src/permissions.ts";
 import { CATEGORY_ICONS } from "../../../src/hub.ts";
-import { makeIssuer, makeDevice } from "../../../test/helpers.ts";
+import { makeIssuer, makeDevice, makeCommit } from "../../../test/helpers.ts";
 
 const [, , program, peer] = process.argv;
 const dir = mkdtempSync(join(tmpdir(), "invid-manage-"));
@@ -124,6 +124,7 @@ try {
     client.limits = (await client.next(r => r.event === "limits")).limits;
     client.emojis = (await client.next(r => r.event === "emojis")).emojis;
     client.deviceId = device.deviceId;
+    client.device = device;
     client.hello = hello;
     client.token = grant.token;
     assert.equal((await client.next(r => r.re === 1)).ok, true);
@@ -177,6 +178,14 @@ try {
   assert.deepEqual(set.overrides, [{ channelId: room.id, target: "everyone", allow: [], deny: ["voice.connect"] }]);
   assert.deepEqual((await good("GET", `/channels/${room.id}/overrides`)).overrides, set.overrides);
   assert.equal((await ana.ask({ op: "channel.join", channelId: room.id })).error, "forbidden");
+
+  // Whoever loses sight of a channel is left out of its next text key, for a change made here too.
+  const keyed = await ana.ask({ op: "e2ee.commit", commit: makeCommit(ana.device, "text", notes.id, 1, [ana.deviceId, ben.deviceId]) });
+  assert.equal(keyed.created, true, JSON.stringify(keyed));
+  await good("PUT", `/channels/${notes.id}/overrides`, { target: mods.id, allow: [], deny: ["channel.view"] });
+  const rekey = await ana.next(r => r.event === "e2ee.rekey");
+  assert.deepEqual([rekey.channelId, rekey.epoch, rekey.devices], [notes.id, 2, [ana.deviceId]]);
+  await good("PUT", `/channels/${notes.id}/overrides`, { target: mods.id, allow: [], deny: [] });
 
   // People: muted, moved, timed out, kicked and banned from the panel, whatever their roles.
   await good("POST", "/members/2/mute", { muted: true });
@@ -630,6 +639,55 @@ try {
   assert.deepEqual([cleared.settings.afkChannel, cleared.settings.afkMinutes], ["", 25]);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.isAfk));
 
+  // Pictures need the server's public address of each family, unless an interface has one. A private one doesn't count.
+  const mine = Object.values(networkInterfaces()).flat().map(({ address }) => address);
+  const own4 = mine.some(a => isIP(a) === 4 && !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(a));
+  const own6 = mine.some(a => isIP(a) === 6 && /^[23]/.test(a));
+  const { publicIp } = (await good("GET", "/settings")).settings;
+  const needsAddress = own4 ? "" : own6 ? "IPv4" : "any";
+  for (const [set, wanted] of [["198.41.0.4", ""], ["[2a00:1450::7]", own4 ? "" : "IPv4"], ["192.168.1.2", needsAddress], ["", needsAddress]]) {
+    await good("PUT", "/settings", { publicIp: set });
+    assert.equal((await good("GET", "/webhooks")).needsAddress, wanted, set);
+  }
+  // Webhooks are made in the app; the panel lists and deletes them, and turns the port they are posted to on and off.
+  assert.deepEqual(await good("GET", "/webhooks"), { status: 200, webhooks: [], port: 0, problem: "", needsAddress });
+  await good("POST", "/members/1/admin", { admin: true });
+  const hook = await ana.ask({ op: "webhook.create", name: "GitHub", channelId: notes.id });
+  assert.equal(hook.ok, true, JSON.stringify(hook));
+  const told = await ana.next(r => r.event === "webhooks" && r.channels.includes(notes.id));
+  assert.equal(told.integrationsPort, 0);
+  assert.deepEqual((await good("GET", "/webhooks")).webhooks, [hook.webhook]);
+  const outside = await freePort();
+  refused(await api("PUT", "/settings", { integrationsPort: clientPort }), 400, "invalid", "The webhook port can't be the same as the app port.");
+  assert.equal((await good("PUT", "/settings", { integrationsPort: outside })).restartNeeded, false);
+  await ana.next(r => r.event === "webhooks" && r.integrationsPort === outside);
+  assert.equal((await good("GET", "/webhooks")).port, outside);
+  assert.equal((await good("PUT", "/settings", { integrationsPort: 0 })).settings.integrationsPort, 0);
+  await ana.next(r => r.event === "webhooks" && r.integrationsPort === 0);
+  // Pictures in posts are on until turned off.
+  assert.equal((await good("GET", "/settings")).settings.webhookPictures, true);
+  const plain = await good("PUT", "/settings", { webhookPictures: false });
+  assert.deepEqual([plain.settings.webhookPictures, plain.restartNeeded], [false, false]);
+  refused(await api("PUT", "/settings", { webhookPictures: "maybe" }), 400, "invalid", "webhookPictures is on or off.");
+  assert.equal((await good("GET", "/webhooks")).needsAddress, "");
+  await good("PUT", "/settings", { webhookPictures: true, publicIp });
+  // A port something else has is a problem the panel shows.
+  const holder = createServer().listen(0, "0.0.0.0");
+  await once(holder, "listening");
+  await good("PUT", "/settings", { integrationsPort: holder.address().port });
+  for (const end = Date.now() + 5000; !(await good("GET", "/webhooks")).problem; await sleep(50)) assert(Date.now() < end, "the panel never said the port is taken");
+  const { warnings } = await good("GET", "/overview");
+  assert(warnings.some(w => w.startsWith(`The webhook port ${holder.address().port} could not be opened: `)), warnings);
+  holder.close();
+  await good("PUT", "/settings", { integrationsPort: 0 });
+  await good("DELETE", `/webhooks/${hook.webhook.id}`);
+  await ana.next(r => r.event === "webhooks" && !r.channels.includes(notes.id));
+  refused(await api("DELETE", `/webhooks/${hook.webhook.id}`), 404, "not_found", "That webhook no longer exists.");
+  refused(await api("DELETE", "/webhooks/x"), 404, "not_found", "Not found.");
+  refused(await api("POST", "/webhooks", { name: "x", channelId: notes.id }), 404, "not_found", "Not found.");
+  assert.deepEqual((await good("GET", "/webhooks")).webhooks, []);
+  await good("POST", "/members/1/admin", { admin: false });
+
   // A channel deleted from the panel goes for everyone.
   await good("DELETE", `/channels/${notes.id}`);
   await ana.next(r => r.event === "channels" && !r.channels.some(c => c.id === notes.id));
@@ -660,7 +718,7 @@ try {
   for (const client of many) client.process.kill();
   const entries = (await good("GET", "/audit")).entries;
   const audit = entries.map(e => `${e.actor}|${e.action}`);
-  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move"]) {
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move", "webhook.delete"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
   }
   // Names rather than numbers, and a channel password said to change but never shown.

@@ -9,6 +9,10 @@ use std::{
     sync::Arc,
 };
 
+/// Ids from here up are the server's own, for authors that are no account
+/// (webhooks). No pass may name one, so nobody can sign in as one.
+pub const RESERVED: u64 = 1 << 52;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     Malformed,
@@ -177,7 +181,7 @@ impl Passes {
             return Err(Refusal::Future);
         }
         let id = claims.sub.parse::<u64>().map_err(|_| Refusal::Account)?;
-        if !(1..=9_007_199_254_740_991).contains(&id)
+        if !(1..RESERVED).contains(&id)
             || claims.name.is_empty()
             || claims.name.encode_utf16().count() > 64
         {
