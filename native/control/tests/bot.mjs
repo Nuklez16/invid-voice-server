@@ -38,7 +38,7 @@ try {
   const role = (name, ...permissions) => store.createRole({ name, colour: null, permissions, mentionable: false, hoist: false }).id;
   // The first made is the higher.
   const managers = role("Managers", "server.manage", "role.manage", "member.kick", "member.ban", "member.mute", "member.move", "member.poke", "nickname.manage");
-  const helpers = role("Helpers", "text.manage", "member.kick", "webhook.manage");
+  const helpers = role("Helpers", "text.manage", "member.kick", "webhook.manage", "invite.create");
   store.grantRole(2, managers, "fixture");
   store.setOverride(secret, "everyone", [], ["channel.view"]);
   store.setOverride(secret, helpers, ["channel.view"], []);
@@ -183,9 +183,12 @@ try {
   for (const op of ["create", "list", "update", "delete", "token"]) await refused(cy, { op: `bot.${op}`, name: "No", botId: FIRST }, "forbidden");
   for (const name of [undefined, null, 5, "", " \n", "n".repeat(65)]) await refused(ben, { op: "bot.create", name }, "invalid");
   const { bot, token } = await good(ben, { op: "bot.create", name: "Helper" });
-  assert.deepEqual(bot, { id: FIRST, name: "Helper", avatar: null, creator: { id: 2, username: "ben" }, createdAt: bot.createdAt });
+  assert.deepEqual(bot, { id: FIRST, name: "Helper", avatar: null, creator: { id: 2, username: "ben" }, createdAt: bot.createdAt,
+    tokenBy: { id: 2, username: "ben" }, needsToken: false, devices: [] });
   assert.match(token, /^[\w-]{43}$/);
   assert.deepEqual(await list(ben), [bot]);
+  // Nor one that passes for someone else, or for what acts by itself.
+  for (const name of ["Ana", "PANEL", "anti-spam", "afk timeout", " helper\n"]) await refused(ben, { op: "bot.create", name }, "invalid");
   const entry = (await cy.next(r => r.event === "member.known" && r.member.userId === FIRST)).member;
   assert.deepEqual([entry.name, entry.kind, entry.roleIds], ["Helper", "bot", []]);
   // People have no kind, so they read as they always have.
@@ -208,7 +211,7 @@ try {
   for (const id of [FIRST, FIRST + 1]) assert.equal((await enter(person(id, "Helper"), spare)).status, 401);
   // The server is full, for people.
   assert.equal((await enter(person(4, "dee"), makeDevice(4))).error, "full");
-  const helper = await connectBot(token, FIRST, "Helper");
+  let helper = await connectBot(token, FIRST, "Helper");
   assert.equal(helper.registered.ok, true, JSON.stringify(helper.registered));
   assert.deepEqual(helper.hello.me, { id: FIRST, username: "Helper", avatar: null, kind: "bot" });
   const here = await cy.next(r => r.event === "presence" && r.members.some(m => m.id === FIRST));
@@ -221,6 +224,8 @@ try {
     }).on("error", reject).end();
   });
   assert.equal(info.online, 3);
+  const [shown] = (await list(ben))[0].devices;
+  assert.deepEqual([shown.id, shown.connected, typeof shown.createdAt, typeof shown.lastSeen], [helper.device.deviceId, true, "number", "number"]);
   // Two devices, and no third.
   const second = await connectBot(token, FIRST, "Helper");
   assert.equal(second.registered.ok, true);
@@ -260,9 +265,31 @@ try {
   console.log("A bot reads and posts sealed messages");
 
   // Given a role, it sees what that shows: a new key is asked for with it among the readers.
-  await good(ana, { op: "member.roles", userId: FIRST, roleIds: [helpers] });
-  assert.deepEqual((await helper.next(r => r.event === "me" && r.me.roles.includes(helpers))).me.kind, "bot");
+  // Its token was told to Ben, who may do less than that, so it ends.
+  ana.seen.splice(0);
+  assert.deepEqual((await good(ana, { op: "member.roles", userId: FIRST, roleIds: [helpers] })).botsNeedToken, [{ id: FIRST, name: "Helper" }]);
+  assert.deepEqual(await ended(helper), { reason: "This bot's token no longer works.", kind: "bot_token" });
+  assert.equal((await enter({ bot: token }, helper.device)).error, "bad_token");
+  assert.deepEqual([(await list(ana))[0].needsToken, (await list(ana))[0].devices.map(d => d.connected)], [true, [false]]);
+  // Nor is a new one for him, though his role is the higher.
+  assert.match(await refused(ben, { op: "bot.token", botId: FIRST }, "forbidden"), /may do things here that you may not/);
+  const own = await good(ana, { op: "bot.token", botId: FIRST });
+  assert.deepEqual([own.bot.tokenBy, own.bot.needsToken], [{ id: 1, username: "ana" }, false]);
+  const opened = await ana.next(r => r.event === "e2ee.rekey" && r.channelId === secret);
+  assert.deepEqual([opened.epoch, [...opened.devices].sort()], [2, [ana, helper].map(c => c.device.deviceId).sort()]);
+  helper = await connectBot(own.token, FIRST, "Helper", helper.device);
+  assert.deepEqual([helper.registered.ok, helper.hello.me.kind], [true, "bot"]);
+  await start(ana, secret, 2, [helper]);
   await good(helper, { op: "text.history", channelId: secret });
+  for (const until = Date.now() + 10000;; await sleep(50)) {
+    const { epochs } = await good(helper, { op: "e2ee.keys", channelId: secret });
+    if (epochs.some(e => e.epoch === 2)) break;
+    assert(Date.now() < until, "the bot was given no key for the hidden channel");
+  }
+  await good(helper, { op: "e2ee.keys", channelId: news });
+  const { invite } = await good(helper, { op: "invite.create" });
+  const byInvite = () => enter({ pass: issuer.pass(server, { id: 3, name: "cy" }), invite: invite.token }, cy.device);
+  group = await gather(news, [ana, ben, cy, helper]);
   // It moderates by its roles and rank, as anyone would.
   await good(helper, { op: "text.delete", messageId: asked.id });
   await refused(helper, { op: "member.kick", userId: 1 }, "forbidden");
@@ -276,6 +303,8 @@ try {
   // Whatever its roles, not these.
   await good(ana, { op: "member.roles", userId: FIRST, roleIds: [helpers, ADMIN_ROLE] });
   await helper.next(r => r.event === "me" && r.me.admin);
+  // Whoever was told the token and gave the role is not asked for another.
+  assert.equal((await list(ana))[0].needsToken, false);
   for (const op of ["create", "list", "update", "delete", "token"]) for (const kind of ["bot", "webhook"]) {
     assert.equal(await refused(helper, { op: `${kind}.${op}`, name: "x", channelId: news, botId: FIRST, webhookId: FIRST }, "forbidden"), "A bot can't do that.");
   }
@@ -295,8 +324,18 @@ try {
   const flood = [];
   for (let n = 0; n < 25; n++) flood.push((await say(helper, group, `flood ${n}`)).error);
   assert(flood.includes("slow_down") && flood.includes("timed_out"), JSON.stringify(flood));
+  // Someone else lifts that, as for a person.
+  await good(ana, { op: "member.timeout", userId: FIRST, minutes: 0 });
   await good(ana, { op: "member.roles", userId: FIRST, roleIds: [helpers] });
   console.log("What no bot may do is refused");
+
+  // Without its role, the hidden channel gets a key that it isn't given.
+  ana.seen.splice(0);
+  await good(ana, { op: "member.roles", userId: FIRST, roleIds: [] });
+  const without = await ana.next(r => r.event === "e2ee.rekey" && r.channelId === secret);
+  assert.deepEqual([without.epoch, without.devices], [3, [ana.device.deviceId]]);
+  await start(ana, secret, 3, []);
+  await good(ana, { op: "member.roles", userId: FIRST, roleIds: [helpers] });
 
   // Renamed for everyone, itself included, and in the messages it wrote.
   helper.seen.splice(0);
@@ -308,20 +347,64 @@ try {
 
   // A new token ends the old one, and what it signed in. Its devices and keys stay.
   const renewed = await good(ana, { op: "bot.token", botId: FIRST });
-  assert.notEqual(renewed.token, token);
+  assert.notEqual(renewed.token, own.token);
   assert.deepEqual(await ended(helper), { reason: "This bot's token no longer works.", kind: "bot_token" });
-  assert.equal((await enter({ bot: token }, helper.device)).error, "bad_token");
+  assert.equal((await enter({ bot: own.token }, helper.device)).error, "bad_token");
+  // Nor do invites it made: those are looked after on their own.
+  assert.equal((await byInvite()).status, 200);
   const again = await connectBot(renewed.token, FIRST, "Robot", helper.device);
   assert.equal(again.registered.ok, true, JSON.stringify(again.registered));
   assert.equal(again.hello.me.username, "Robot");
   assert((await good(again, { op: "e2ee.keys", channelId: news })).epochs.length > 0);
   console.log("A new token passed");
 
+  // Changed while the bot signs in: it has the name of the end, and the old token leaves nothing behind.
+  // Cy makes some of them, as a person may change bots only so often.
+  await good(ana, { op: "member.roles", userId: 3, roleIds: [managers] });
+  await back.next(r => r.event === "me" && r.me.roles.includes(managers));
+  const made = await good(back, { op: "bot.create", name: "Racer" });
+  const racer = made.bot.id, runner = makeDevice(racer);
+  for (let n = 0; n < 3; n++) {
+    const name = `Racer ${n}`;
+    const [grant] = await Promise.all([enter({ bot: made.token }, runner), sleep(n).then(() => good(back, { op: "bot.update", botId: racer, name }))]);
+    const client = await open(grant, racer, name, runner);
+    assert.equal(client.registered.ok, true, JSON.stringify(client.registered));
+    assert.equal(read("SELECT username FROM members WHERE id=?", racer)[0].username, name);
+    const now = await ana.next(r => r.event === "presence" && r.members.some(m => m.id === racer && m.username === name));
+    assert(now);
+    client.process.stdin.end();
+  }
+  await good(back, { op: "bot.delete", botId: racer });
+  for (const [op, maker] of [["bot.token", back], ["bot.delete", ana]]) for (let n = 0; n < 2; n++) {
+    const { bot, token } = await good(maker, { op: "bot.create", name: "Loser" });
+    const device = makeDevice(bot.id);
+    const [grant] = await Promise.all([enter({ bot: token }, device), sleep(n).then(() => good(maker, { op, botId: bot.id, removeDevices: true }))]);
+    if (grant.status === 200) {
+      const client = await open(grant, bot.id, "Loser", device).catch(() => null);
+      assert(!client?.registered.ok, "signed in with an old token");
+    } else assert.equal(grant.error, "bad_token", JSON.stringify(grant));
+    // And while a device of its registers.
+    if (op === "bot.token") {
+      const { token } = await good(maker, { op, botId: bot.id });
+      const grant = await enter({ bot: token }, device);
+      await Promise.all([open(grant, bot.id, "Loser", device).catch(() => null), sleep(n * 4).then(() => good(maker, { op, botId: bot.id, removeDevices: true }))]);
+      await sleep(100);
+      await good(maker, { op: "bot.delete", botId: bot.id });
+    }
+    assert.deepEqual(read("SELECT device_id FROM devices WHERE user_id=?", bot.id), []);
+  }
+  await good(ana, { op: "member.roles", userId: 3, roleIds: [] });
+  console.log("Changes while a bot signs in passed");
+
   // One with an old token shuts out nobody else at its address, nor they it.
   const shared = "127.0.0.200", other = "127.0.0.201";
+  // It counts once, however often it comes back.
+  for (let n = 0; n < 12; n++) assert.equal((await enter({ bot: token }, spare, shared)).status, 401);
+  const several = await Promise.all(Array.from({ length: 8 }, () => enter({ bot: renewed.token }, helper.device, shared)));
+  assert(several.every(grant => grant.status === 200), JSON.stringify(several.map(grant => grant.status)));
   const tried = [];
-  for (let n = 0; n < 10; n++) tried.push((await enter({ bot: token }, spare, shared)).status);
-  assert.deepEqual(tried, [...Array(8).fill(401), 429, 429]);
+  for (let n = 0; n < 9; n++) tried.push((await enter({ bot: `x${n}` }, spare, shared)).status);
+  assert.deepEqual(tried, [...Array(7).fill(401), 429, 429]);
   assert.equal((await enter({ bot: renewed.token }, helper.device, shared)).status, 429);
   assert.equal((await enter(person(3, "cy"), back.device, shared)).status, 200);
   for (let n = 0; n < 9; n++) await enter({ pass: "x" }, spare, other);
@@ -335,9 +418,10 @@ try {
   assert.deepEqual(await ended(again), { reason: "This bot was deleted.", kind: "bot_deleted" });
   await ana.next(r => r.event === "member.forgotten" && r.userId === FIRST);
   await ana.next(r => r.event === "devices" && !r.devices.some(d => d.deviceId === helper.device.deviceId));
-  const rekey = await ana.next(r => r.event === "e2ee.rekey" && r.channelId === news && r.epoch === 3);
+  const rekey = await ana.next(r => r.event === "e2ee.rekey" && r.channelId === news && r.epoch >= 3);
   assert(!rekey.devices.includes(helper.device.deviceId), JSON.stringify(rekey));
   assert.equal((await enter({ bot: renewed.token }, helper.device)).error, "bad_token");
+  assert.equal((await byInvite()).error, "invite_invalid");
   assert.deepEqual(await list(ana), []);
   assert.deepEqual((await roster(ana)).map(m => m.userId), [1, 2, 3]);
   assert.deepEqual((await good(back, { op: "text.history", channelId: news })).messages.find(m => m.id === said.id).author,
@@ -345,18 +429,20 @@ try {
   for (const op of ["delete", "token", "update"]) await refused(ana, { op: `bot.${op}`, botId: FIRST, name: "Back" }, "not_found");
   await refused(ana, { op: "member.roles", userId: FIRST, roleIds: [] }, "not_found");
   assert.deepEqual(read("SELECT username,kind FROM members WHERE id=?", FIRST), [{ username: "Robot", kind: "bot" }]);
-  assert.equal((await good(ana, { op: "bot.create", name: "Next" })).bot.id, FIRST + 1);
+  assert.equal((await good(ana, { op: "bot.create", name: "Next" })).bot.id > FIRST, true);
   console.log("Deleting a bot passed");
 
   // The tokens are nowhere: not on disk, in the audit log or in what the server printed.
   for (const name of readdirSync(dir).filter(name => name.startsWith("voice.db"))) {
-    for (const each of [token, renewed.token]) assert(!readFileSync(join(dir, name)).includes(each), `a token is in ${name}`);
+    for (const each of [token, own.token, renewed.token]) assert(!readFileSync(join(dir, name)).includes(each), `a token is in ${name}`);
   }
   child.kill();
   await once(child, "exit");
-  for (const each of [token, renewed.token]) assert(!log.includes(each), "a token was printed");
-  assert.deepEqual(read("SELECT actor,action,detail FROM audit_log WHERE action LIKE 'bot.%' ORDER BY id").map(e => `${e.actor}|${e.action}|${e.detail}`),
-    ["ben|bot.create|Helper", "ana|bot.update|Helper: renamed to Robot", "ana|bot.token|Robot", "ana|bot.delete|Robot", "ana|bot.create|Next"]);
+  for (const each of [token, own.token, renewed.token]) assert(!log.includes(each), "a token was printed");
+  assert.deepEqual(read("SELECT actor,action,detail FROM audit_log WHERE action LIKE 'bot.%' ORDER BY id").filter(e => !/^(Racer|Loser)/.test(e.detail)).map(e => `${e.actor}|${e.action}|${e.detail}`),
+    ["ben|bot.create|Helper", "ana|bot.token|Helper: stopped working, as the bot may now do more than whoever had it", "ana|bot.token|Helper",
+      "ana|bot.update|Helper: renamed to Robot", "ana|bot.token|Robot", "ana|bot.delete|Robot", "ana|bot.create|Next"]);
+  assert.deepEqual(read("SELECT DISTINCT actor FROM audit_log WHERE actor LIKE 'Helper%'"), [{ actor: "Helper (bot)" }]);
   console.log("Bot checks passed");
 } finally {
   for (const client of clients) if (client.process.exitCode === null) client.process.kill();

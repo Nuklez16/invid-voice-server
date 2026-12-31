@@ -2447,11 +2447,12 @@ impl Sessions {
         Ok((action, target))
     }
 
-    /// A kick, ban, mute, time-out or move from the web panel.
+    /// A kick, ban, mute, time-out or move from the web panel. Gives the bots
+    /// whose tokens it ended.
     pub(super) async fn panel_moderate(
         self: &Arc<Self>,
         record: &Value,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<Vec<(u64, String)>, (String, String)> {
         use crate::device::Action;
         let mut retried = false;
         let change = loop {
@@ -2497,11 +2498,12 @@ impl Sessions {
         };
         // Text keys are remade without someone kicked or banned.
         let out = matches!(change.action, Action::Kick(_) | Action::Ban(_));
+        let bots = change.bots.clone();
         self.moderated(change);
         if out {
             self.rekey(Some(None)).await;
         }
-        Ok(())
+        Ok(bots)
     }
 
     fn moderate(

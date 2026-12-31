@@ -701,6 +701,15 @@ try {
   }
   refused(await api("POST", "/bots", { name: "x" }), 404, "not_found", "Not found.");
   refused(await api("DELETE", "/bots/x"), 404, "not_found", "Not found.");
+  // A device of its can be removed there; nobody else's.
+  const lost = "A".repeat(ana.deviceId.length);
+  const add = new DatabaseSync(join(data, "voice.db"));
+  add.prepare("INSERT INTO devices (device_id,user_id,bundle,created_at,last_seen) VALUES (?,?,'{}',1,2)").run(lost, bot.id);
+  add.close();
+  assert.deepEqual((await good("GET", "/bots")).bots[0].devices, [{ id: lost, createdAt: 1, lastSeen: 2, connected: false }]);
+  await good("DELETE", `/bots/${bot.id}/devices/${lost}`);
+  assert.deepEqual((await good("GET", "/bots")).bots[0].devices, []);
+  refused(await api("DELETE", `/bots/${bot.id}/devices/${ana.deviceId}`), 400, "invalid", "Only a bot's device is removed here.");
   await good("DELETE", `/bots/${bot.id}`);
   await ana.next(r => r.event === "member.forgotten" && r.userId === bot.id);
   refused(await api("DELETE", `/bots/${bot.id}`), 404, "not_found", "That bot no longer exists.");

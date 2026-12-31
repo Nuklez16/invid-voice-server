@@ -443,12 +443,19 @@ fn forget_devices(tx: &Transaction<'_>, id: i64, out: &mut Applied) -> Result<()
         .execute("DELETE FROM devices WHERE user_id=?1", [id])
         .map_err(failed)?;
     if devices > 0 {
-        let devices = crate::device::bundles(tx).map_err(failed)?;
-        out.everyone
-            .push(json!({"event":"devices","devices":devices}));
         // It may have held the key of any channel. Without a device, of none.
         out.rekey = Some(None);
+        tell_devices(tx, out)?;
     }
+    Ok(())
+}
+
+/// Everyone's devices, for everyone. Also once a token ends: a device that was
+/// registered with it just before is not told by a session that is gone.
+pub(super) fn tell_devices(tx: &Transaction<'_>, out: &mut Applied) -> Result<(), Refused> {
+    let devices = crate::device::bundles(tx).map_err(failed)?;
+    out.everyone
+        .push(json!({"event":"devices","devices":devices}));
     Ok(())
 }
 
@@ -519,6 +526,7 @@ pub(super) fn apply(
             if remove {
                 forget_devices(tx, id, out)?;
             }
+            tell_devices(tx, out)?;
             out.bots.push(Change::Ended(
                 u64::try_from(id).map_err(failed)?,
                 End::Token,

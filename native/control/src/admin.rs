@@ -243,6 +243,7 @@ fn tokens_ended(
     if !ended.is_empty() {
         let list = crate::bot::need_tokens(&ended);
         out.reply.insert("botsNeedToken".into(), list);
+        crate::bot::tell_devices(tx, out)?;
         (out.bots).extend((ended.iter()).map(|(id, _)| Change::Ended(*id, End::Token)));
     }
     Ok(())

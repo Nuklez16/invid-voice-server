@@ -938,17 +938,19 @@ impl Panel {
                 done(self.change("channel.reorder", body).await?)
             }
             (&Method::GET | &Method::PUT, ["channels", id, "overrides"]) => {
+                let mut reply = Map::new();
                 if method == Method::PUT {
                     body.insert("channelId".into(), (*id).into());
-                    self.change("channel.permissions", body).await?;
+                    reply = self.change("channel.permissions", body).await?;
                 }
                 let id = (*id).to_owned();
                 let overrides = self
                     .with(move |db| crate::panel_data::overrides(db, &id).map_err(broken))
                     .await?;
+                reply.insert("overrides".into(), overrides.into());
                 match method == Method::PUT {
-                    true => Ok(ok(json!({"overrides": overrides}))),
-                    false => Ok(send(StatusCode::OK, &json!({"overrides": overrides}))),
+                    true => done(reply),
+                    false => Ok(send(StatusCode::OK, &reply.into())),
                 }
             }
             (&Method::PATCH, ["channels", id]) => {
@@ -1112,8 +1114,10 @@ impl Panel {
                 Ok(send(StatusCode::OK, &json!({"count": found["count"]})))
             }
             (&Method::POST, ["members", "prune"]) => {
-                let removed = self.change("members.prune", body).await?;
-                Ok(ok(json!({"removed": removed["count"]})))
+                let mut removed = self.change("members.prune", body).await?;
+                let count = removed.remove("count");
+                removed.insert("removed".into(), count.into());
+                done(removed)
             }
             (&Method::POST, ["members", id, action]) if number(id).is_some() => {
                 body.insert("userId".into(), number(id).into());
@@ -1136,8 +1140,12 @@ impl Panel {
                         let muted = truthy(body.get("muted"));
                         body.insert("muted".into(), muted.into());
                         body.insert("op".into(), format!("member.{action}").into());
-                        (self.sessions.panel_moderate(&Value::Object(body)).await)
+                        let ended = (self.sessions.panel_moderate(&Value::Object(body)).await)
                             .map_err(|(code, message)| refusal(&code, message))?;
+                        if !ended.is_empty() {
+                            let bots = crate::bot::need_tokens(&ended);
+                            return Ok(ok(json!({"botsNeedToken": bots})));
+                        }
                     }
                     _ => return Err(refuse(StatusCode::NOT_FOUND, "not_found", "Not found.")),
                 }

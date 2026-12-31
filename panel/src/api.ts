@@ -23,6 +23,11 @@ export async function api<T>(path: string, options: { method?: string; body?: ob
   }
   const data = await response.json().catch(() => undefined);
   if (!response.ok) throw new ApiError(response.status, data?.message || `The server returned an error (${response.status}).`);
+  // A change that would let whoever has a bot's token do more than they may ends that token.
+  const bots = data?.botsNeedToken as { name: string }[] | undefined;
+  if (bots?.length) {
+    alert(`${bots.map((bot) => bot.name).join(", ")}: the token no longer works, because whoever has it may do less here than the bot. Someone who may do at least as much makes a new one in the app, under the server's bots.`);
+  }
   return data as T;
 }
 
