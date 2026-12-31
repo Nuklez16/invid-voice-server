@@ -153,8 +153,8 @@ pub(super) fn standing(tx: &Transaction<'_>) -> Result<Standing, Refused> {
 
 /// Whoever was told a bot's token may have kept it, and can act as the bot. So
 /// a token stops working once that person may no longer manage the server, or
-/// once the bot may do something they may not that it could not before,
-/// unless they brought that about themselves (`actor`). The bot stays, and
+/// once the bot may do something they may not that it could not before, or
+/// comes to stand as high as they do, unless they brought that about themselves (`actor`). The bot stays, and
 /// needs a new token. Gives those whose token ended, by id and name.
 pub(super) fn settle(
     tx: &Transaction<'_>,
@@ -1021,6 +1021,47 @@ mod tests {
 
     fn sql(db: &Connection, text: &str) {
         db.execute_batch(text).unwrap();
+    }
+
+    #[test]
+    fn a_bot_that_comes_to_stand_as_high_as_its_tokens_holder_ends_the_token() {
+        let nothing_more = |db: &mut Connection| {
+            sql(
+                db,
+                "UPDATE roles SET position=4 WHERE id='admin';
+                INSERT INTO roles (id,name,permissions,position) VALUES ('tops','Tops','[]',3);
+                UPDATE roles SET permissions='[]' WHERE id='mods'",
+            );
+            give(db, 2, &["mods"]).unwrap();
+        };
+        assert!(!lives(nothing_more, |db| give(db, 1, &["tops"]).unwrap()));
+        assert!(!lives(nothing_more, |db| give(db, 1, &["chiefs"]).unwrap()));
+        assert!(!lives(nothing_more, |db| {
+            let order = json!({"op":"role.reorder","roleIds":["chiefs","mods","tops"]});
+            did(db, 1, order).unwrap()
+        }));
+        // The two others may be moved about.
+        assert!(lives(nothing_more, |db| {
+            let order = json!({"op":"role.reorder","roleIds":["mods","tops","chiefs"]});
+            did(db, 1, order).unwrap()
+        }));
+        // Ben keeps his permissions, through a role below the bot's.
+        assert!(!lives(
+            |db| {
+                sql(
+                    db,
+                    "UPDATE roles SET position=position+1 WHERE position>0;
+                    INSERT INTO roles (id,name,permissions,position)
+                    SELECT 'low','Low',permissions,1 FROM roles WHERE id='chiefs';
+                    UPDATE roles SET permissions='[]' WHERE id='mods'",
+                );
+                give(db, 2, &["mods"]).unwrap();
+            },
+            |db| {
+                let record = json!({"op":"member.roles","userId":2,"roleIds":["low"]});
+                did(db, 1, record).unwrap()
+            }
+        ));
     }
 
     /// Cy may only manage channels, and has hidden one from all but the bot's role.

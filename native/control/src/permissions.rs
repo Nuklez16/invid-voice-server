@@ -96,8 +96,9 @@ const NOT_FOR_BOTS: &[Permission] = &[
     Permission::UseCommands,
     Permission::ManageWebhooks,
 ];
-/// Stands for the Admin role in `Beyond`.
+/// Stand for the Admin role, and for a place in the order of roles, in `Beyond`.
 const ADMIN: u32 = 1 << 31;
+const RANK: u32 = 1 << 30;
 
 /// What a bot may do that someone else may not.
 #[derive(Default)]
@@ -330,6 +331,10 @@ impl Access {
         let mut rule = self.server.0 & !held & used;
         if self.admin {
             rule |= ADMIN;
+        }
+        // The same as decides who may change whom: see `bot::below`.
+        if self.highest > 0 && self.highest >= other.highest {
+            rule |= RANK;
         }
         let plain = seen(self.server) & !theirs(other.server) & used;
         let ids: Vec<String> = self.channels.iter().cloned().collect();
