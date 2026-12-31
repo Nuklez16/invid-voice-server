@@ -361,13 +361,17 @@ try {
   const own4 = own.some(a => isIP(a) === 4 && !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(a));
   if (own4) console.log("(This machine has a public IPv4 address: a server that doesn't know its own is not checked)");
   else {
-    // Knowing its IPv6 address says nothing of the IPv4 one a router may have for it. Were this asked for, it would take the 5 seconds.
-    await change("publicIp", "[2a00:1450::7]");
-    hook = await made("Family");
-    const family = await post(images("http://198.41.0.4/", from("/png?family")));
-    assert.deepEqual(family.opened.embeds.map(e => Boolean(e.image.picture)), [false, true]);
-    assert(log.some(line => line.includes(`webhook ${hook.split("/")[3]} was left out`) && line.includes("no public address of its own of that kind")), log.slice(-3).join("\n"));
-    if (!own.some(a => isIP(a) === 6 && /^[23]/.test(a))) {
+    // Knowing its address of one kind says nothing of the other, which its router may have. Were these asked for, they
+    // would take the 5 seconds. Hosts with both kinds are in the guard's unit tests: there is no such name here.
+    const own6 = own.some(a => isIP(a) === 6 && /^[23]/.test(a));
+    for (const [known, url] of [["[2a00:1450::7]", "http://198.41.0.4/"], ...(own6 ? [] : [["198.41.0.4", "http://[2a00:1450::7]/"]])]) {
+      await change("publicIp", known);
+      hook = await made("Family");
+      const family = await post(images(url, from("/png?family")));
+      assert.deepEqual(family.opened.embeds.map(e => Boolean(e.image.picture)), [false, true]);
+      assert(log.some(line => line.includes(`webhook ${hook.split("/")[3]} was left out`) && line.includes("no public address of its own of that kind")), log.slice(-3).join("\n"));
+    }
+    if (!own6) {
       await change("publicIp", "");
       await blind("no public address of this server is known");
       // A private address is no public one, and is said once more, the settings being others.
@@ -386,7 +390,7 @@ try {
   // No address is in the log, but that a webhook's pictures are missing is, once each.
   assert(!log.some(line => line.includes(at)), log.join("\n"));
   const said = log.filter(line => line.includes("was left out"));
-  assert(said.length >= 3 && said.length <= 5, said.join("\n"));
+  assert(said.length >= 3 && said.length <= 6, said.join("\n"));
   // Nor is anything fetched while the operator has stopped the server, which disconnects everyone.
   await panel("POST", "/setup", { code, password: "correct horse battery" });
   const before = reached;

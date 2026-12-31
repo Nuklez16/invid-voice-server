@@ -142,8 +142,8 @@ The server only asks on ports 80 and 443, follows no redirects, uses no proxy, a
 **Set this server's public address (or a domain) to let webhooks show pictures.** Behind a router the server can't tell what its public address is, and a post could have it fetch from that address, which on many routers leads back inside, to the router's own admin page. So it fetches only over the kinds of address, IPv4 and IPv6, of which it knows a public one of its own: from the machine's network, or from its domain or **Public address**. A domain that leads only to private addresses, as it may inside your network, doesn't count.
 
 - **It knows neither:** it fetches nothing. The log says so once, and the panel says so above the list of webhooks.
-- **It knows only its IPv6 address,** as on a machine with IPv6 whose IPv4 address is the router's: it skips every site that has an IPv4 address, which is most of them. The panel says so. Set **Public address** to the public IPv4 address.
-- **It knows only its IPv4 address:** it skips every site that has an IPv6 address, also one that has both. The panel doesn't warn of this; the log gives it as the reason a picture was left out. A domain that leads to both of the server's addresses makes both known.
+- **It knows only its IPv6 address,** as on a machine with IPv6 whose IPv4 address is the router's: it uses only the IPv6 addresses of sites, and pictures from the many sites that have only IPv4 are left out. The panel says so. Set **Public address** to the public IPv4 address.
+- **It knows only its IPv4 address:** it uses only the IPv4 addresses of sites. Only the few sites that have nothing but IPv6 are left out, so the panel doesn't warn of this. A domain that leads to both of the server's addresses makes both known.
 
 It also fetches nothing for as long as its domain or **Public address** is a name that has never been found; after that the addresses last found are used.
 

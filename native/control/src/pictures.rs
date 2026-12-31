@@ -101,7 +101,7 @@ struct Picture {
 enum Why {
     /// The guard refused its address, or its name has none.
     Address,
-    /// The server doesn't know its own public address of the same family.
+    /// Its host has no address of a family the server knows its own in.
     Family,
     /// The server could not tell which addresses are its own.
     Own,
@@ -125,7 +125,7 @@ impl Why {
                 "its address is not one on the public internet, uses a port other than 80 and 443, or could not be looked up"
             }
             Self::Family => {
-                "its host has an IPv4 or IPv6 address, and the server knows no public address of its own of that kind"
+                "its host has only IPv4 or only IPv6 addresses, and the server knows no public address of its own of that kind"
             }
             Self::Own => "the server could not look up its own domain or public address",
             Self::Unplaced => {

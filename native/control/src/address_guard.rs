@@ -4,8 +4,9 @@
 //! only the server can reach.
 //!
 //! A name is looked up once, here. Every address it has must be on the public
-//! internet and not the server's own, or none is used, and the caller connects
-//! to the addresses returned and never to the name, so that a second answer
+//! internet and not the server's own, or none is used. Those of a family (IPv4
+//! or IPv6) in which the server doesn't know its own public address are passed
+//! over, as it couldn't tell if one was its router's. The caller connects to the addresses returned and never to the name, so that a second answer
 //! from its DNS server (DNS rebinding) changes nothing.
 use std::{
     collections::HashMap,
@@ -140,7 +141,7 @@ pub(super) enum Refusal {
     /// It isn't on the public internet, is the server's own, or has too many
     /// addresses or none.
     Address,
-    /// The server doesn't know its own public address of the same family.
+    /// It has none of a family in which the server knows its own public address.
     Family,
 }
 
@@ -299,11 +300,13 @@ impl Target {
         if !some || own.is_called(&self.host) || !found.iter().all(fine) {
             return Err(Refusal::Address);
         }
-        if !found.iter().all(|ip| own.knows(*ip)) {
-            return Err(Refusal::Family);
-        }
         let at = |ip: &IpAddr| SocketAddr::new(ip.to_canonical(), self.port);
-        Ok(found.iter().take(TRIED).map(at).collect())
+        let known = found.iter().filter(|ip| own.knows(**ip));
+        let open: Vec<SocketAddr> = known.take(TRIED).map(at).collect();
+        match open.is_empty() {
+            true => Err(Refusal::Family),
+            false => Ok(open),
+        }
     }
 }
 
@@ -876,19 +879,7 @@ mod tests {
     fn a_family_is_fetched_from_only_when_the_servers_own_address_in_it_is_known() {
         const V4: &str = "198.41.0.4";
         const V6: &str = "2a00:1450::7";
-        let (only4, only6) = (&["8.8.8.8"][..], &["2606:4700::1"][..]);
-        let (both, carried) = (&["2606:4700::1", "8.8.8.8"][..], &["64:ff9b::808:808"][..]);
-        for (known, lacks, open) in [
-            (&[][..], "any", &[][..]),
-            // What a domain looked up inside the network, or a wrong setting, says.
-            (&["192.168.1.2", "fd00::1", "127.0.0.1"], "any", &[]),
-            // An address that carries an IPv4 one is that one.
-            (&[V4], "", &[only4, carried]),
-            (&["10.0.0.2", "fe80::1", V4], "", &[only4, carried]),
-            (&[V6], "IPv4", &[only6]),
-            (&["192.168.1.2", V6], "IPv4", &[only6]),
-            (&[V6, V4], "", &[only4, only6, both, carried]),
-        ] {
+        let own = |known: &[&str]| {
             let mut own = Own::default();
             for text in known {
                 own.learn(ip(text));
@@ -897,17 +888,94 @@ mod tests {
             // Where the post came to is no knowledge: whoever posts can say it.
             own.add(ip("9.9.9.9"));
             own.add(ip("2620:fe::fe"));
+            own
+        };
+        let checked = |own: &Own, found: &[&str]| {
+            let target = Target::read("https://example.org/", None).unwrap();
+            let found: Vec<IpAddr> = found.iter().map(|text| ip(text)).collect();
+            let open = target.checked(&found, own, None)?;
+            Ok(open
+                .iter()
+                .map(|at| at.ip().to_string())
+                .collect::<Vec<_>>())
+        };
+        // What a host has, and what is left of it over IPv4 and over IPv6.
+        let many = [
+            "2606:4700::1",
+            "2606:4700::2",
+            "2606:4700::3",
+            "2606:4700::4",
+            "8.8.8.1",
+            "8.8.8.2",
+            "8.8.8.3",
+            "8.8.8.4",
+        ];
+        let hosts = [
+            (&["8.8.8.8"][..], &["8.8.8.8"][..], &[][..]),
+            (&["2606:4700::1"], &[], &["2606:4700::1"]),
+            (
+                &["2606:4700::1", "8.8.8.8"],
+                &["8.8.8.8"],
+                &["2606:4700::1"],
+            ),
+            (
+                &["8.8.8.8", "2606:4700::1"],
+                &["8.8.8.8"],
+                &["2606:4700::1"],
+            ),
+            // An address that carries an IPv4 one is that one.
+            (&["64:ff9b::808:808"], &["64:ff9b::808:808"], &[]),
+            // Three of those that are left, however many come before them.
+            (&many, &many[4..7], &many[..3]),
+        ];
+        for (known, lacks, v4, v6) in [
+            (&[][..], "any", false, false),
+            // What a domain looked up inside the network, or a wrong setting, says.
+            (
+                &["192.168.1.2", "fd00::1", "127.0.0.1"],
+                "any",
+                false,
+                false,
+            ),
+            (&[V4], "", true, false),
+            (&["10.0.0.2", "fe80::1", V4], "", true, false),
+            (&[V6], "IPv4", false, true),
+            (&["192.168.1.2", V6], "IPv4", false, true),
+            (&[V6, V4], "", true, true),
+        ] {
+            let own = own(known);
             assert_eq!(own.lacks(), lacks, "{known:?}");
-            assert_eq!(own.is_placed(), !open.is_empty(), "{known:?}");
-            for found in [only4, only6, both, carried] {
-                let target = Target::read("https://example.org/", None).unwrap();
-                let found_ips: Vec<IpAddr> = found.iter().map(|text| ip(text)).collect();
-                let got = target.checked(&found_ips, &own, None);
-                let wanted = match open.contains(&found) {
-                    true => Ok(found.len()),
-                    false => Err(Refusal::Family),
+            assert_eq!(own.is_placed(), v4 || v6, "{known:?}");
+            for (found, over4, over6) in hosts {
+                let wanted = match (v4, v6) {
+                    (true, true) => &found[..found.len().min(3)],
+                    (true, false) => over4,
+                    (false, true) => over6,
+                    (false, false) => &[],
                 };
-                assert_eq!(got.map(|at| at.len()), wanted, "{known:?} {found:?}");
+                let wanted = match wanted {
+                    [] => Err(Refusal::Family),
+                    wanted => Ok(wanted.iter().map(|text| text.to_string()).collect()),
+                };
+                assert_eq!(checked(&own, found), wanted, "{known:?} {found:?}");
+            }
+            // One that is private, special or the server's own refuses them
+            // all, also when it is of the family that would be passed over.
+            for bad in [
+                "10.0.0.1",
+                "169.254.169.254",
+                "9.9.9.9",
+                "::1",
+                "fd00::2",
+                "2620:fe::1",
+            ] {
+                for found in [
+                    &["8.8.8.8", "2606:4700::1", bad],
+                    &[bad, "2606:4700::1", "8.8.8.8"],
+                ] {
+                    let got = checked(&own, found);
+                    assert_eq!(got, Err(Refusal::Address), "{known:?} {found:?}");
+                }
             }
         }
     }

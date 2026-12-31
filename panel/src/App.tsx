@@ -1548,7 +1548,7 @@ function WebhookList({ channels, onSignedOut }: TabProps & { channels: Channel[]
   return (
     <>
       {data?.needsAddress === "any" && data.port > 0 && <Notice tone="warn">Set this server's public address to let webhooks show pictures. It knows no public address of its own, from its network, its domain or Public address, so it fetches none.</Notice>}
-      {data?.needsAddress === "IPv4" && data.port > 0 && <Notice tone="warn">Set this server's public IPv4 address to let webhooks show more pictures. It knows only its IPv6 one, so it fetches none from sites that have an IPv4 address.</Notice>}
+      {data?.needsAddress === "IPv4" && data.port > 0 && <Notice tone="warn">Set this server's public IPv4 address to let webhooks show more pictures. It knows only its IPv6 one, so it fetches none from the many sites that have only IPv4 addresses.</Notice>}
       <Notice>{loadError || error || data?.problem}</Notice>
       {data && data.webhooks.length > 0 && data.port === 0 && <Notice tone="warn">The webhook port is off, so nothing can be posted to these webhooks.</Notice>}
       {!data ? null : !data.webhooks.length ? <p class="muted">No webhooks.</p> : (
