@@ -454,14 +454,15 @@ fn too_large() -> Reply {
     )
 }
 
-/// A request's body. Who waits to be told to go on (`Expect`) has sent nothing
-/// to read.
+/// A request's body, and whether anything of it is on its way. Who waits to be
+/// told to go on (`Expect`) sends nothing before it is first read.
 struct Sent {
     body: Incoming,
     coming: bool,
 }
 
-async fn read(Sent { body, .. }: &mut Sent) -> Result<Vec<u8>, Reply> {
+async fn read(Sent { body, coming }: &mut Sent) -> Result<Vec<u8>, Reply> {
+    *coming = true;
     let all = async {
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
