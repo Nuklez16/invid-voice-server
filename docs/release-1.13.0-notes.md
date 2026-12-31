@@ -89,6 +89,7 @@ All of this was on Debian 13, before the version number was changed.
 
 - **Automated tests**: those of the server and relay, the Node tests, and every script that drives the built server except the one for signed updates (`update.mjs`). They cover posting over HTTPS, also with `curl`, the limits, keys that are late, wrong or missing, and pictures from a host on the same machine.
 - **The database step** from schema 17 to 18, with made-up records.
+- **The release rehearsal**: this version installed over 1.0.0 on Debian 12 and 13 and Windows Server 2022 and 2025, after a failed start was put back, with the stored records unchanged.
 - **Pictures from the internet**: a PNG from python.org was fetched over IPv4, stored, and opened again with the message's key. An SVG, a GitHub avatar link that redirects, and a name that leads to the machine itself were left out.
 - **The core of Invid Desktop 1.19.0**, run without its window: one made a webhook and built its address as the app's Server settings page does, `curl` posted to that address, and another opened and checked the message, its name, an embed and two pictures. This also passed in a channel where two people had already written, and all of the app's other server checks (voice, screen share, moderation and the rest) passed against this server.
 - **The core of Invid Desktop 1.18.0**, run without its window on a server with webhook messages in the channel: two of them connected, talked in voice and text, and came back after a restart.
@@ -96,7 +97,7 @@ All of this was on Debian 13, before the version number was changed.
 ## Not yet checked
 
 - The panel's new parts were not opened in a browser.
-- Nothing here was run on Windows, neither the server nor the installer.
+- On Windows only the release rehearsal ran: it installs this version over 1.0.0 on Windows Server 2022 and 2025 and checks that it starts and keeps its records. Webhooks themselves were not tried on Windows.
 - A real 1.12.0 data folder was not updated through the installer, and going back was not rehearsed for this version.
 - Desktop 1.18.0 was tried only as described above, and the phone app not at all against this server.
 - No outside service, such as GitHub Actions or Grafana, has posted to it over the internet, and the webhook port was not tried with a Let's Encrypt certificate from the real service.
