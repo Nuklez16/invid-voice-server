@@ -535,6 +535,8 @@ pub(super) fn apply(
         out.reply.insert("nameColour".into(), colour.into());
         let port = crate::integrations::port(tx).map_err(failed)?;
         out.reply.insert("integrationsPort".into(), port.into());
+        let outbound = crate::pictures::outbound(tx)?;
+        out.reply.insert("pictures".into(), outbound);
         let address = crate::store::advertised(tx).map_err(failed)?;
         out.reply.insert(
             "address".into(),

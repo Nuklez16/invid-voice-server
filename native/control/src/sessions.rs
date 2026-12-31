@@ -467,6 +467,8 @@ pub(super) struct Sessions {
     enabled: AtomicBool,
     /// The port posts to webhooks are taken on, and how that is going.
     pub(super) integrations: crate::integrations::Door,
+    /// The pictures webhook posts name, and whether they are fetched.
+    pub(super) pictures: Arc<crate::pictures::Gallery>,
     /// Set while what another program wrote may not have been read yet.
     owed: AtomicBool,
     /// Set when the webhook device's missing keys are to be looked at soon.
@@ -578,6 +580,7 @@ impl Sessions {
             invalid: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             integrations: Default::default(),
+            pictures: Default::default(),
             owed: AtomicBool::new(false),
             webhooks_owed: AtomicBool::new(false),
             security,
@@ -622,6 +625,7 @@ impl Sessions {
         }
         let port = now["integrationsPort"].as_u64().unwrap_or(0);
         self.integrations.move_to(port as u16);
+        self.pictures.follow(&now["pictures"]);
         if let Some(emojis) = now["emojis"].as_array() {
             let names = emoji_names(emojis);
             let mut held = self.emojis.write().expect("emojis");
@@ -1792,7 +1796,10 @@ impl Sessions {
         &self,
         post: crate::webhook_device::Post,
     ) -> Result<Value, crate::webhook_device::Unposted> {
-        let mut reply = self.outside(post.record()).await?;
+        let mut record = post.record();
+        // What else is on its way to storage counts, as for an upload.
+        record["incoming"] = self.incoming.load(Ordering::Acquire).into();
+        let mut reply = self.outside(record).await?;
         Ok(reply.remove("message").unwrap_or_default())
     }
 

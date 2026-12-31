@@ -449,8 +449,14 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
         if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
             fields.insert("poll".into(), poll);
         }
+        // A webhook has no link previews, and people no fetched pictures.
+        let beside = if message.webhook {
+            "pictures"
+        } else {
+            "previews"
+        };
         if let (false, Some(fields)) = (previews.is_empty(), json.as_object_mut()) {
-            fields.insert("previews".into(), previews.into());
+            fields.insert(beside.into(), previews.into());
         }
         out.push(json);
     }

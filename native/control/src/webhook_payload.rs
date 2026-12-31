@@ -31,7 +31,6 @@ const NOT_JSON: u32 = 50109;
 
 /// Where a picture the payload names is shown; embeds are counted from 0.
 #[derive(Debug, PartialEq, Clone, Copy)]
-#[allow(dead_code)] // Read once pictures are fetched.
 pub(super) enum Spot {
     /// The message's avatar (`avatar_url`).
     Avatar,
@@ -43,7 +42,6 @@ pub(super) enum Spot {
 
 /// A picture the payload names by its address, http or https.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)] // Read once pictures are fetched.
 pub(super) struct Wanted {
     pub url: String,
     pub spot: Spot,
@@ -315,8 +313,8 @@ fn embed(
 }
 
 /// Reads a payload, or says what is wrong with it. Members this server does
-/// nothing with (`allowed_mentions`, `tts`, `flags`, `thread_name`,
-/// `components`, `attachments` and any other) are passed over.
+/// nothing with (`allowed_mentions`, `tts`, `flags`, `components`,
+/// `attachments` and any other) are passed over.
 pub(super) fn read(body: &[u8]) -> Result<Payload, Wrong> {
     let given = match serde_json::from_slice::<Value>(body) {
         Ok(given @ Value::Object(_)) => given,

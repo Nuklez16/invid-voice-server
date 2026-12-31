@@ -626,6 +626,94 @@ impl From<Refused> for Unposted {
     }
 }
 
+/// What a post shows besides its text, while pictures can still be left out.
+struct Shown {
+    avatar: Option<String>,
+    embeds: Vec<Value>,
+    pictures: Vec<Value>,
+}
+
+/// What a picture takes in storage: its bytes and the tag they are sealed with.
+fn stored_size(picture: &Value) -> i64 {
+    (picture["size"].as_i64().unwrap_or(0)).saturating_add(crate::pictures::TAG)
+}
+
+impl Shown {
+    /// Takes out picture `at` and every mention of it, and has its file deleted.
+    fn leave_out(&mut self, at: usize, out: &mut Applied) {
+        let id = self.pictures.remove(at)["id"].take();
+        if self.avatar.as_deref() == id.as_str() {
+            self.avatar = None;
+        }
+        for part in (self.embeds.iter_mut())
+            .filter_map(Value::as_object_mut)
+            .flat_map(|embed| embed.values_mut())
+            .filter_map(Value::as_object_mut)
+        {
+            part.retain(|name, value| {
+                !matches!(name.as_str(), "picture" | "icon_picture") || *value != id
+            });
+        }
+        out.remove.extend(id.as_str().map(str::to_owned));
+    }
+
+    /// Leaves out what the server's storage has no room for, or takes no
+    /// picture as large as. `incoming` is all that is on its way there, these
+    /// pictures included.
+    fn fit(
+        &mut self,
+        tx: &Transaction<'_>,
+        incoming: i64,
+        out: &mut Applied,
+    ) -> Result<(), Refused> {
+        if self.pictures.is_empty() {
+            return Ok(());
+        }
+        let (spare, most) = (crate::files::spare(tx)?, crate::files::largest_picture(tx)?);
+        let mine: i64 = self.pictures.iter().map(stored_size).sum();
+        let (mut used, mut at) = (incoming.saturating_sub(mine).max(0), 0);
+        while let Some(size) = self.pictures.get(at).map(stored_size) {
+            if (used + size) as f64 > spare || size as f64 > most {
+                self.leave_out(at, out);
+            } else {
+                used += size;
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the pictures as the message's. Like a link preview's, their
+    /// rows have its id negated, which is what deletes them with it; what the
+    /// author is says which of the two they are.
+    fn store(
+        &self,
+        tx: &Transaction<'_>,
+        channel: &str,
+        webhook: i64,
+        message: i64,
+        at: i64,
+    ) -> Result<(), Refused> {
+        for (position, picture) in self.pictures.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO attachments (id,channel_id,message_id,uploader_id,kind,type,name,size,created_at,position)
+                VALUES (?1,?2,?3,?4,'image','application/octet-stream','attachment',?5,?6,?7)",
+                params![
+                    picture["id"].as_str(),
+                    channel,
+                    -message,
+                    webhook,
+                    stored_size(picture),
+                    at,
+                    position as i64
+                ],
+            )
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
 /// `webhook.post`: seals a post with the newest key the device holds, which
 /// may be older than the channel's newest, and sends it like any message.
 pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> Result<(), Refused> {
@@ -664,22 +752,37 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
     };
     let at = now();
     let uid = B64.encode(random::<16>().map_err(failed)?);
-    let content = Content {
-        uid: &uid,
-        body,
-        sent_at: at,
-        name: record["name"].as_str(),
-        avatar: record["avatar"].as_str(),
-        embeds: list("embeds"),
-        pictures: list("pictures"),
+    let mut shown = Shown {
+        avatar: record["avatar"].as_str().map(str::to_owned),
+        embeds: list("embeds").to_vec(),
+        pictures: list("pictures").to_vec(),
     };
+    shown.fit(tx, record["incoming"].as_i64().unwrap_or(0), out)?;
     let place = Place {
         channel: &channel,
         epoch,
         author: id,
     };
-    let iv = random().map_err(failed)?;
-    let sealed = message(&keys, &secret, &place, &content, iv).map_err(|why| match why {
+    let sealed = loop {
+        let content = Content {
+            uid: &uid,
+            body,
+            sent_at: at,
+            name: record["name"].as_str(),
+            avatar: shown.avatar.as_deref(),
+            embeds: &shown.embeds,
+            pictures: &shown.pictures,
+        };
+        let iv = random().map_err(failed)?;
+        match message(&keys, &secret, &place, &content, iv) {
+            // Too long only for what its pictures add: it goes without the last.
+            Err(Unsealed::TooLarge) if !shown.pictures.is_empty() => {
+                shown.leave_out(shown.pictures.len() - 1, out);
+            }
+            done => break done,
+        }
+    };
+    let sealed = sealed.map_err(|why| match why {
         Unsealed::TooLarge => ("too_large", "That message is too long.".to_owned()),
         Unsealed::Shape => (
             "invalid",
@@ -692,7 +795,9 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
         params![channel, id, sealed.to_string(), at],
     )
     .map_err(failed)?;
-    let sent = crate::messages::message(tx, tx.last_insert_rowid())?;
+    let message = tx.last_insert_rowid();
+    shown.store(tx, &channel, id, message, at)?;
+    let sent = crate::messages::message(tx, message)?;
     tx.execute("UPDATE webhooks SET last_used=?1 WHERE id=?2", [at, id])
         .map_err(failed)?;
     rotate(tx, &channel, at, out)?;
@@ -1003,6 +1108,113 @@ mod tests {
             act(&mut db, 0, &on, says("hi")).err().map(Unposted::from),
             Some(Unposted::Gone)
         );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_go_with_a_message_as_far_as_there_is_room() {
+        let (dir, mut db) = server();
+        let lobby = named(&db, "Lobby");
+        let ana = device(&db, 1);
+        let on = [(&ana, 1)];
+        act(&mut db, 1, &on, make(&lobby)).unwrap();
+        let hook = ours(&mut db);
+        act(&mut db, 1, &on, gives(&ana, &hook.bundle, &lobby, 1, false)).unwrap();
+        let place = Place {
+            channel: &lobby,
+            epoch: 1,
+            author: HOOK as i64,
+        };
+        // Six pictures, `p0` the avatar and the others in an embed each.
+        const SIZE: i64 = 1 << 20;
+        let ids: Vec<String> = (0..6).map(|n| format!("{:020}", n)).collect();
+        let six = |body: &str, incoming: i64| {
+            let pictures: Vec<Value> = (ids.iter())
+                .map(|id| json!({"id":id,"key":"k".repeat(43),"iv":"i".repeat(16),"type":"image/jpeg","size":SIZE}))
+                .collect();
+            let embeds: Vec<Value> = (ids[1..].iter())
+                .map(|id| json!({"title":"t","image":{"url":"https://example.org","picture":id},"footer":{"text":"f","icon_picture":id}}))
+                .collect();
+            json!({"op":"webhook.post","webhookId":HOOK,"body":body,"avatar":ids[0],"embeds":embeds,"pictures":pictures,"incoming":incoming})
+        };
+        // The message as stored, the ids listed inside and outside, and the files to delete.
+        let post = |db: &mut Connection, record: Value| {
+            let done = act(db, 0, &on, record).unwrap();
+            let sent = done.reply["message"].clone();
+            let plain = opened(&hook.bundle, &SECRET, &place, &sent["sealed"]).unwrap();
+            let list = |value: &Value| -> Vec<String> {
+                (value.as_array().into_iter().flatten())
+                    .map(|p| p["id"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let inside = list(&plain["pictures"]);
+            assert_eq!(list(&sent["pictures"]), inside);
+            assert_eq!(
+                plain["webhook"]["avatar"].is_string(),
+                inside.contains(&ids[0])
+            );
+            for (id, embed) in ids[1..].iter().zip(plain["embeds"].as_array().unwrap()) {
+                let there = json!(inside.contains(id).then_some(id));
+                assert_eq!(embed["image"]["picture"], there);
+                assert_eq!(embed["footer"]["icon_picture"], there);
+                assert_eq!(embed["image"]["url"], "https://example.org");
+            }
+            (sent, inside, done.remove)
+        };
+        let all = 6 * (SIZE + 16);
+        let (first, inside, gone) = post(&mut db, six("hi", all));
+        assert_eq!((inside, gone), (ids.clone(), vec![]));
+        assert!(first.get("previews").is_none());
+        assert_eq!(first["attachments"], json!([]));
+        assert_eq!(
+            first["pictures"][0],
+            json!({"id":ids[0],"kind":"image","type":"application/octet-stream","name":"attachment","size":SIZE + 16})
+        );
+        // They go with it.
+        let delete = json!({"op":"text.delete","messageId":first["id"]});
+        let mut gone = act(&mut db, 1, &on, delete).unwrap().remove;
+        gone.sort();
+        assert_eq!(gone, ids);
+        let left = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM attachments", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(left(&db), 0);
+        let set =
+            |db: &Connection, key: &str, value: &str| crate::store::set(db, key, value).unwrap();
+        let clear = |db: &Connection| db.execute("DELETE FROM attachments", []).unwrap();
+
+        // Too long with all their keys: the last ones go, and the avatar would go last.
+        let body = "a".repeat(10_800);
+        let (_, inside, gone) = post(&mut db, six(&body, all));
+        assert!((1..6).contains(&inside.len()), "{inside:?}");
+        assert_eq!(inside, ids[..inside.len()]);
+        let mut left_out = ids[inside.len()..].to_vec();
+        left_out.reverse();
+        assert_eq!(gone, left_out);
+        assert_eq!(left(&db), inside.len() as i64);
+        clear(&db);
+        // Too long without any.
+        let long = act(&mut db, 0, &on, six(&"a".repeat(12_288), all));
+        assert_eq!(long.err().map(Unposted::from), Some(Unposted::TooLarge));
+
+        // Storage has room for three, and then for one, as uploads are arriving.
+        set(&db, "filesQuotaMb", "4");
+        for (others, fit) in [(0, 3), (2 * SIZE, 1), (4 * SIZE, 0)] {
+            let (sent, inside, gone) = post(&mut db, six("hi", all + others));
+            assert_eq!((inside, gone), (ids[..fit].to_vec(), ids[fit..].to_vec()));
+            assert_eq!(sent.get("pictures").is_some(), fit > 0);
+            clear(&db);
+        }
+        // None where people may attach none, or none that large.
+        set(&db, "filesQuotaMb", "2048");
+        for most in ["0", "1"] {
+            set(&db, "maxImageMb", most);
+            assert_eq!(post(&mut db, six("hi", all)).1, Vec::<String>::new());
+        }
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

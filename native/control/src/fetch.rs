@@ -45,6 +45,19 @@ impl Sent {
     }
 }
 
+/// Ordinary TLS that trusts the web's certificate authorities, and those in
+/// `trusted`.
+pub(crate) fn web_tls(trusted: Option<&str>) -> Result<ClientConfig, Failure> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in CertificateDer::pem_slice_iter(trusted.unwrap_or("").as_bytes()) {
+        roots.add(root?)?;
+    }
+    let builder = ClientConfig::builder_with_provider(Arc::new(aws::default_provider()))
+        .with_safe_default_protocol_versions()?;
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
 /// Sends one request to the address in its URI and returns the reply with
 /// its body still to read. `trusted` adds a certificate authority to the web's.
 async fn open(
@@ -75,15 +88,7 @@ async fn open(
         )),
     );
     let response = if secure {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for root in CertificateDer::pem_slice_iter(trusted.unwrap_or("").as_bytes()) {
-            roots.add(root?)?;
-        }
-        let config = ClientConfig::builder_with_provider(Arc::new(aws::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = web_tls(trusted)?;
         let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
         let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, tcp)

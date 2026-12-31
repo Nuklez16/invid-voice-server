@@ -39,6 +39,7 @@ fn validate_snapshot(
     Ok(())
 }
 mod acme;
+mod address_guard;
 mod admin;
 pub mod admission;
 mod afk;
@@ -64,6 +65,7 @@ mod panel_data;
 pub mod pass;
 pub mod password;
 pub mod permissions;
+mod pictures;
 mod recording;
 mod rooms;
 pub mod runtime;

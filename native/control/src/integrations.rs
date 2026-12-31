@@ -506,14 +506,6 @@ async fn drain(body: &mut Incoming) {
     let _ = timeout(Duration::from_secs(2), rest).await;
 }
 
-/// Fetches the pictures a payload names and puts each in its place: answers
-/// the id of the message's avatar, and the pictures stored. This server
-/// fetches none yet, so their addresses stay in the embeds, where apps never
-/// load them.
-async fn pictures(_payload: &mut Payload) -> (Option<String>, Vec<Value>) {
-    (None, Vec::new())
-}
-
 /// What answers on the integrations port, and what it remembers of who asked.
 struct Desk {
     sessions: Arc<Sessions>,
@@ -697,7 +689,8 @@ impl Desk {
         let (sessions, working) = (self.sessions.clone(), self.working.clone());
         let hash = hash.to_owned();
         let work = async move {
-            let (avatar, pictures) = pictures(&mut payload).await;
+            let gallery = sessions.pictures.clone();
+            let hung = gallery.hang(&sessions, webhook, &mut payload).await;
             let _turn = working.acquire_owned().await;
             // The body may have taken a while: the operator may have stopped
             // the server or closed this port since.
@@ -709,11 +702,15 @@ impl Desk {
                 hash,
                 body: payload.body,
                 name: payload.name,
-                avatar,
+                avatar: hung.avatar,
                 embeds: payload.embeds,
-                pictures,
+                pictures: hung.pictures,
             };
-            sessions.webhook_post(post).await.map_err(unposted)
+            let message = sessions.webhook_post(post).await.map_err(unposted)?;
+            if let Some(files) = hung.files {
+                files.taken();
+            }
+            Ok(message)
         };
         (tokio::spawn(work).await).unwrap_or_else(|_| Err(unposted(broken())))
     }

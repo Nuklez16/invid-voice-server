@@ -25,6 +25,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("panelPort", "9988"),
     // Where programs outside post to webhooks; 0 is off.
     ("integrationsPort", "0"),
+    // Whether the pictures webhook posts name are fetched.
+    ("webhookPictures", "1"),
     ("panelHost", "127.0.0.1"),
     ("tlsMode", "self-signed"),
     ("domain", ""),
@@ -75,6 +77,7 @@ const LIVE: &[&str] = &[
     "inviteSite",
     "publicIp",
     "integrationsPort",
+    "webhookPictures",
 ];
 
 pub const FIRST_KEY_LABEL: &str = "First start";
@@ -397,7 +400,7 @@ pub fn view(db: &Connection) -> rusqlite::Result<Vec<(&'static str, Value)>> {
         let shown = match *key {
             "serverPassword" => ("hasServerPassword", json!(!value.is_empty())),
             "panelPassword" | "voiceEnabled" => continue,
-            "historyEscrow" | "autoUpdate" => (*key, json!(value == "1")),
+            "historyEscrow" | "autoUpdate" | "webhookPictures" => (*key, json!(value == "1")),
             "serverName" | "nameColour" | "panelHost" | "tlsMode" | "domain" | "acmeEmail"
             | "certFile" | "keyFile" | "publicIp" | "afkChannel" | "inviteSite" => {
                 (*key, json!(value))
@@ -494,7 +497,7 @@ pub fn save_settings(db: &Connection, input: &Map<String, Value>) -> Result<(boo
             next.push((key, whole(value, 0.0, 4096.0, &refusal)?));
         }
     }
-    for key in ["autoUpdate", "historyEscrow"] {
+    for key in ["autoUpdate", "historyEscrow", "webhookPictures"] {
         if let Some(value) = given(key) {
             let on = match value {
                 Value::Bool(on) => *on,
@@ -1011,6 +1014,10 @@ mod tests {
             ),
             (json!({"autoUpdate":"yes"}), "autoUpdate is on or off."),
             (
+                json!({"webhookPictures":2}),
+                "webhookPictures is on or off.",
+            ),
+            (
                 json!({"inviteSite":"http://voice.invid.au"}),
                 "The website for invite links must look like https://voice.invid.au, or be empty to make no short links.",
             ),
@@ -1062,6 +1069,17 @@ mod tests {
             Ok((true, false))
         );
         assert_eq!(save(json!({"integrationsPort":0})), Ok((false, false)));
+        assert!(
+            view(&db)
+                .unwrap()
+                .contains(&("webhookPictures", json!(true)))
+        );
+        assert_eq!(save(json!({"webhookPictures":"0"})), Ok((false, false)));
+        assert!(
+            view(&db)
+                .unwrap()
+                .contains(&("webhookPictures", json!(false)))
+        );
         assert!(view(&db).unwrap().contains(&("integrationsPort", json!(0))));
         assert_eq!(
             save(json!({"tlsMode":"acme","domain":"Voice.Example.org"})),
