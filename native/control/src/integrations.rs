@@ -750,6 +750,13 @@ impl Desk {
                 ..Post::default()
             };
             let gallery = sessions.pictures.clone();
+            // Nothing is fetched for a post that is then refused.
+            if gallery.is_on() && !payload.pictures.is_empty() {
+                let _turn = working.acquire().await;
+                open()?;
+                let tried = sessions.webhook_try(post.clone()).await;
+                tried.map_err(unposted)?;
+            }
             let hung = (gallery.hang(&sessions, webhook, &reached, &mut payload)).await;
             let _turn = working.acquire().await;
             open()?;

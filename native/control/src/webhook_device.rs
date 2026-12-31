@@ -715,7 +715,8 @@ impl Shown {
 }
 
 /// `webhook.post`: seals a post with the newest key the device holds, which
-/// may be older than the channel's newest, and sends it like any message.
+/// may be older than the channel's newest, and sends it like any message. With
+/// `trial` it is only sealed: nothing is stored or sent.
 pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> Result<(), Refused> {
     let gone = || ("not_found", "That webhook no longer exists.".to_owned());
     let id = (record["webhookId"].as_u64())
@@ -790,6 +791,9 @@ pub(super) fn post(tx: &Transaction<'_>, record: &Value, out: &mut Applied) -> R
         ),
         Unsealed::Failed => failed(()),
     })?;
+    if record["trial"] == true {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO messages (channel_id,author_id,body,sealed,created_at) VALUES (?1,?2,'',?3,?4)",
         params![channel, id, sealed.to_string(), at],
@@ -1080,6 +1084,13 @@ mod tests {
         ] {
             assert_eq!(act(&mut db, 0, &on, post).err().unwrap().0, why);
         }
+        // Only tried, a post is refused for the same reasons, or leaves nothing.
+        let mut long = says(&"\u{1f680}".repeat(4000));
+        let mut fine = says("tried");
+        (long["trial"], fine["trial"]) = (true.into(), true.into());
+        assert_eq!(act(&mut db, 0, &on, long).err().unwrap().0, "too_large");
+        let tried = act(&mut db, 0, &on, fine).unwrap();
+        assert!(tried.reply.is_empty() && tried.viewers.is_empty());
         let count: i64 = db
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
             .unwrap();

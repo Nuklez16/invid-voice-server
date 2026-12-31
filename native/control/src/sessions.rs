@@ -1790,6 +1790,17 @@ impl Sessions {
         Ok(self.outside(record).await?["known"] == true)
     }
 
+    /// Whether a post could be made as it is, without pictures: whatever would
+    /// refuse it does so here, before anything is fetched for it.
+    pub(super) async fn webhook_try(
+        &self,
+        post: crate::webhook_device::Post,
+    ) -> Result<(), crate::webhook_device::Unposted> {
+        let mut record = post.record();
+        record["trial"] = true.into();
+        self.outside(record).await.map(|_| ())
+    }
+
     /// Posts what a program outside sent to a webhook, if the hash that comes
     /// with it is still that of the webhook's token. Answers the message as `message` events carry it.
     pub(super) async fn webhook_post(

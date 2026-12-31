@@ -7,11 +7,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { createDecipheriv, randomBytes, sign } from "node:crypto";
 import { createServer as createHost } from "node:http";
 import { request } from "node:https";
-import { createServer } from "node:net";
+import { connect as connectTo, createServer, isIP } from "node:net";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -35,6 +35,7 @@ async function freePort() {
 const cli = (...args) => {
   const done = spawnSync(program, ["--data", data, ...args], { encoding: "utf8" });
   assert.equal(done.status, 0, done.stderr);
+  return done.stdout.trim();
 };
 const until = async (what, matches) => {
   for (const end = Date.now() + 15000; !(await matches()); await sleep(50)) assert(Date.now() < end, `never ${what}`);
@@ -47,6 +48,8 @@ const pictures = Object.fromEntries(Object.entries(starts).map(([kind, start]) =
 pictures["/largest"] = Buffer.concat([starts.png, randomBytes(LARGEST - 8)]);
 /** The path of every request the host got, and its headers. */
 const asked = [];
+/** How many connections it got, whatever came over them. */
+let reached = 0;
 const host = createHost((req, res) => {
   asked.push({ path: req.url, headers: req.headers });
   const path = req.url.split("?")[0];
@@ -72,7 +75,7 @@ const host = createHost((req, res) => {
     return res.on("close", () => clearInterval(timer));
   }
   say(200, {}, pictures[path]);
-});
+}).on("connection", () => { reached++; });
 try {
   host.listen(0, "127.0.0.1");
   await once(host, "listening");
@@ -83,6 +86,7 @@ try {
   const store = new Store(join(data, "voice.db"));
   const server = store.serverId;
   const news = store.createChannel({ name: "News", kind: "text" }).id;
+  const quiet = store.createChannel({ name: "Quiet", kind: "text" }).id;
   for (const [id, name] of [[1, "ana"], [2, "ben"], [3, "cy"]]) store.touchMember(id, name, null);
   store.grantRole(1, ADMIN_ROLE, "fixture");
   const reader = store.createRole({ name: "Reader", colour: null, permissions: [], mentionable: false, hoist: false });
@@ -91,8 +95,11 @@ try {
   store.grantRole(2, reader.id, "fixture");
   store.setSetting("clientPort", String(clientPort));
   store.setSetting("panelPort", String(panelPort));
+  // Nothing is fetched before the server knows its own address. This is a name server's, which it never asks.
+  store.setSetting("publicIp", "198.41.0.4");
   store.close();
   cli("set", "integrationsPort", String(hookPort));
+  const code = cli("setup-code");
   const log = [];
   // Only a debug build has a way to fetch from an address like this, and only from this one.
   child = spawn(program, ["--data", data, "--keys", issuer.keysFile], { stdio: ["ignore", "pipe", "pipe"],
@@ -255,19 +262,67 @@ try {
   console.log("Whatever a picture's host does, the post goes out in time");
 
   // Addresses that lead inside: refused at once and never connected to, also this host by another name.
+  // With other ports it is the port that is refused, so each is also there without one. Where this machine lets the
+  // test have port 80, something is there to be reached; the guard's unit tests cover the rest.
   hook = await made("Inside");
+  let inner = 0;
+  const web = createServer(socket => { inner++; socket.destroy(); });
+  const open80 = await new Promise(resolve => web.once("error", () => resolve(false)).listen(80, "127.0.0.1", () => resolve(true)));
+  if (open80) {
+    const control = connectTo(80, "127.0.0.1").on("error", () => {});
+    await once(control, "close");
+    assert.equal(inner, 1);
+  } else console.log("(Port 80 is not to be had here: nothing listens inside)");
   const port = host.address().port;
   const inside = [`http://127.0.0.1:${clientPort}/`, `http://127.0.0.1:${panelPort}/api/state`, `https://127.0.0.1:${hookPort}/`, "http://127.0.0.1/", "http://localhost/",
     `http://localhost:${port}/png`, `http://127.1:${port}/png`, `http://2130706433:${port}/png`, `http://0x7f.1:${port}/png`, `http://0177.0.0.1:${port}/png`, `http://127.0.0.1.:${port}/png`,
     `http://[::ffff:127.0.0.1]:${port}/png`, `http://[::1]:${port}/png`, "http://[::ffff:169.254.169.254]/", "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/", "http://192.168.0.1/",
-    "http://172.16.0.1/", "http://100.64.0.1/", "http://0.0.0.0/", "http://[fd00:ec2::254]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/", `http://127.0.0.2:${port}/png`, `https://127.0.0.1:${port}/png`];
-  for (let n = 0; n < inside.length; n += 6) {
-    const refused = await post(images(...inside.slice(n, n + 6)));
-    assert.deepEqual([refused.opened.pictures, refused.asked], [[], []]);
-    assert.equal("pictures" in refused.message, false);
+    "http://172.16.0.1/", "http://100.64.0.1/", "http://0.0.0.0/", "http://[fd00:ec2::254]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/", `http://127.0.0.2:${port}/png`, `https://127.0.0.1:${port}/png`,
+    "http://127.1/", "http://2130706433/", "http://0x7f.1/", "http://0177.0.0.1/", "http://127.0.0.1./", "http://[::ffff:127.0.0.1]/", "http://[::1]/", "http://127.0.0.2/", "https://127.0.0.1/", "http://a.localhost/",
+    "http://intranet/", "http://nas.local/", "http://router.lan/", "http://198.41.0.4/", "http://[64:ff9b::c629:4]/"];
+  for (let n = 0; n < inside.length; n += 5) {
+    const before = reached;
+    // One that is allowed, in the same post, shows that pictures are fetched at all.
+    const refused = await post(images(...inside.slice(n, n + 5), from(`/png?inside${n}`)));
+    assert.deepEqual([refused.opened.pictures.length, refused.asked, reached - before], [1, [`/png?inside${n}`], 1]);
+    assert(refused.opened.embeds.at(-1).image.picture);
     assert(refused.took < 1500, `${refused.took} ms`);
   }
+  assert.equal(inner, open80 ? 1 : 0);
+  web.close();
   console.log("Nothing inside is reached");
+
+  // Whatever refuses a post does so before anything is fetched for it.
+  hook = await made("Refused");
+  const cookies = {};
+  const panel = async (method, path, body) => {
+    const reply = await fetch(`http://127.0.0.1:${panelPort}/api${path}`, { method, headers: { ...json, ...cookies }, body: JSON.stringify(body) });
+    const cookie = reply.headers.get("set-cookie")?.split(";")[0];
+    if (cookie) cookies.Cookie = cookie;
+    assert.equal(reply.status, 200, await reply.text());
+  };
+  const unfetched = async (status, path = hook, body = {}) => {
+    const before = reached;
+    const reply = await https(hookPort, "POST", path, { headers: json, body: JSON.stringify({ content: "x", avatar_url: from("/png?refused"), ...body }) });
+    assert.equal(reply.status, status, reply.data.toString());
+    await sleep(100);
+    assert.equal(reached, before, `fetched for a ${status}`);
+    return reply;
+  };
+  const rocket = "\u{1f680}";
+  await unfetched(400, hook, { content: rocket.repeat(2000), embeds: [{ description: rocket.repeat(4000) }] });
+  await unfetched(400, hook, { content: "", embeds: [] });
+  await unfetched(401, `${hook}x`);
+  const { webhook: early, token } = await ana.good({ op: "webhook.create", name: "Early", channelId: quiet });
+  await unfetched(503, `/api/webhooks/${early.id}/${token}`);
+  // Eight at once, of which a webhook may post five.
+  hook = await made("Many at once");
+  const burst = await Promise.all(Array.from({ length: 8 }, (_, n) => https(hookPort, "POST", hook, { headers: json, body: JSON.stringify({ content: "x", avatar_url: from(`/png?burst${n}`) }) })));
+  const passed = burst.map((reply, n) => reply.status === 204 ? `/png?burst${n}` : "").filter(Boolean);
+  assert.deepEqual(burst.map(r => r.status).sort(), [204, 204, 204, 204, 204, 429, 429, 429]);
+  assert.deepEqual(asked.map(r => r.path).filter(path => path.includes("burst")).sort(), passed.sort());
+  for (let n = 0; n < 5; n++) await ben.next(r => r.event === "message");
+  console.log("Nothing is fetched for a post that is refused");
 
   // Without room for them, or told not to, the server takes no pictures.
   hook = await made("Full");
@@ -285,14 +340,30 @@ try {
   assert.deepEqual([off.opened.pictures, off.asked, off.opened.embeds[0].image], [[], [], { url: from("/png?full") }]);
   await change("webhookPictures", 1);
   assert.equal((await post({ avatar_url: from("/png?on") })).opened.pictures.length, 1);
+  // What was remembered went when they were turned off.
+  assert.deepEqual((await post({ avatar_url: from("/png?full") })).asked, ["/png?full"]);
   console.log("Storage limits and the setting hold");
 
-  // A post that comes to nothing leaves nothing: here its text alone is too long.
-  const kept = files().length;
-  const long = await https(hookPort, "POST", hook, { headers: json, body: JSON.stringify({ content: "\u{1f680}".repeat(2000), avatar_url: from("/png?long"), embeds: [{ description: "\u{1f680}".repeat(4000) }] }) });
-  assert.equal(long.status, 400);
-  assert.equal(asked.at(-1).path, "/png?long");
-  assert.equal(files().length, kept);
+  // A server that can't tell which address is its own fetches nothing, and says why once.
+  const blind = async why => {
+    for (const n of [1, 2]) {
+      const before = reached;
+      const { opened } = await post({ avatar_url: from(`/png?blind${n}`) });
+      assert.deepEqual([opened.pictures, reached], [[], before]);
+    }
+    assert.equal(log.filter(line => line.includes("Pictures in webhook messages are left out") && line.includes(why)).length, 1);
+  };
+  await change("domain", "voice.invalid");
+  await blind("could not look up its own domain");
+  await change("domain", "");
+  assert.equal((await post({ avatar_url: from("/png?known") })).opened.pictures.length, 1);
+  await change("publicIp", "");
+  const outside = Object.values(networkInterfaces()).flat().some(({ address }) => isIP(address) === 6 ? /^[23]/.test(address)
+    : !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(address));
+  if (outside) console.log("(This machine has a public address of its own: a server without one is not checked)");
+  else await blind("set this server's public address");
+  console.log("Without its own address nothing is fetched");
+
   // Every file is some message's.
   const db = new DatabaseSync(join(data, "voice.db"), { readOnly: true });
   const rows = db.prepare("SELECT id FROM attachments").all().map(row => row.id);
@@ -302,6 +373,20 @@ try {
   assert(!log.some(line => line.includes(at)), log.join("\n"));
   const said = log.filter(line => line.includes("was left out"));
   assert(said.length >= 3 && said.length <= 4, said.join("\n"));
+  // Nor is anything fetched while the operator has stopped the server, which disconnects everyone.
+  await panel("POST", "/setup", { code, password: "correct horse battery" });
+  const before = reached;
+  // One post is under way: its body comes only after that.
+  const late = request({ host: "127.0.0.1", port: hookPort, path: hook, method: "POST", ca, agent: false, servername: "localhost",
+    headers: { ...json, "Transfer-Encoding": "chunked", Expect: "100-continue" }, signal: AbortSignal.timeout(20000) });
+  late.flushHeaders();
+  await once(late, "continue");
+  await panel("POST", "/voice", { action: "stop" });
+  late.end(JSON.stringify({ content: "x", avatar_url: from("/png?late") }));
+  const [answer] = await once(late, "response");
+  answer.resume();
+  assert.deepEqual([answer.statusCode, reached], [503, before]);
+  await unfetched(503);
   child.kill("SIGTERM");
   assert.equal((await once(child, "exit"))[0], 0);
   console.log("Webhook picture checks passed");
