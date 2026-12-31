@@ -355,7 +355,7 @@ pub(super) fn sync_history(
     match (wanted, held) {
         (true, None) => {
             let (keys, stored) =
-                crate::history::Keys::create(crate::admin::now()).map_err(failed)?;
+                crate::history::Keys::create(0, crate::admin::now()).map_err(failed)?;
             tx.execute(
                 "INSERT INTO settings (key,value) VALUES ('secret.historyDevice',?1)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
