@@ -19,6 +19,9 @@ const LONGEST: usize = 80;
 /// Webhooks one channel, and the whole server, may have.
 const EACH: i64 = 15;
 const TOTAL: i64 = 500;
+/// The highest id a webhook may have. Past 2^53 - 1 a number is not the same
+/// in every application, and 2^53 - 1 itself is kept free for the server.
+const LAST: i64 = (1 << 53) - 2;
 
 pub(super) fn handles(op: &str) -> bool {
     changes(op) || op == "webhook.list"
@@ -65,6 +68,22 @@ impl Sight {
             (access.channel(channel)).is_some_and(|grants| grants.contains(Permission::View))
         })
     }
+
+    /// Whoever may not write in a channel gets no token that can.
+    fn writes(&mut self, channel: &str, name: &str) -> Result<(), Refused> {
+        let may = self.0.as_mut().is_none_or(|access| {
+            (access.channel(channel)).is_some_and(|grants| grants.contains(Permission::Send))
+        });
+        match may {
+            true => Ok(()),
+            false => Err((
+                "forbidden",
+                format!(
+                    "You can't send messages in {name}, so you can't make a webhook post there."
+                ),
+            )),
+        }
+    }
 }
 
 struct Webhook {
@@ -102,7 +121,8 @@ fn named(tx: &Transaction<'_>, sight: &mut Sight, id: &Value) -> Result<Webhook,
 }
 
 /// The channel a webhook is to post in, by id and name: a text channel, or a
-/// voice channel for its chat, with room for one more webhook.
+/// voice channel for its chat, that the person asking can write in, with room
+/// for one more webhook.
 fn place(tx: &Transaction<'_>, sight: &mut Sight, id: &Value) -> Result<(String, String), Refused> {
     let gone = || ("not_found", "That channel no longer exists.".to_owned());
     let id = id
@@ -123,6 +143,7 @@ fn place(tx: &Transaction<'_>, sight: &mut Sight, id: &Value) -> Result<(String,
             "A thread can't have webhooks. Make one for its channel.".into(),
         ));
     }
+    sight.writes(&id, &name)?;
     let here: i64 = tx
         .query_row(
             "SELECT count(*) FROM webhooks WHERE channel_id=?1 AND deleted_at IS NULL",
@@ -214,6 +235,12 @@ fn create(
             |r| r.get(0),
         )
         .map_err(failed)?;
+    if id > LAST {
+        return Err((
+            "limit",
+            "This server has made every webhook it can number.".into(),
+        ));
+    }
     let (at, (token, hash)) = (now(), new_token()?);
     tx.execute(
         "INSERT INTO members (id,username,first_seen,last_seen,left_at,kind) VALUES (?1,?2,?3,?3,?3,'webhook')",
@@ -296,7 +323,7 @@ pub(super) fn apply(
         Some("webhook.delete") => {
             let webhook = named(tx, &mut sight, &record["webhookId"])?;
             tx.execute(
-                "UPDATE webhooks SET deleted_at=?1 WHERE id=?2",
+                "UPDATE webhooks SET deleted_at=?1,token_hash='' WHERE id=?2",
                 params![now(), webhook.id],
             )
             .map_err(failed)?;
@@ -306,6 +333,7 @@ pub(super) fn apply(
         // A new token, which ends the one before it.
         Some("webhook.token") => {
             let webhook = named(tx, &mut sight, &record["webhookId"])?;
+            sight.writes(&webhook.channel, &webhook.place)?;
             let (token, hash) = new_token()?;
             tx.execute(
                 "UPDATE webhooks SET token_hash=?1 WHERE id=?2",
@@ -328,7 +356,7 @@ pub(super) fn apply(
 /// A channel is being deleted, and its webhooks with it.
 pub(super) fn channel_deleted(tx: &Transaction<'_>, channel: &str) -> Result<(), Refused> {
     tx.execute(
-        "UPDATE webhooks SET deleted_at=?1 WHERE channel_id=?2 AND deleted_at IS NULL",
+        "UPDATE webhooks SET deleted_at=?1,token_hash='' WHERE channel_id=?2 AND deleted_at IS NULL",
         params![now(), channel],
     )
     .map_err(failed)?;
@@ -444,6 +472,8 @@ mod tests {
 
         did(&mut db, 1, json!({"op":"webhook.delete","webhookId":FIRST})).unwrap();
         assert_eq!(listed(&mut db, 1).unwrap(), json!([]));
+        // No token matches it any more.
+        assert_eq!(hash(&db), "");
         for op in ["webhook.delete", "webhook.token", "webhook.update"] {
             let gone = did(&mut db, 1, json!({"op":op,"webhookId":FIRST,"name":"x"}));
             assert_eq!(gone.unwrap_err().0, "not_found", "{op}");
@@ -492,10 +522,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(make(&mut db, 1, "No", "th_1").unwrap_err().0, "invalid");
+        let into = json!({"op":"webhook.update","webhookId":shown["id"],"channelId":"th_1"});
+        assert_eq!(did(&mut db, 1, into).unwrap_err().0, "invalid");
         for id in [json!(1), json!("1"), json!(-1), json!(0.5), Value::Null] {
             let record = json!({"op":"webhook.delete","webhookId":id});
             assert_eq!(did(&mut db, 1, record).unwrap_err().0, "not_found");
         }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn it_takes_the_right_to_write_in_the_channel_as_well() {
+        let (dir, mut db) = server();
+        let (lobby, gaming) = allow_mods(&db);
+        // Gaming becomes a channel the moderators can read and not write in.
+        db.execute(
+            "UPDATE channel_overrides SET deny='[\"text.send\"]' WHERE channel_id=?1",
+            [&gaming],
+        )
+        .unwrap();
+        let there = make(&mut db, 1, "News", &gaming).unwrap().reply["webhook"].clone();
+        let here = make(&mut db, 2, "Chat", &lobby).unwrap().reply["webhook"].clone();
+        let (there, here) = (&there["id"], &here["id"]);
+        assert_eq!(make(&mut db, 2, "No", &gaming).unwrap_err().0, "forbidden");
+        for refused in [
+            json!({"op":"webhook.update","webhookId":here,"channelId":gaming}),
+            json!({"op":"webhook.token","webhookId":there}),
+        ] {
+            assert_eq!(did(&mut db, 2, refused).unwrap_err().0, "forbidden");
+        }
+        assert_eq!(listed(&mut db, 2).unwrap()[1]["channelId"], json!(lobby));
+        // What gives nobody a way to post there needs no more than before.
+        for allowed in [
+            json!({"op":"webhook.update","webhookId":there,"name":"Old news"}),
+            json!({"op":"webhook.update","webhookId":there,"channelId":lobby}),
+            json!({"op":"webhook.token","webhookId":there}),
+            json!({"op":"webhook.delete","webhookId":there}),
+        ] {
+            did(&mut db, 2, allowed).unwrap();
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ids_end_before_numbers_stop_being_exact() {
+        let (dir, mut db) = server();
+        let lobby = channel(&db, "Lobby");
+        db.execute(
+            "INSERT INTO members (id,username,first_seen,last_seen,kind) VALUES (?1,'w',0,0,'webhook')",
+            [LAST - 1],
+        )
+        .unwrap();
+        let made = make(&mut db, 1, "Last", &lobby).unwrap();
+        assert_eq!(made.reply["webhook"]["id"], LAST);
+        assert_eq!(make(&mut db, 1, "More", &lobby).unwrap_err().0, "limit");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -523,7 +605,7 @@ mod tests {
         assert_eq!(listed(&mut db, 1).unwrap(), json!([other]));
         let kept: i64 = db
             .query_row(
-                "SELECT count(*) FROM webhooks WHERE deleted_at IS NOT NULL",
+                "SELECT count(*) FROM webhooks WHERE deleted_at IS NOT NULL AND token_hash=''",
                 [],
                 |r| r.get(0),
             )
