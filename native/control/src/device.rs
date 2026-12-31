@@ -497,7 +497,11 @@ impl Moderation {
                 format!("{name}'s role is as high as yours or higher."),
             ));
         }
-        let before = crate::bot::standing(&tx)?;
+        let banned = matches!(self.action, Action::Ban(_));
+        let before = match banned {
+            true => crate::bot::standing(&tx)?,
+            false => Default::default(),
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
@@ -586,7 +590,6 @@ impl Moderation {
             )
             .map_err(failed)?;
         }
-        let banned = matches!(self.action, Action::Ban(_));
         let bots = match banned {
             true => crate::bot::settle(&tx, &before, (!self.panel).then_some(actor), by)?,
             false => Vec::new(),

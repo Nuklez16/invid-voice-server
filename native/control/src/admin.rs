@@ -882,7 +882,17 @@ pub(super) fn apply(
     }
     // Who can read each channel with text keys, to see whose readers change.
     let before = crate::keys::readers(tx)?;
-    let bots = crate::bot::standing(tx)?;
+    // Bots' tokens, which some changes end. Someone who may change nothing is
+    // refused below, and costs nothing here.
+    let moves = crate::bot::moves_rights(op);
+    let able = matches!(op, "member.leave" | "key.redeem")
+        || [Permission::ManageRoles, Permission::ManageChannels]
+            .iter()
+            .any(|key| actor.server.contains(*key));
+    let bots = match moves && able {
+        true => crate::bot::standing(tx)?,
+        false => Default::default(),
+    };
     crate::invite::settle(tx)?;
     match op {
         "member.roles" => {
@@ -1103,7 +1113,9 @@ pub(super) fn apply(
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     crate::invite::settle(tx)?;
-    tokens_ended(tx, &bots, (!request.panel).then_some(id), &actor, &mut out)?;
+    if moves {
+        tokens_ended(tx, &bots, (!request.panel).then_some(id), &actor, &mut out)?;
+    }
     if out.rekey.is_none() && !before.is_empty() {
         let after = crate::keys::readers(tx)?;
         let changed: Vec<String> = (after.into_iter())

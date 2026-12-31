@@ -108,6 +108,24 @@ pub(super) fn identity(found: &Value) -> Option<Identity> {
 /// not, by the bot's id.
 pub(super) type Standing = HashMap<i64, Beyond>;
 
+/// The requests that can change who may do what, or who stands above whom, so
+/// that a token may end with them. A ban and `members.prune` see to it themselves.
+pub(super) fn moves_rights(op: &str) -> bool {
+    matches!(
+        op,
+        "member.roles"
+            | "member.admin"
+            | "member.leave"
+            | "key.redeem"
+            | "channel.create"
+            | "channel.permissions"
+            | "role.create"
+            | "role.update"
+            | "role.delete"
+            | "role.reorder"
+    )
+}
+
 /// The bots whose tokens work: id, name and who was told the token.
 fn tokens(tx: &Transaction<'_>) -> Result<Vec<(i64, String, i64)>, Refused> {
     tx.prepare_cached(
