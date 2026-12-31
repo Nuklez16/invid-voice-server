@@ -281,8 +281,8 @@ Webhook ids start at 2^52 (4503599627370496) and are never used again. Ids from 
 - `avatar_url`: http or https. The message's avatar; see Pictures below.
 - `embeds`: up to 10. Kept of each are `title` (256), `description` (4096), `url`, `color` (0 to 16777215), `timestamp`, `author` (`name` 256, `url`, `icon_url`), `footer` (`text` 2048, `icon_url`), `image.url`, `thumbnail.url` and up to 25 `fields` (`name` 256, `value` 1024, `inline`). `author.name`, `footer.text`, and the `name` and `value` of a field are required where their object is there. All that text together is at most 6000 characters. Addresses are http or https and at most 2048 characters. One with a user name or password (`https://good.example@evil.example`), white space, or characters that are invisible or change the direction of text is refused. A `timestamp` is ISO 8601, UTC if it names no offset, and reaches apps as `2026-12-31T23:59:59.000Z`. An embed with nothing to show is refused. The addresses of pictures reach apps, which never load them; see Pictures below.
 - Null, and empty text, count as left out. `content` or `embeds` must be there.
-- Every other member, in the message or an embed, is passed over: `allowed_mentions` (a webhook never notifies as a mention), `tts`, `flags`, `thread_name`, `components`, `attachments`, `poll`.
-- `thread_id` in the query is refused: messages can't be posted in a thread.
+- Every other member, in the message or an embed, is passed over: `allowed_mentions` (a webhook never notifies as a mention), `tts`, `flags`, `components`, `attachments`, `poll`.
+- `thread_id` in the query and `thread_name` in the body are refused: messages can't be posted in a thread.
 
 **Pictures.** The server fetches the pictures a post names (`avatar_url`, and `image`, `thumbnail`, `author.icon_url` and `footer.icon_url` of its embeds) before it posts, unless the operator turned that off (setting `webhookPictures`, on by default) or images can't be attached at all (`maxImageMb` 0). Whatever goes wrong with a picture, the message is posted without it, and the reply doesn't say so.
 
@@ -297,7 +297,7 @@ The reply is 204, or with `?wait=true` 200 and `{ id, type: 0, channel_id, webho
 | Status | `code` | When |
 | --- | --- | --- |
 | 400 | 50109, 50006, 50035 | Not a JSON object; nothing to post; a member is wrong, or the message is too long. Within the limits above it can still be more than the 12 KB one sealed message holds |
-| 400 | 0 | `multipart/form-data`: files are not taken. Also `thread_id` in the query, and a body that was cut short |
+| 400 | 0 | `multipart/form-data`: files are not taken. Also `thread_id` in the query, `thread_name` in the body, and a body that was cut short |
 | 401 | 50027 | "Invalid Webhook Token": a wrong token, or an id that is nobody's, was deleted or isn't written as the server writes it (`+12`, `0012`), all answered alike |
 | 404 | 0, 10015 | Any other path; the webhook was deleted while its post was on the way |
 | 405 | 0 | Any method but `POST` |

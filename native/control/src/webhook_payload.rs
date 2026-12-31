@@ -323,6 +323,12 @@ pub(super) fn read(body: &[u8]) -> Result<Payload, Wrong> {
             return Err((NOT_JSON, message.into()));
         }
     };
+    // Posted in the channel instead, it would be read by the wrong people.
+    if text(&given["thread_name"], "thread_name", usize::MAX)?.is_some() {
+        let message =
+            "This server doesn't post in threads. Leave thread_name out to post in the channel.";
+        return Err((0, message.into()));
+    }
     // Apps clean what they show. Only NUL, which nothing shows, is taken out.
     let content = match &given["content"] {
         Value::String(content) => content.replace('\0', "").into(),
@@ -371,7 +377,7 @@ mod tests {
     fn a_payload_made_for_discord_is_taken() {
         let payload = given(json!({
             "content":"Deployed \u{1f680}","username":" Git\u{202e}Hub\n","avatar_url":"https://example.org/a.png",
-            "tts":true,"flags":4,"thread_name":"x","allowed_mentions":{"parse":[]},"components":[1],"attachments":[],
+            "tts":true,"flags":4,"thread_name":"","allowed_mentions":{"parse":[]},"components":[1],"attachments":[],
             "embeds":[{
                 "type":"rich","title":"Build 42","description":"Passed","url":"HTTPS://example.org/42?a=b#c",
                 "color":3066993.0,"timestamp":"2026-12-31T23:59:59+01:00","picture":"mine","odd-name":0.5,
@@ -590,6 +596,8 @@ mod tests {
                 "empty",
             ),
             (json!({"content":5}), FORM, "content"),
+            (json!({"content":"x","thread_name":"y"}), 0, "thread_name"),
+            (json!({"content":"x","thread_name":5}), FORM, "thread_name"),
             (
                 json!({"content":"x","username":"\u{200b}"}),
                 FORM,

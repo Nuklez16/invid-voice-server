@@ -251,6 +251,7 @@ try {
   refused(await post(other.path, JSON.stringify({ more: "x".repeat(900_000) })), 413, /64 KB/);
   refused(await (await begun(hookPort, other.path)).finish(JSON.stringify({ more: "x".repeat(900_000) })), 413, /64 KB/);
   refused(await post(`${other.path}?wait=true&thread_id=123`, { content: "x" }), 400, /threads.*thread_id/);
+  refused(await post(other.path, { content: "x", thread_name: "y" }), 400, /threads.*thread_name/);
   refused(await post(other.path, { embeds: [{ title: "x", url: "https://good.example@evil.example" }] }), 400, /embeds\[0\]\.url/);
   assert.equal((await post(other.path, { content: "still\0 fine" })).status, 204);
   assert.equal((await ana.next(r => r.event === "message")).message.opened.body, "still fine");
