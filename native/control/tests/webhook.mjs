@@ -1,5 +1,6 @@
 // Webhooks (`webhook`): made, listed, changed and deleted, who may, and that
-// one is nobody: not listed, counted, moderated or given keys.
+// one is nobody: not listed, counted, moderated or a reader of any channel.
+// Posting is in webhook-post.mjs.
 //   node webhook.mjs <invid-control> <peer>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -141,6 +142,11 @@ try {
   await refused(ben, { op: "webhook.create", name: "No" }, "not_found");
   for (const name of [undefined, null, 5, "", " \n", "n".repeat(81)]) await refused(ben, { op: "webhook.create", name, channelId: news.id }, "invalid");
   assert.deepEqual(await list(ben), []);
+  // From here on, whatever anyone is told is kept for the check of keys below.
+  for (const client of [ana, ben, cy]) {
+    await client.quiet(() => false);
+    client.seen.splice(0);
+  }
   const { webhook, token } = await make(ben, "GitHub", news.id);
   console.log("  webhook:", JSON.stringify(webhook));
   assert.deepEqual(webhook, { id: FIRST, name: "GitHub", avatar: null, channelId: news.id, creator: { id: 2, username: "ben" },
@@ -195,20 +201,34 @@ try {
   assert.deepEqual(read("SELECT count(*) AS n FROM bans"), [{ n: 0 }]);
   console.log("Moderation of a webhook is refused");
 
-  // No channel's text keys are remade for it, not even when a role change has readers compared.
-  await good(ana, { op: "role.create", name: "Plain" });
-  const rekey = r => r.event === "e2ee.rekey" || r.event === "member.known" || r.event === "devices";
+  // Nobody was told of a person or a person's device. The only key remade is
+  // Lobby's, which its last webhook left when it moved: the server had to
+  // lose it. News and Secret, where webhooks came, keep theirs.
+  const rekeys = [];
   for (const client of [ana, ben, cy]) {
-    const at = client.seen.findLastIndex(r => r.event === "devices" || r.event === "member.known");
-    client.seen.splice(0, at + 1);
-    assert(await client.quiet(rekey), `${client.name} was told of a webhook as of a person`);
+    await client.quiet(() => false);
+    assert(!client.seen.some(r => r.event === "member.known" || r.event === "devices"), `${client.name} was told of a webhook as of a person`);
+    rekeys.push(...client.seen.filter(r => r.event === "e2ee.rekey"));
+    assert(client.seen.some(r => r.event === "e2ee.need" && r.channelId === news.id), `${client.name} holds the key of News and wasn't asked for it`);
+    client.seen.splice(0);
   }
+  assert.deepEqual(rekeys.map(r => [r.channelId, r.epoch, [...r.devices].sort()]), [[lobby.id, 2, [...everyone].sort()]]);
+  // A webhook is no reader: when only its own sight of a channel would change, no key is.
+  const readers = (await good(ana, { op: "role.create", name: "Readers" })).role;
+  await good(ana, { op: "member.roles", userId: 2, roleIds: [makers.id, readers.id] });
+  await good(ana, { op: "member.roles", userId: 3, roleIds: [readers.id] });
+  const permit = (target, allow, deny) => good(ana, { op: "channel.permissions", channelId: news.id, target, allow, deny });
+  await permit(readers.id, ["channel.view"], []);
+  await permit("everyone", [], ["channel.view"]);
+  await permit("everyone", [], []);
+  await permit(readers.id, [], []);
+  for (const client of [ana, ben, cy]) assert(await client.quiet(r => r.event === "e2ee.rekey"), `${client.name} was asked for a needless key`);
   for (const channel of [lobby, news]) assert.equal((await good(cy, { op: "e2ee.keys", channelId: channel.id })).latest, 1);
   // The check would see one: hiding a channel from someone asks for its next key.
   await good(ana, { op: "channel.permissions", channelId: lobby.id, target: "everyone", allow: [], deny: ["channel.view"] });
   const asked = await ana.next(r => r.event === "e2ee.rekey");
   assert.deepEqual([asked.channelId, asked.epoch, asked.devices], [lobby.id, 2, [ana.device.deviceId]]);
-  console.log("Webhooks have no keys remade");
+  console.log("Webhooks have no other channel's keys remade");
 
   // Deleted for good; its author stays, and its id is not used again.
   await good(ben, { op: "webhook.delete", webhookId: FIRST });
