@@ -80,7 +80,19 @@ fn required(value: &Value, at: &str, most: usize) -> Result<String, Wrong> {
     text(value, at, most)?.map_or_else(|| wrong(format!("{at} is required.")), Ok)
 }
 
-/// An optional web address, as it was written.
+/// Characters that show as nothing or turn the text around them, so that an
+/// address could read as another one. Unicode's Default_Ignorable_Code_Point,
+/// with the interlinear marks and the blank Braille pattern.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// An optional web address, as it was written. One with a name or password
+/// before its host is refused: `https://good.example@evil.example` is evil's.
 fn url(value: &Value, at: &str) -> Result<Option<String>, Wrong> {
     let Some(url) = text(value, at, URL)? else {
         return Ok(None);
@@ -91,12 +103,13 @@ fn url(value: &Value, at: &str) -> Result<Option<String>, Wrong> {
     });
     let host = rest.is_some_and(|rest| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority.rsplit('@').next().unwrap_or("");
-        !host.is_empty() && !host.starts_with(':')
+        !authority.is_empty() && !authority.starts_with(':') && !authority.contains('@')
     });
-    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '\\';
+    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '\\' || unseen(c);
     if !host || url.contains(odd) {
-        return wrong(format!("{at} must be an http or https URL."));
+        return wrong(format!(
+            "{at} must be an http or https URL, without a user name or invisible characters."
+        ));
     }
     Ok(Some(url))
 }
@@ -312,8 +325,13 @@ pub(super) fn read(body: &[u8]) -> Result<Payload, Wrong> {
             return Err((NOT_JSON, message.into()));
         }
     };
+    // Apps clean what they show. Only NUL, which nothing shows, is taken out.
+    let content = match &given["content"] {
+        Value::String(content) => content.replace('\0', "").into(),
+        other => other.clone(),
+    };
     let mut payload = Payload {
-        body: text(&given["content"], "content", CONTENT)?.unwrap_or_default(),
+        body: text(&content, "content", CONTENT)?.unwrap_or_default(),
         ..Payload::default()
     };
     if text(&given["username"], "username", usize::MAX)?.is_some() {
@@ -454,6 +472,63 @@ mod tests {
             kept.sort();
             assert_eq!(kept, wanted);
         }
+    }
+
+    #[test]
+    fn an_address_that_reads_as_another_is_refused() {
+        for bad in [
+            "https://good.example@evil.example",
+            "https://user:pass@example.org/a",
+            "https://@example.org",
+            "https://example.org/\u{202e}gpj.exe",
+            "https://exam\u{200b}ple.org",
+            "https://example.org/\u{2066}a",
+            "https://example.org/\u{61c}",
+            "https://example.org/\u{ad}",
+            "https://example.org/\u{feff}a",
+            "https://example.org/\u{e0041}",
+            "https://example.org/a\0",
+        ] {
+            for (payload, at) in [
+                (json!({"content":"x","avatar_url":bad}), "avatar_url"),
+                (json!({"embeds":[{"title":"x","url":bad}]}), "embeds[0].url"),
+                (
+                    json!({"embeds":[{"author":{"name":"x","url":bad}}]}),
+                    "embeds[0].author.url",
+                ),
+                (
+                    json!({"embeds":[{"image":{"url":bad}}]}),
+                    "embeds[0].image.url",
+                ),
+            ] {
+                let (code, message) = given(payload).unwrap_err();
+                assert!(
+                    code == FORM && message.starts_with(at),
+                    "{bad:?}: {message}"
+                );
+            }
+        }
+        for good in [
+            "https://example.org/@ana",
+            "https://example.org?to=a@b",
+            "https://b\u{fc}cher.example/\u{1f680}",
+            "http://[2001:db8::1]:8080/",
+        ] {
+            assert!(
+                given(json!({"content":"x","avatar_url":good})).is_ok(),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_is_left_as_it_is_but_for_nul() {
+        let body = |content: &str| given(json!({ "content": content })).map(|p| p.body);
+        assert_eq!(
+            body("a\0b\u{202e}c\u{200b}\n"),
+            Ok("ab\u{202e}c\u{200b}\n".into())
+        );
+        assert_eq!(body(" \0\0").unwrap_err().0, EMPTY);
     }
 
     #[test]
