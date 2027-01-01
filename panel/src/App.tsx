@@ -616,7 +616,7 @@ const PERMISSION_LABELS: Record<string, [string, string]> = {
   "voice.record": ["Record", "Record a voice channel; everyone in it is shown who is recording"],
   "voice.priority": ["Priority speaker", "Turn everyone else in the channel down while they speak"],
   "voice.whisper": ["Whisper", "Talk privately to chosen people in voice"],
-  "command.use": ["Use commands", "Use the slash commands of bots in the chat"],
+  "command.use": ["Use bot commands", "Use the slash commands of bots in the chat"],
 };
 
 const permissionLabel = (key: string) => PERMISSION_LABELS[key]?.[0] ?? key;
