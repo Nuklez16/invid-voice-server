@@ -94,6 +94,7 @@ All of this was on Debian 13, before the version number was changed.
 
 - **Automated tests**: those of the server and relay, the Node tests, and every script that drives the built server except the one for signed updates (`update.mjs`). They cover signing in with a token, the limits, every way a token ends, moderation by and of bots, and commands with and without the permission.
 - **The database step** from schema 18 to 19, with made-up records, and from a 1.0.0 database through every step, with the stored records unchanged.
+- **The release rehearsal**: this version installed over 1.0.0 on Debian 12 and 13 and Windows Server 2022 and 2025, after a failed start was put back, with the stored records unchanged.
 - **The core of Invid Desktop 1.20.0 and `invid-bot`**, run without a window: one app made a bot, `invid-bot` connected with its token, read and wrote encrypted messages in both directions, answered a command, and moderated through a role. All of the app's other server checks (voice, screen share, moderation, webhooks and the rest) passed against this server.
 
 ## Not yet checked
