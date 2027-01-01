@@ -31,6 +31,16 @@ pub(super) struct Request {
     pub generations: HashMap<String, String>,
 }
 
+impl Request {
+    /// Who asked, for the audit log.
+    pub fn label(&self) -> String {
+        match self.panel {
+            true => self.actor_name.clone(),
+            false => crate::bot::label(self.actor, &self.actor_name),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Applied {
     /// Fields of the successful reply, beside `re` and `ok`.
@@ -60,6 +70,10 @@ pub(super) struct Applied {
     pub rekey: Option<Option<Vec<String>>>,
     /// A webhook changed, which someone signing in meanwhile may not know.
     pub webhooks: bool,
+    /// Bots that were changed, and their sessions with them.
+    pub bots: Vec<crate::bot::Change>,
+    /// Every bot's commands, when they or a bot's name changed.
+    pub commands: Option<crate::command::Listed>,
     /// A channel's new text epoch.
     pub created: Option<(String, u64)>,
     /// A refusal that keeps what was written before it, with its extra fields.
@@ -95,12 +109,16 @@ pub(super) fn handles(op: &str) -> bool {
         || crate::nickname::handles(op)
         || crate::invite::handles(op)
         || crate::webhook::handles(op)
+        || crate::bot::handles(op)
+        || op == "command.set"
 }
 
 const FORBIDDEN: &str = "You don't have permission to do that.";
 const UNKNOWN: &str = "That person has not connected to this server.";
-/// Roles, moderation, nicknames and pokes are for people.
+/// Moderation, nicknames and pokes are for people, and roles for bots too.
 pub(super) const WEBHOOK: &str = "That is a webhook, not a person.";
+pub(super) const BOT: &str =
+    "That is a bot, not a person. Whoever manages the server can delete it.";
 
 pub(super) fn failed<E>(_: E) -> Refused {
     ("unavailable", "The server could not save that.".to_owned())
@@ -167,27 +185,35 @@ impl Actor<'_> {
     }
 }
 
-pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+/// The person or bot a request names, whose roles can be changed, and never a
+/// webhook.
+pub(super) fn holder(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+    let unknown = || ("not_found", UNKNOWN.to_owned());
     let id = id
         .as_u64()
         .and_then(|id| i64::try_from(id).ok())
-        .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    person(tx, id)
-}
-
-/// The person `id`, and never a webhook.
-pub(super) fn person(tx: &Transaction<'_>, id: i64) -> Result<(i64, String), Refused> {
-    let (name, webhook) = tx
+        .ok_or_else(unknown)?;
+    let (name, webhook, gone): (String, bool, bool) = tx
         .query_row(
-            "SELECT username,kind='webhook' FROM members WHERE id=?1",
+            "SELECT username,kind='webhook',kind='bot' AND left_server_at IS NOT NULL FROM members WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(failed)?
-        .ok_or(("not_found", UNKNOWN.to_owned()))?;
-    match webhook {
-        true => Err(("invalid", WEBHOOK.into())),
+        .ok_or_else(unknown)?;
+    match (webhook, gone) {
+        (true, _) => Err(("invalid", WEBHOOK.into())),
+        (_, true) => Err(("not_found", "That bot no longer exists.".into())),
+        _ => Ok((id, name)),
+    }
+}
+
+/// The person a request names, and never a webhook or a bot.
+pub(super) fn member(tx: &Transaction<'_>, id: &Value) -> Result<(i64, String), Refused> {
+    let (id, name) = holder(tx, id)?;
+    match crate::bot::is(id as u64) {
+        true => Err(("invalid", BOT.into())),
         false => Ok((id, name)),
     }
 }
@@ -203,6 +229,26 @@ pub(super) fn audit(
         params![now(), actor.name, action, detail],
     )
     .map_err(failed)?;
+    Ok(())
+}
+
+/// Stops the tokens of bots that the change just made leaves in the wrong
+/// hands, and has the reply say that those bots need a new one.
+fn tokens_ended(
+    tx: &Transaction<'_>,
+    before: &crate::bot::Standing,
+    by: Option<i64>,
+    actor: &Actor<'_>,
+    out: &mut Applied,
+) -> Result<(), Refused> {
+    use crate::bot::{Change, End};
+    let ended = crate::bot::settle(tx, before, by, actor.name)?;
+    if !ended.is_empty() {
+        let list = crate::bot::need_tokens(&ended);
+        out.reply.insert("botsNeedToken".into(), list);
+        crate::bot::tell_devices(tx, out)?;
+        (out.bots).extend((ended.iter()).map(|(id, _)| Change::Ended(*id, End::Token)));
+    }
     Ok(())
 }
 
@@ -279,7 +325,8 @@ fn check_poke(
 }
 
 /// One person as `member.list` gives them; none once banned or gone, and
-/// none for a webhook.
+/// none for a webhook. `kind` is there only for a bot, so people read as they
+/// always have.
 pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refused> {
     let row = tx
         .query_row(
@@ -300,6 +347,9 @@ pub(super) fn known(tx: &Transaction<'_>, id: i64) -> Result<Option<Value>, Refu
     let mut member = json!({"userId":id,"name":name,"roleIds":roles,"lastSeen":last_seen});
     if let Some(nickname) = crate::nickname::of(tx, id).map_err(failed)? {
         member["nickname"] = nickname.into();
+    }
+    if crate::bot::is(id as u64) {
+        member["kind"] = "bot".into();
     }
     Ok(Some(json!({"event":"member.known","member":member})))
 }
@@ -328,7 +378,7 @@ fn set_roles(
     out: &mut Applied,
 ) -> Result<(), Refused> {
     actor.require(Permission::ManageRoles)?;
-    let (id, name) = member(tx, target)?;
+    let (id, name) = holder(tx, target)?;
     let position = |role: &str| -> Result<Option<(String, u32)>, Refused> {
         tx.query_row("SELECT name,position FROM roles WHERE id=?1", [role], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -542,6 +592,7 @@ pub(super) fn apply(
             "address".into(),
             address.map_or(Value::Null, |at| json!({"host": at.host, "port": at.port})),
         );
+        out.commands = Some(crate::command::all(tx)?);
         let emojis = emojis(tx).map_err(failed)?;
         out.reply.insert("emojis".into(), emojis.into());
         // The history device follows its setting; first, so the state each
@@ -579,6 +630,11 @@ pub(super) fn apply(
         out.reply.insert("known".into(), known.into());
         return Ok(out);
     }
+    if op == "bot.check" {
+        out.reply
+            .insert("bot".into(), crate::bot::check(tx, record)?);
+        return Ok(out);
+    }
     if op == "webhook.post" {
         crate::webhook_device::post(tx, record, &mut out)?;
         return Ok(out);
@@ -589,6 +645,7 @@ pub(super) fn apply(
     }
     if op == "webhook.owed" {
         crate::webhook_device::owed(tx, &mut out)?;
+        out.commands = Some(crate::command::all(tx)?);
         return Ok(out);
     }
     // For whoever was signing in while a webhook changed.
@@ -599,10 +656,14 @@ pub(super) fn apply(
         }
         return Ok(out);
     }
+    if !request.panel && crate::bot::is(request.actor) && crate::bot::barred(op) {
+        return Err(("forbidden", "A bot can't do that.".into()));
+    }
     let id = i64::try_from(request.actor).map_err(failed)?;
+    let who = request.label();
     let actor = if request.panel {
         Actor {
-            name: &request.actor_name,
+            name: &who,
             admin: true,
             highest: u32::MAX,
             server: crate::permissions::Grants::all(),
@@ -610,7 +671,7 @@ pub(super) fn apply(
     } else {
         let access = read_access(tx, id).map_err(failed)?;
         Actor {
-            name: &request.actor_name,
+            name: &who,
             admin: access.admin(),
             highest: if access.admin() {
                 u32::MAX
@@ -628,7 +689,7 @@ pub(super) fn apply(
                 let before = now() - days * 24 * 3_600_000;
                 let idle = tx
                     .prepare(
-                        "SELECT id FROM members WHERE left_server_at IS NULL AND kind!='webhook' AND COALESCE(left_at,last_seen)<?1
+                        "SELECT id FROM members WHERE left_server_at IS NULL AND kind='user' AND COALESCE(left_at,last_seen)<?1
                         AND id NOT IN (SELECT member_id FROM bans) ORDER BY id",
                     )
                     .and_then(|mut s| s.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
@@ -640,6 +701,7 @@ pub(super) fn apply(
                 if op == "members.inactive" || idle.is_empty() {
                     return Ok(out);
                 }
+                let bots = crate::bot::standing(tx)?;
                 // As member.leave does for each of them, with one rekey for all.
                 for id in &idle {
                     crate::invite::leaving(tx, *id)?;
@@ -664,6 +726,7 @@ pub(super) fn apply(
                     "members.prune",
                     &format!("{} inactive for {days}+ days", idle.len()),
                 )?;
+                tokens_ended(tx, &bots, None, &actor, &mut out)?;
                 let devices = crate::device::bundles(tx).map_err(failed)?;
                 out.everyone
                     .push(json!({"event":"devices","devices":devices}));
@@ -749,7 +812,10 @@ pub(super) fn apply(
             | "invite.linked"
             | "invite.unlinked"
             | "webhook.list"
-            | "webhook.delete" => {}
+            | "webhook.delete"
+            | "bot.list"
+            | "bot.delete"
+            | "device.remove" => {}
             op if crate::structure::handles(op) => {}
             _ => return Err(("invalid", "Unknown request.".into())),
         }
@@ -791,6 +857,18 @@ pub(super) fn apply(
         }
         return Ok(out);
     }
+    if crate::bot::handles(op) {
+        crate::bot::apply(tx, &actor, request, &mut out)?;
+        // A bot's name stands beside its commands.
+        if crate::bot::changes(op) {
+            out.commands = Some(crate::command::all(tx)?);
+        }
+        return Ok(out);
+    }
+    if op == "command.set" {
+        crate::command::set(tx, &actor, request, &mut out)?;
+        return Ok(out);
+    }
     if crate::messages::handles(op) {
         crate::messages::apply(tx, state, request, &mut out)?;
         // A new thread is one more place its channel's readers can see.
@@ -804,6 +882,17 @@ pub(super) fn apply(
     }
     // Who can read each channel with text keys, to see whose readers change.
     let before = crate::keys::readers(tx)?;
+    // Bots' tokens, which some changes end. Someone who may change nothing is
+    // refused below, and costs nothing here.
+    let moves = crate::bot::moves_rights(op);
+    let able = matches!(op, "member.leave" | "key.redeem")
+        || [Permission::ManageRoles, Permission::ManageChannels]
+            .iter()
+            .any(|key| actor.server.contains(*key));
+    let bots = match moves && able {
+        true => crate::bot::standing(tx)?,
+        false => Default::default(),
+    };
     crate::invite::settle(tx)?;
     match op {
         "member.roles" => {
@@ -812,7 +901,7 @@ pub(super) fn apply(
         }
         // A shortcut for giving or taking the Admin role.
         "member.admin" => {
-            let (target, _) = member(tx, &record["userId"])?;
+            let (target, _) = holder(tx, &record["userId"])?;
             let mut wanted = tx
                 .prepare("SELECT role_id FROM member_roles WHERE member_id=?1 AND role_id NOT IN ('admin','everyone')")
                 .and_then(|mut s| s.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
@@ -890,6 +979,9 @@ pub(super) fn apply(
                     "roleIds":held(tx, member)?,"lastSeen":last_seen});
                 if let Some(nickname) = crate::nickname::of(tx, member).map_err(failed)? {
                     entry["nickname"] = nickname.into();
+                }
+                if crate::bot::is(member as u64) {
+                    entry["kind"] = "bot".into();
                 }
                 members.push(entry);
             }
@@ -1021,6 +1113,9 @@ pub(super) fn apply(
         op => crate::structure::apply(tx, &actor, op, record, &mut out)?,
     }
     crate::invite::settle(tx)?;
+    if moves {
+        tokens_ended(tx, &bots, (!request.panel).then_some(id), &actor, &mut out)?;
+    }
     if out.rekey.is_none() && !before.is_empty() {
         let after = crate::keys::readers(tx)?;
         let changed: Vec<String> = (after.into_iter())
@@ -1077,18 +1172,38 @@ pub(crate) mod tests {
         actor: i64,
         record: Value,
     ) -> Result<Done, Refused> {
+        asked(db, state, Some(actor), record, vec![1, 2, 3, 4, 5])
+    }
+
+    /// One request from the web panel, with nobody connected.
+    pub(crate) fn from_panel(db: &mut Connection, record: Value) -> Result<Done, Refused> {
+        asked(db, &mut Default::default(), None, record, Vec::new())
+    }
+
+    fn asked(
+        db: &mut Connection,
+        state: &mut crate::messages::State,
+        actor: Option<i64>,
+        record: Value,
+        online: Vec<u64>,
+    ) -> Result<Done, Refused> {
         let tx = db.transaction().unwrap();
-        let actor_name = tx
-            .query_row("SELECT username FROM members WHERE id=?1", [actor], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let panel = actor.is_none();
+        let actor = actor.unwrap_or(0);
+        let actor_name = match panel {
+            true => crate::panel::ACTOR.to_owned(),
+            false => tx
+                .query_row("SELECT username FROM members WHERE id=?1", [actor], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+        };
         let request = Request {
             actor: actor as u64,
             actor_name,
-            panel: false,
+            panel,
             record,
-            online: vec![1, 2, 3, 4, 5],
+            online,
             device: format!("device{actor}"),
             devices: Vec::new(),
             kicked: Vec::new(),
@@ -1138,7 +1253,7 @@ pub(crate) mod tests {
         };
         let every = crate::structure::tests::every_permission();
         let channel = &every[..crate::permissions::CHANNEL_PERMISSIONS];
-        assert_eq!(channel.last().unwrap(), "voice.whisper");
+        assert_eq!(channel.last().unwrap(), "command.use");
         let set = |allow: &[String], deny: &[String]| {
             let record = json!({"channelId":lobby,"target":"everyone","allow":allow,"deny":deny});
             overrides(&tx, &actor, &record, &mut Applied::default())

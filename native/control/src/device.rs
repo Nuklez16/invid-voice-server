@@ -152,6 +152,8 @@ pub(super) struct Registration {
     pub challenge: String,
     pub record: Value,
     pub deadline: Instant,
+    /// The hash of the token a bot signed in with.
+    pub token: Option<String>,
 }
 
 impl Registration {
@@ -195,6 +197,18 @@ impl Registration {
                 "That device is the server's own.",
             ));
         }
+        // A bot may have been deleted, renamed or given a new token since it
+        // signed in, also while this waited its turn.
+        let bot = crate::bot::is(self.user);
+        let name = match bot {
+            true => crate::bot::signed_in(&tx, user, self.token.as_deref())?
+                .ok_or_else(|| unregistered("bad_token", "That bot token isn't valid."))?,
+            false => self.name.clone(),
+        };
+        let (who, most) = match bot {
+            true => ("bot", crate::bot::DEVICES),
+            false => ("person", 10),
+        };
         let existing = tx
             .prepare_cached("SELECT user_id,bundle FROM devices WHERE device_id=?1")?
             .query_row([&self.device], |row| {
@@ -212,11 +226,11 @@ impl Registration {
         } else if tx
             .prepare_cached("SELECT count(*) FROM devices WHERE user_id=?1")?
             .query_row([user], |row| row.get::<_, i64>(0))?
-            >= 10
+            >= most
         {
             return Err(unregistered(
                 "full",
-                "A person can have up to 10 devices on this server.",
+                &format!("A {who} can have up to {most} devices on this server."),
             ));
         }
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -229,11 +243,11 @@ impl Registration {
             .optional()?;
         let announce = before
             .as_ref()
-            .is_none_or(|(name, left)| *left || *name != self.name);
+            .is_none_or(|(old, left)| *left || *old != name);
         tx.prepare_cached("INSERT INTO members (id,username,avatar,first_seen,last_seen)
             VALUES (?1,?2,?3,?4,?4) ON CONFLICT(id) DO UPDATE SET
             username=excluded.username, avatar=excluded.avatar, last_seen=excluded.last_seen,left_server_at=NULL")?
-            .execute(params![user,self.name,self.avatar,now])?;
+            .execute(params![user,name,self.avatar,now])?;
         tx.prepare_cached(
             "INSERT INTO devices(device_id,user_id,bundle,created_at,last_seen)
             VALUES(?1,?2,?3,?4,?4) ON CONFLICT(device_id) DO UPDATE SET
@@ -335,11 +349,13 @@ pub(super) fn snapshot(
     let access = crate::permissions::read_access(tx, user)?;
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     // What the application shows and offers this person.
-    events.push(
-        json!({"event":"me","me":{"id":user,"username":name,"avatar":avatar,
+    let mut me = json!({"id":user,"username":name,"avatar":avatar,
         "admin":access.admin(),"serverMuted":server_muted,"permissions":access.keys(),
-        "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)}}),
-    );
+        "roles":roles,"timeoutUntil":timeout_until.filter(|end| *end > now)});
+    if crate::bot::is(user as u64) {
+        me["kind"] = "bot".into();
+    }
+    events.push(json!({"event":"me","me":me}));
     events.push(json!({"event":"roles","roles":crate::structure::roles(tx)?}));
     // The history device's public keys, so applications wrap text epochs for it.
     let history = crate::keys::history(tx)?.map(|(_, bundle)| bundle);
@@ -402,6 +418,8 @@ pub(super) struct Moderated {
     pub action: Action,
     pub actor_name: String,
     pub target: u64,
+    /// Bots whose token a ban ended, by id and name.
+    pub bots: Vec<(u64, String)>,
     /// The target's rights after the change; none once banned.
     pub state: Option<Snapshot>,
     /// Every remaining device bundle, after a ban.
@@ -456,9 +474,16 @@ impl Moderation {
         {
             return Err(("forbidden", "You don't have permission to do that.".into()));
         }
-        let (_, name) = crate::admin::person(&tx, target)?;
+        // The anti-spam limits time bots out too, and that can be lifted.
+        let (_, name) = match self.action {
+            Action::Timeout(0) => crate::admin::holder(&tx, &json!(target))?,
+            _ => crate::admin::member(&tx, &json!(target))?,
+        };
         if matches!(self.action, Action::Kick(_) | Action::Move(_)) && !self.online {
             return Err(("not_found", format!("{name} is not connected.")));
+        }
+        if matches!(self.action, Action::Timeout(0)) && actor == target && !self.panel {
+            return Err(("invalid", "You can't lift your own time-out.".into()));
         }
         if matches!(self.action, Action::Ban(_)) && actor == target && !self.panel {
             return Err(("invalid", "You can't ban yourself.".into()));
@@ -472,10 +497,18 @@ impl Moderation {
                 format!("{name}'s role is as high as yours or higher."),
             ));
         }
+        let banned = matches!(self.action, Action::Ban(_));
+        let before = match banned {
+            true => crate::bot::standing(&tx)?,
+            false => Default::default(),
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let by = &self.actor_name;
+        let by = &match self.panel {
+            true => self.actor_name.clone(),
+            false => crate::bot::label(self.actor, &self.actor_name),
+        };
         let with = |reason: &str| {
             if reason.is_empty() {
                 name.clone()
@@ -557,7 +590,10 @@ impl Moderation {
             )
             .map_err(failed)?;
         }
-        let banned = matches!(self.action, Action::Ban(_));
+        let bots = match banned {
+            true => crate::bot::settle(&tx, &before, (!self.panel).then_some(actor), by)?,
+            false => Vec::new(),
+        };
         let state = if banned {
             None
         } else {
@@ -573,6 +609,7 @@ impl Moderation {
             action: self.action,
             actor_name: self.actor_name,
             target: self.target,
+            bots,
             state,
             devices,
             channel,
@@ -831,5 +868,138 @@ impl Worker {
             .try_send(Work::Register(Box::new(request), done))
             .ok()?;
         Some(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admin::tests::{ask, audited, server},
+        history::Keys,
+        messages::State,
+    };
+
+    const BOT: u64 = 1 << 52;
+
+    fn did(db: &mut Connection, record: Value) -> serde_json::Map<String, Value> {
+        ask(db, &mut State::default(), 1, record).unwrap().reply
+    }
+
+    fn version(db: &Connection) -> i64 {
+        db.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn moderate(
+        db: &mut Connection,
+        actor: u64,
+        target: u64,
+        action: Action,
+    ) -> Result<Moderated, Refused> {
+        let version = version(db);
+        Moderation {
+            actor,
+            actor_name: format!("member{actor}"),
+            panel: false,
+            target,
+            action,
+            online: true,
+            afk: false,
+        }
+        .apply(db, version)
+    }
+
+    #[test]
+    fn a_bot_registers_with_the_token_it_has_now_and_no_other() {
+        let (dir, mut db) = server();
+        let first = did(&mut db, json!({"op":"bot.create","name":"Helper"}))["token"].clone();
+        let register = |db: &mut Connection, token: &Value| {
+            let (keys, _) = Keys::create(BOT, 1).unwrap();
+            let signed = json!([keys.device, "challenge"]);
+            let proof = keys.sign(format!("invid-device-proof-v2\n{signed}").as_bytes());
+            let version = version(db);
+            let done = Registration {
+                user: BOT,
+                name: "Old name".into(),
+                avatar: None,
+                device: keys.device.clone(),
+                challenge: "challenge".into(),
+                record: json!({"bundle":keys.bundle,"proof":proof.unwrap()}),
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                token: token.as_str().map(crate::webhook::hashed),
+            }
+            .save(db, version);
+            done.map(|_| ()).map_err(|error| error.to_string())
+        };
+        assert_eq!(register(&mut db, &first), Ok(()));
+        let second = did(&mut db, json!({"op":"bot.token","botId":BOT}))["token"].clone();
+        for old in [&first, &Value::Null] {
+            assert!(register(&mut db, old).is_err());
+        }
+        assert_eq!(register(&mut db, &second), Ok(()));
+        let kept: (i64, String) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM devices),username FROM members WHERE id=?1",
+                [BOT as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (2, "Helper".to_owned()));
+        did(&mut db, json!({"op":"bot.delete","botId":BOT}));
+        assert!(register(&mut db, &second).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bots_time_out_is_lifted_by_someone_else_and_never_given() {
+        let (dir, mut db) = server();
+        did(&mut db, json!({"op":"bot.create","name":"Helper"}));
+        let admin = json!({"op":"member.admin","userId":BOT,"admin":true});
+        did(&mut db, admin);
+        db.execute("UPDATE members SET timeout_until=9e15 WHERE kind='bot'", [])
+            .unwrap();
+        let mut lift =
+            |actor, minutes| moderate(&mut db, actor, BOT, Action::Timeout(minutes)).err();
+        assert_eq!(lift(1, 5).unwrap().0, "invalid");
+        assert_eq!(lift(BOT, 0).unwrap().0, "invalid");
+        assert_eq!(lift(2, 0).unwrap().0, "forbidden");
+        assert_eq!(lift(1, 0), None);
+        let until: Option<i64> = db
+            .query_row(
+                "SELECT timeout_until FROM members WHERE kind='bot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, None);
+        // And the log says when it was a bot that acted.
+        moderate(&mut db, BOT, 3, Action::Timeout(5)).unwrap();
+        assert_eq!(
+            audited(&db).last().unwrap(),
+            &format!("member{BOT} (bot)|member.timeout|cy: 5 minutes")
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ban_ends_the_tokens_of_bots_whose_token_they_had() {
+        let (dir, mut db) = server();
+        db.execute_batch("UPDATE roles SET permissions='[\"server.manage\"]' WHERE id='mods'")
+            .unwrap();
+        let made = json!({"op":"bot.create","name":"Helper"});
+        ask(&mut db, &mut State::default(), 2, made).unwrap();
+        did(&mut db, json!({"op":"bot.create","name":"Mine"}));
+        let kicked = moderate(&mut db, 1, 2, Action::Kick(String::new())).unwrap();
+        assert!(kicked.bots.is_empty());
+        let banned = moderate(&mut db, 1, 2, Action::Ban(String::new())).unwrap();
+        assert_eq!(banned.bots, [(BOT, "Helper".to_owned())]);
+        let bots = did(&mut db, json!({"op":"bot.list"}))["bots"].clone();
+        let need = |at: usize| bots[at]["needsToken"].clone();
+        assert_eq!((need(0), need(1)), (true.into(), false.into()));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

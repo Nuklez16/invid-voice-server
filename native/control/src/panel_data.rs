@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 type Read = Result<Vec<Value>, Box<dyn std::error::Error>>;
 
-pub(super) const CHANNEL_KEYS: [&str; 16] = [
+pub(super) const CHANNEL_KEYS: [&str; 17] = [
     "channel.view",
     "voice.connect",
     "voice.speak",
@@ -21,6 +21,7 @@ pub(super) const CHANNEL_KEYS: [&str; 16] = [
     "voice.record",
     "voice.priority",
     "voice.whisper",
+    "command.use",
 ];
 
 pub(super) const SERVER_KEYS: [&str; 11] = [
@@ -120,6 +121,9 @@ pub(super) fn members(db: &Connection, online: &[Value]) -> Read {
             "roles":roles,"devices":here.map_or(json!(0), |entry| entry["devices"].clone())});
         if let Some(nickname) = crate::nickname::of(db, id)? {
             member["nickname"] = nickname.into();
+        }
+        if crate::bot::is(id as u64) {
+            member["kind"] = "bot".into();
         }
         list.push(member);
     }

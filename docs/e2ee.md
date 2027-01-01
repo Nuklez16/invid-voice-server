@@ -148,11 +148,18 @@ The `webhooks` event brings its bundle and the ids of the channels that have a w
 - One that opens none of them is **wrong** if they include one by the person who made the epoch, or are by two people or more. The maker of an epoch made its key, and could spoil it for everyone in other ways.
 - Anything else shows nothing: nobody else wrote, or only one person who didn't make the epoch. A message in a version the server doesn't know, or a damaged one, never counts.
 
+**Bots** aren't more people: whoever made one can have it write. Where a bot has a part in it:
+
+- A bot's messages don't count, but for those of a bot that made the epoch, and these can only show a secret to be wrong.
+- A secret that a bot gave is right only if it opens messages of two people.
+- A bot's secret never takes the place of one that is held. While neither is shown to be right, a person's takes the place of a bot's. A person who gives the same secret counts as who gave it from then on.
+- Bots are asked for keys (`e2ee.rekey`, and `e2ee.need` for the webhook device) after everyone else who is connected.
+
 A wrong secret is refused, or dropped if it was held, and another app is asked. A held secret gives way to another only if it is wrong itself, or if the other is right and it isn't. So while nobody else has written, the first wrap stays, and when someone gives a different secret, the audit log records it. It records who gave each key that was stored, too.
 
 What this leaves:
 
-- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. The server only asks for another key once it dropped the one it held.
+- A made-up key stays while only one other person, who didn't make the epoch, has written, until someone offers one that opens their message, a second person writes, or a newer epoch comes. One that a bot gave also makes way for a person's. The server only asks for another key once it dropped the one it held.
 - The maker of an epoch alone, or two accounts together, can have a good key dropped or refused by writing what it doesn't open, as long as nobody has written what it does open. Two accounts together can also put one of their own in its place.
 - Someone who is the only one to have written in the channel can give any key.
 
@@ -209,6 +216,20 @@ An app shows a version 3 message as a webhook's only if all of this holds, and o
 6. When it arrives live (a `message` event), its channel is one the server lists as having a webhook. The two come on different streams in no fixed order, so look again when the next `webhooks` arrives. A message read from history needs no listing: its webhook may have been deleted since.
 
 The other way round, a message of version 1 or 2, or one with no `kind`, is never taken as a webhook's, and the webhook device never signs one. What the signature says is that the server posted it, not who sent it to the server: whoever has the webhook's token can. A webhook message never notifies as a mention, whatever its text says.
+
+## Bots
+
+A bot (feature `bot`) is an ordinary encrypted member. The program that runs it makes a device of its own, as an app does, keeps the private keys itself and registers only the bundle, with the bot's id as `userId`. It takes wraps, makes and shares epochs, and seals and signs its messages by the same rules as everyone, and apps check them the same way. **The server holds no keys for a bot**, unlike for webhooks, and can't read a channel because a bot is in it.
+
+Whoever runs the bot can read every channel the bot can view, as a person with its roles could. A bot has at most two devices. A leaked token lets someone register another device as the bot, which apps show as they show any new device, and then ask for the keys of what it can view. A new token (`bot.token`) shuts them out; the device they registered stays until it is removed (`device.remove`, or `bot.token` with `removeDevices`), which has the keys remade. `bot.list` shows a bot's devices. Deleting a bot removes its devices and wraps and has the keys of the channels remade without it. As with a ban, it may have kept what it could read until then.
+
+## Slash commands
+
+Asking a bot for something (feature `command`) is an ordinary sealed message in the format above, with nothing new in its envelope. Beside it the app tells the server which bot and which command it is for (`command: { bot, name }` in `text.send`), and the server passes that on with the message. So **the server sees that a message uses a command, which one and of which bot, but not what was chosen for its options**: those are part of the plaintext, for the app and the program that runs the bot to agree on.
+
+The `command` beside a message is the server's word: that the sender may use commands in that channel. It isn't signed by the sender, and a dishonest server could add or change it. So the plaintext says as well which bot and command it is for, and with what arguments, in a record under a signature of the sender's device, and whoever runs the bot acts only when the two agree and the time the sender signed (`sentAt`) is within 5 minutes of its own clock, however the message arrived. The record is read strictly: JSON objects with each field once and no others, and whole numbers in plain digits; anything else is no command. An edit carries neither the record nor its signature, so an edited command is plain text to everyone, whatever `command` the server still has beside it: nothing signed says that a plaintext is an edit, and a server could otherwise serve the correction of an old command as a new one. The same is true of ordinary text, which has no such protection. A device's owner is the server's word when the device is first seen (trust on first use), so a dishonest server could add a device of its own to someone and sign commands with it; a bot is told when a device is new, and refuses other keys for one it knows. Apps from before slash commands, which don't know of the record, show the message's text.
+
+The plaintext of such a message has two more fields after `sig` (and after `preview` and `previewSig`, if it has them): `command: { bot, name, args }`, where `args` is up to 10 of `{ name, type, value }` with `type` one of `string`, `integer`, `boolean`, `user`, `channel` and `role`, and `commandSig` = Ed25519(device, `bytes("invid-e2ee-command-sig-v1\0" + channelId + "\0" + epoch + "\0" + authorId + "\0" + uid + "\0") ‖ SHA-256(bytes(JSON of [sig, command]))`), with `command` hashed as the bytes that stand in the plaintext. The limits and a test vector are in the desktop app's docs/native/slash-commands.md.
 
 ## Attachments and channel files
 

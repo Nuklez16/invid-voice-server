@@ -5,6 +5,7 @@
 //! operator turned it on, and the webhook device, for channels with a webhook.
 use crate::{
     admin::{Actor, Applied, Request, audit, failed},
+    bot::READS,
     device::Refused,
     permissions::{Access, Permission, Policy},
 };
@@ -555,7 +556,7 @@ fn ask(
 }
 
 /// Who can view each channel with text keys, to see whose readers change.
-/// A webhook reads nothing.
+/// A webhook reads nothing; a bot reads as anyone does, until it is deleted.
 pub(super) fn readers(tx: &Transaction<'_>) -> Result<HashMap<String, String>, Refused> {
     let channels = epoch_channels(tx)?;
     let mut found = HashMap::new();
@@ -563,7 +564,7 @@ pub(super) fn readers(tx: &Transaction<'_>) -> Result<HashMap<String, String>, R
         return Ok(found);
     }
     let members: Vec<i64> = tx
-        .prepare("SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans) ORDER BY id")
+        .prepare(&format!("SELECT id FROM members m WHERE {READS} AND id NOT IN (SELECT member_id FROM bans) ORDER BY id"))
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
         .map_err(failed)?;
     let mut viewers = Viewers::load(tx)?;
@@ -848,8 +849,20 @@ pub(super) fn apply(
                     "That device is not registered on this server.".into(),
                 ));
             };
-            if owner != user {
+            // A bot that lost its keys twice has no room for another device, and
+            // whoever manages bots may make some.
+            let bots = crate::bot::is(owner as u64)
+                && !crate::bot::is(request.actor)
+                && actor.server.contains(Permission::ManageServer);
+            if owner != user && !bots {
                 actor.require(Permission::Ban)?;
+            }
+            if crate::bot::is(owner as u64) && owner != user {
+                if let Some(name) = crate::bot::name(tx, owner).map_err(failed)? {
+                    crate::bot::below(tx, actor, owner, &name)?;
+                }
+            } else if request.panel {
+                return Err(invalid("Only a bot's device is removed here.".into()));
             }
             if id == request.device {
                 return Err(invalid(

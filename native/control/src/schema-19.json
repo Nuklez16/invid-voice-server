@@ -1,0 +1,28 @@
+{
+  "bots": [
+    ["id","INTEGER",0,1],
+    ["name","TEXT",1,0],
+    ["avatar","TEXT",0,0],
+    ["token_hash","TEXT",1,0],
+    ["creator","INTEGER",1,0],
+    ["token_by","INTEGER",1,0],
+    ["commands","TEXT",1,0],
+    ["created_at","INTEGER",1,0],
+    ["deleted_at","INTEGER",0,0]
+  ],
+  "messages": [
+    ["id","INTEGER",0,1],
+    ["channel_id","TEXT",1,0],
+    ["author_id","INTEGER",1,0],
+    ["body","TEXT",1,0],
+    ["created_at","INTEGER",1,0],
+    ["edited_at","INTEGER",0,0],
+    ["deleted_at","INTEGER",0,0],
+    ["reply_to","INTEGER",0,0],
+    ["sealed","TEXT",0,0],
+    ["mentions","TEXT",0,0],
+    ["pinned_at","INTEGER",0,0],
+    ["pinned_by","INTEGER",0,0],
+    ["command","TEXT",0,0]
+  ]
+}

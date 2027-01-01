@@ -4,6 +4,7 @@
 //! keys, and never reads one.
 use crate::{
     admin::{Applied, Request, failed, now},
+    bot::READS,
     device::{Refused, snapshot},
     keys::{Viewers, b64, integer},
     permissions::{Access, Permission, read_access},
@@ -22,6 +23,8 @@ const ATTACH_WINDOW: i64 = 60_000;
 const STRIKES: usize = 3;
 const STRIKE_WINDOW: i64 = 60_000;
 const AUTO_TIMEOUT: i64 = 5 * 60_000;
+/// Who times people out for that, in the audit log.
+pub(super) const ANTI_SPAM: &str = "anti-spam";
 const REACTIONS_MAX: i64 = 20;
 const REACT_BURST: usize = 20;
 const PINS_MAX: i64 = 50;
@@ -220,8 +223,8 @@ struct Row {
     author: i64,
     username: String,
     avatar: Option<String>,
-    /// Posted by a webhook, not by a person.
-    webhook: bool,
+    /// What wrote it: `user`, `webhook` or `bot`.
+    kind: String,
     body: String,
     sealed: Option<String>,
     created_at: i64,
@@ -231,11 +234,12 @@ struct Row {
     mentions: Option<String>,
     pinned_at: Option<i64>,
     pinned_by: Option<i64>,
+    command: Option<String>,
 }
 
 const SELECT: &str =
     "SELECT g.id,g.channel_id,g.author_id,m.username,m.avatar,g.body,g.sealed,g.created_at,
-    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind='webhook'
+    g.edited_at,g.deleted_at IS NOT NULL,g.reply_to,g.mentions,g.pinned_at,g.pinned_by,m.kind,g.command
     FROM messages g JOIN members m ON m.id=g.author_id";
 
 fn rows(
@@ -261,7 +265,8 @@ fn rows(
                     mentions: r.get(11)?,
                     pinned_at: r.get(12)?,
                     pinned_by: r.get(13)?,
-                    webhook: r.get(14)?,
+                    kind: r.get(14)?,
+                    command: r.get(15)?,
                 })
             })?
             .collect()
@@ -276,11 +281,12 @@ fn row(tx: &Transaction<'_>, id: &Value) -> Result<Option<Row>, Refused> {
     Ok(rows(tx, "WHERE g.id=?1", &[&id])?.into_iter().next())
 }
 
-/// `kind` is there only for a webhook, so people read as they always have.
+/// `kind` is there only for a webhook or a bot, so people read as they always
+/// have.
 fn author(message: &Row) -> Value {
     let mut author = json!({"id":message.author,"username":message.username});
-    if message.webhook {
-        author["kind"] = "webhook".into();
+    if message.kind != "user" {
+        author["kind"] = message.kind.as_str().into();
     }
     author
 }
@@ -449,8 +455,12 @@ fn messages(tx: &Transaction<'_>, list: Vec<Row>) -> Result<Vec<Value>, Refused>
         if let (Some(poll), Some(fields)) = (poll, json.as_object_mut()) {
             fields.insert("poll".into(), poll);
         }
+        // Only a message that asks a bot for something says so.
+        if let (Some(command), Some(fields)) = (&message.command, json.as_object_mut()) {
+            fields.insert("command".into(), stored(Some(command))?);
+        }
         // A webhook has no link previews, and people no fetched pictures.
-        let beside = if message.webhook {
+        let beside = if message.kind == "webhook" {
             "pictures"
         } else {
             "previews"
@@ -673,7 +683,9 @@ impl Work<'_, '_> {
         let state = self.state.spam.entry(id).or_default();
         state.strikes.retain(|then| at - then < STRIKE_WINDOW);
         state.strikes.push(at);
-        if state.strikes.len() >= STRIKES && !self.me.access.admin() {
+        // Admins are trusted not to flood. A bot is a program, whatever its roles.
+        let spared = self.me.access.admin() && !crate::bot::is(self.request.actor);
+        if state.strikes.len() >= STRIKES && !spared {
             state.strikes.clear();
             let timed = tx
                 .execute(
@@ -683,7 +695,7 @@ impl Work<'_, '_> {
                 .map_err(failed)
                 .and_then(|_| {
                     let detail = format!("{}: {} minutes", self.me.name, AUTO_TIMEOUT / 60_000);
-                    self.log("anti-spam", "member.timeout", &detail)
+                    self.log(ANTI_SPAM, "member.timeout", &detail)
                 })
                 .and_then(|()| snapshot(tx, id).map_err(failed));
             match timed {
@@ -820,7 +832,7 @@ impl Work<'_, '_> {
         };
         let mut who: Vec<i64> = Vec::new();
         if mentions.everyone {
-            who.extend(list("SELECT id FROM members WHERE kind!='webhook'")?);
+            who.extend(list(&format!("SELECT id FROM members m WHERE {READS}"))?);
         }
         if mentions.here {
             who.extend(self.request.online.iter().map(|id| *id as i64));
@@ -835,9 +847,9 @@ impl Work<'_, '_> {
         }
         who.sort_unstable();
         who.dedup();
-        let known = list(
-            "SELECT id FROM members WHERE kind!='webhook' AND id NOT IN (SELECT member_id FROM bans)",
-        )?;
+        let known = list(&format!(
+            "SELECT id FROM members m WHERE {READS} AND id NOT IN (SELECT member_id FROM bans)"
+        ))?;
         let mut viewers = Viewers::load(tx)?;
         for member in who {
             if member == self.me.id || !known.contains(&member) || !viewers.can(member, channel)? {
@@ -1104,6 +1116,20 @@ impl Work<'_, '_> {
                 Some(_) => {}
             }
         }
+        let command = match &record["command"] {
+            Value::Null => None,
+            _ if crate::bot::is(self.request.actor) => {
+                return stop("forbidden", "A bot can't use commands.");
+            }
+            wanted => {
+                self.me.require(
+                    &channel.id,
+                    Permission::UseCommands,
+                    format!("You can't use commands in {name}."),
+                )?;
+                Some(crate::command::asked(tx, wanted, &channel.id)?.to_string())
+            }
+        };
         let sealed = self.sealed(&channel.id)?;
         let mentions = parse_mentions(&record["mentions"])?;
         self.check_mentions(&channel.id, mentions.as_ref())?;
@@ -1137,8 +1163,8 @@ impl Work<'_, '_> {
             .as_ref()
             .map(|mentions| mentions.json().to_string());
         tx.execute(
-            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at,reply_to,mentions) VALUES (?1,?2,'',?3,?4,?5,?6)",
-            params![channel.id, self.me.id, sealed.to_string(), at, reply, stored],
+            "INSERT INTO messages (channel_id,author_id,body,sealed,created_at,reply_to,mentions,command) VALUES (?1,?2,'',?3,?4,?5,?6,?7)",
+            params![channel.id, self.me.id, sealed.to_string(), at, reply, stored, command],
         )
         .map_err(failed)?;
         let id = tx.last_insert_rowid();
@@ -1189,6 +1215,9 @@ impl Work<'_, '_> {
             return stop("not_found", "That message no longer exists.");
         };
         self.may_post(&channel)?;
+        if !record["command"].is_null() {
+            return stop("invalid", "An edit can't use a command. Send it again.");
+        }
         // An edit can only take the link preview away, with `previewIds: []`.
         let drop_preview = match &record["previewIds"] {
             Value::Null => false,
@@ -1265,7 +1294,7 @@ impl Work<'_, '_> {
             tx.execute(sql, [current.id]).map_err(failed)?;
         }
         tx.execute(
-            "UPDATE messages SET body='', sealed=NULL, mentions=NULL, pinned_at=NULL, pinned_by=NULL, deleted_at=?1 WHERE id=?2 AND deleted_at IS NULL",
+            "UPDATE messages SET body='', sealed=NULL, mentions=NULL, command=NULL, pinned_at=NULL, pinned_by=NULL, deleted_at=?1 WHERE id=?2 AND deleted_at IS NULL",
             params![at, current.id],
         )
         .map_err(failed)?;
@@ -1281,7 +1310,7 @@ impl Work<'_, '_> {
         }
         if current.author != self.me.id {
             let detail = format!("{} in {}", current.username, current.channel);
-            self.log(self.me.name, "message.delete", &detail)?;
+            self.log(&self.request.label(), "message.delete", &detail)?;
         }
         if let Some(thread) = channel(tx, &current.channel)?.filter(|c| c.kind == "thread") {
             self.origin_changed(&thread)?;
@@ -1535,7 +1564,7 @@ impl Work<'_, '_> {
             .map_err(failed)?;
             if current.author != self.me.id {
                 let detail = format!("{} in {}", current.username, current.channel);
-                self.log(self.me.name, "poll.end", &detail)?;
+                self.log(&self.request.label(), "poll.end", &detail)?;
             }
         }
         let updated = message(tx, current.id)?;
@@ -1586,7 +1615,7 @@ impl Work<'_, '_> {
         .map_err(failed)?;
         let detail = format!("{} in {}", current.username, current.channel);
         let action = if on { "message.pin" } else { "message.unpin" };
-        self.log(self.me.name, action, &detail)?;
+        self.log(&self.request.label(), action, &detail)?;
         self.tell(
             &current.channel,
             json!({"event":"message.updated","message":message(tx, current.id)?}),
@@ -1828,7 +1857,7 @@ impl Work<'_, '_> {
             }
             if !changed.is_empty() {
                 let detail = format!("{}: {}", found.name, changed.join(", "));
-                self.log(self.me.name, "thread.update", &detail)?;
+                self.log(&self.request.label(), "thread.update", &detail)?;
             }
         }
         let updated = self.thread_changed(&found.id)?;
@@ -1979,7 +2008,7 @@ pub(super) fn delete_thread(
     .map_err(failed)?;
     tx.execute(
         "INSERT INTO audit_log (at,actor,action,detail) VALUES (?1,?2,'thread.delete',?3)",
-        params![now(), request.actor_name, gone.name],
+        params![now(), request.label(), gone.name],
     )
     .map_err(failed)?;
     if let Some(parent) = &gone.parent {

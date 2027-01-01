@@ -20,7 +20,7 @@ const LONGEST: usize = 80;
 /// Webhooks one channel, and the whole server, may have.
 const EACH: i64 = 15;
 const TOTAL: i64 = 500;
-/// The highest id a webhook may have. Past 2^53 - 1 a number is not the same
+/// The highest id a webhook or a bot may have. Past 2^53 - 1 a number is not the same
 /// in every application, and 2^53 - 1 itself is kept free for the server.
 const LAST: i64 = (1 << 53) - 2;
 
@@ -37,7 +37,7 @@ pub(super) fn changes(op: &str) -> bool {
 }
 
 /// A new token, and what is kept of it.
-fn new_token() -> Result<(String, String), Refused> {
+pub(super) fn new_token() -> Result<(String, String), Refused> {
     let token = crate::store::token(32).map_err(failed)?;
     let hash = hashed(&token);
     Ok((token, hash))
@@ -234,6 +234,26 @@ fn answer(
     Ok(())
 }
 
+/// The id of the next webhook or bot: they are numbered together. Rows in
+/// `members` are never removed, so no id is used twice.
+pub(super) fn next_id(tx: &Transaction<'_>) -> Result<i64, Refused> {
+    let first = i64::try_from(RESERVED).map_err(failed)?;
+    let id: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(id)+1,?1) FROM members WHERE id>=?1",
+            [first],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if id > LAST {
+        return Err((
+            "limit",
+            "This server has made every webhook and bot it can number.".into(),
+        ));
+    }
+    Ok(id)
+}
+
 fn create(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
@@ -257,21 +277,7 @@ fn create(
             format!("This server can have up to {TOTAL} webhooks at once."),
         ));
     }
-    let first = i64::try_from(RESERVED).map_err(failed)?;
-    // Rows in `members` are never removed, so no id is used twice.
-    let id: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(id)+1,?1) FROM members WHERE id>=?1",
-            [first],
-            |r| r.get(0),
-        )
-        .map_err(failed)?;
-    if id > LAST {
-        return Err((
-            "limit",
-            "This server has made every webhook it can number.".into(),
-        ));
-    }
+    let id = next_id(tx)?;
     let (at, (token, hash)) = (now(), new_token()?);
     tx.execute(
         "INSERT INTO members (id,username,first_seen,last_seen,left_at,kind) VALUES (?1,?2,?3,?3,?3,'webhook')",

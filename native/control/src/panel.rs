@@ -294,8 +294,8 @@ impl Panel {
                 "connect": {"port": setting("clientPort")?.parse::<u32>().unwrap_or(0), "address": address, "addresses": addresses()},
                 "online": online,
                 "counts": {
-                    "members": count("SELECT count(*) FROM members WHERE kind!='webhook'")?,
-                    "admins": count("SELECT count(DISTINCT member_id) FROM member_roles WHERE role_id='admin'")?,
+                    "members": count("SELECT count(*) FROM members WHERE kind='user'")?,
+                    "admins": count("SELECT count(*) FROM member_roles r JOIN members m ON m.id=r.member_id WHERE r.role_id='admin' AND m.kind='user'")?,
                     "channels": count("SELECT count(*) FROM channels WHERE kind!='thread'")?,
                     "bans": count("SELECT count(*) FROM bans")?,
                 },
@@ -938,17 +938,19 @@ impl Panel {
                 done(self.change("channel.reorder", body).await?)
             }
             (&Method::GET | &Method::PUT, ["channels", id, "overrides"]) => {
+                let mut reply = Map::new();
                 if method == Method::PUT {
                     body.insert("channelId".into(), (*id).into());
-                    self.change("channel.permissions", body).await?;
+                    reply = self.change("channel.permissions", body).await?;
                 }
                 let id = (*id).to_owned();
                 let overrides = self
                     .with(move |db| crate::panel_data::overrides(db, &id).map_err(broken))
                     .await?;
+                reply.insert("overrides".into(), overrides.into());
                 match method == Method::PUT {
-                    true => Ok(ok(json!({"overrides": overrides}))),
-                    false => Ok(send(StatusCode::OK, &json!({"overrides": overrides}))),
+                    true => done(reply),
+                    false => Ok(send(StatusCode::OK, &reply.into())),
                 }
             }
             (&Method::PATCH, ["channels", id]) => {
@@ -1112,8 +1114,10 @@ impl Panel {
                 Ok(send(StatusCode::OK, &json!({"count": found["count"]})))
             }
             (&Method::POST, ["members", "prune"]) => {
-                let removed = self.change("members.prune", body).await?;
-                Ok(ok(json!({"removed": removed["count"]})))
+                let mut removed = self.change("members.prune", body).await?;
+                let count = removed.remove("count");
+                removed.insert("removed".into(), count.into());
+                done(removed)
             }
             (&Method::POST, ["members", id, action]) if number(id).is_some() => {
                 body.insert("userId".into(), number(id).into());
@@ -1127,17 +1131,21 @@ impl Panel {
                     "admin" => {
                         let admin = truthy(body.get("admin"));
                         body.insert("admin".into(), admin.into());
-                        self.change("member.admin", body).await?;
+                        return done(self.change("member.admin", body).await?);
                     }
                     "roles" => {
-                        self.change("member.roles", body).await?;
+                        return done(self.change("member.roles", body).await?);
                     }
                     "kick" | "ban" | "mute" | "move" | "timeout" => {
                         let muted = truthy(body.get("muted"));
                         body.insert("muted".into(), muted.into());
                         body.insert("op".into(), format!("member.{action}").into());
-                        (self.sessions.panel_moderate(&Value::Object(body)).await)
+                        let ended = (self.sessions.panel_moderate(&Value::Object(body)).await)
                             .map_err(|(code, message)| refusal(&code, message))?;
+                        if !ended.is_empty() {
+                            let bots = crate::bot::need_tokens(&ended);
+                            return Ok(ok(json!({"botsNeedToken": bots})));
+                        }
                     }
                     _ => return Err(refuse(StatusCode::NOT_FOUND, "not_found", "Not found.")),
                 }
@@ -1187,6 +1195,18 @@ impl Panel {
             (&Method::DELETE, ["webhooks", id]) if number(id).is_some() => {
                 body.insert("webhookId".into(), number(id).into());
                 done(self.change("webhook.delete", body).await?)
+            }
+            (&Method::GET, ["bots"]) => {
+                let found = self.change("bot.list", body).await?;
+                Ok(send(StatusCode::OK, &json!({"bots": found["bots"]})))
+            }
+            (&Method::DELETE, ["bots", id]) if number(id).is_some() => {
+                body.insert("botId".into(), number(id).into());
+                done(self.change("bot.delete", body).await?)
+            }
+            (&Method::DELETE, ["bots", id, "devices", device]) if number(id).is_some() => {
+                body.insert("deviceId".into(), (*device).into());
+                done(self.change("device.remove", body).await?)
             }
             (&Method::GET, ["roles"]) => {
                 let roles = self

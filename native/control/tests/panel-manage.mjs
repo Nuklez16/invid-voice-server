@@ -686,6 +686,34 @@ try {
   refused(await api("DELETE", "/webhooks/x"), 404, "not_found", "Not found.");
   refused(await api("POST", "/webhooks", { name: "x", channelId: notes.id }), 404, "not_found", "Not found.");
   assert.deepEqual((await good("GET", "/webhooks")).webhooks, []);
+  // Bots are made in the app too. The panel lists them, gives them roles and deletes them.
+  assert.deepEqual(await good("GET", "/bots"), { status: 200, bots: [] });
+  const { bot, token } = await ana.ask({ op: "bot.create", name: "Helper" });
+  assert.match(token, /^[\w-]{43}$/);
+  assert.deepEqual((await good("GET", "/bots")).bots, [bot]);
+  const helper = async () => (await good("GET", "/members")).members.find(m => m.id === bot.id);
+  assert.deepEqual([(await helper()).username, (await helper()).kind], ["Helper", "bot"]);
+  assert((await good("GET", "/members")).members.every(m => m.id === bot.id || !("kind" in m)));
+  await good("POST", `/members/${bot.id}/roles`, { roleIds: ["admin"] });
+  assert.equal((await helper()).admin, true);
+  for (const [action, body] of [["mute", { muted: true }], ["kick", {}], ["ban", {}]]) {
+    refused(await api("POST", `/members/${bot.id}/${action}`, body), 400, "invalid", "That is a bot, not a person. Whoever manages the server can delete it.");
+  }
+  refused(await api("POST", "/bots", { name: "x" }), 404, "not_found", "Not found.");
+  refused(await api("DELETE", "/bots/x"), 404, "not_found", "Not found.");
+  // A device of its can be removed there; nobody else's.
+  const lost = "A".repeat(ana.deviceId.length);
+  const add = new DatabaseSync(join(data, "voice.db"));
+  add.prepare("INSERT INTO devices (device_id,user_id,bundle,created_at,last_seen) VALUES (?,?,'{}',1,2)").run(lost, bot.id);
+  add.close();
+  assert.deepEqual((await good("GET", "/bots")).bots[0].devices, [{ id: lost, createdAt: 1, lastSeen: 2, connected: false }]);
+  await good("DELETE", `/bots/${bot.id}/devices/${lost}`);
+  assert.deepEqual((await good("GET", "/bots")).bots[0].devices, []);
+  refused(await api("DELETE", `/bots/${bot.id}/devices/${ana.deviceId}`), 400, "invalid", "Only a bot's device is removed here.");
+  await good("DELETE", `/bots/${bot.id}`);
+  await ana.next(r => r.event === "member.forgotten" && r.userId === bot.id);
+  refused(await api("DELETE", `/bots/${bot.id}`), 404, "not_found", "That bot no longer exists.");
+  assert.deepEqual((await good("GET", "/bots")).bots, []);
   await good("POST", "/members/1/admin", { admin: false });
 
   // A channel deleted from the panel goes for everyone.
@@ -718,7 +746,7 @@ try {
   for (const client of many) client.process.kill();
   const entries = (await good("GET", "/audit")).entries;
   const audit = entries.map(e => `${e.actor}|${e.action}`);
-  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move", "webhook.delete"]) {
+  for (const action of ["emoji.add", "emoji.delete", "category.image", "channel.create", "category.create", "role.create", "member.roles", "member.kick", "member.ban", "member.unban", "members.prune", "channel.delete", "channel.reorder", "member.move", "webhook.delete", "bot.delete"]) {
     assert(audit.includes(`panel|${action}`), `no audit entry for ${action}: ${audit.join(" ")}`);
   }
   // Names rather than numbers, and a channel password said to change but never shown.

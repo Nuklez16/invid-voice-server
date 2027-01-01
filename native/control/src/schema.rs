@@ -19,6 +19,7 @@ pub(crate) fn check(tx: &Transaction<'_>, version: i64) -> Result<(), Box<dyn st
         (16, include_str!("schema-16.json")),
         (17, include_str!("schema-17.json")),
         (18, include_str!("schema-18.json")),
+        (19, include_str!("schema-19.json")),
     ] {
         if version >= step {
             let added: BTreeMap<String, Vec<Column>> = serde_json::from_str(shape)?;
